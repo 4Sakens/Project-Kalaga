@@ -417,3 +417,32 @@ From readmet3xt-lab/foxhound 0.2.0-pre.5 (diff 3d52ac8a..7c535276):
   storage units. This covers DexNom#144 too.
 - CI run 46170018967 (`speed` branch) passed all required legs. "rdna (latest)"
   is red as before because upstream now needs external BCPack tables.
+
+## Sixteenth pass: card commands, bake noise, present pacing (2026-11-28)
+
+- **rdna 0090, from foxhound pre.5: card-step reads joined.** Reads of one
+  host copy that lie within 4 KiB of each other now go to the card as a single
+  copy. foxhound measured the copies per frame dropping from about 6,300 to
+  1,781, with the card 92% busy. The presets use `VICTORY_CARD_STEPS=2`, so
+  this applies to them. `VICTORY_CARD_STEPS_JOIN=0` turns it off.
+- **rdna 0091, from foxhound pre.5 #17 (originally edsuuu/VI-BR-PORT c354528):
+  bake draws translated at the call.** With `VICTORY_THIN=1` (on in the
+  presets), a later list could take a texture slot before the decoration bake
+  sampled it. The bake then picked up an unfinished upload, which showed as
+  coloured noise baked into clothes. `VICTORY_THIN_BAKE=0` (set in the `safe`
+  presets) goes back to the old behaviour. RDNA's translation profiling is
+  kept.
+- **rdna 0092, from VIctory-NVIDIA 8fc22547: tearing presents.** Frames are
+  shown as soon as they are presented instead of at the next refresh. At a
+  30 fps target on a 60 Hz screen, a frame just over 33 ms used to be shown at
+  50 ms. FreeSync screens don't tear. If such a present is refused, the rest of
+  the run presents at the next refresh. `VICTORY_TEARING=0` (set in the `safe`
+  presets) turns it off.
+- Looked at and not taken:
+  - foxhound/NVIDIA `VICTORY_FAULT_UNLOCKED`: RDNA's renderer port #6
+    (`VICTORY_PORT_GUARD=1`, on in the presets) already removes that lock wait,
+    and the two designs conflict.
+  - Marvisak#2054: RDNA's merge is already branchless.
+  - fxceless `VICTORY_DYNAMIC_WAIT`: RDNA never settles under the lock there.
+  - foxhound's wave32 underwater fix: AMD runs those shaders at wave64.
+- CI run 46174786771 (`perf2`) passed all required legs.
