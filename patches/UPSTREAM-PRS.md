@@ -502,3 +502,25 @@ Checked and fine:
 Known trade-off, left as is: a texture made in PC memory while the card is
 full (0083) stays there for the rest of the run. Sampling it is slower than
 from card memory, but it no longer shows black. foxhound behaves the same.
+
+## Eighteenth pass: closer to the console picture (2026-11-28)
+
+- **rdna 0095: textures move back to the card.** Copies made in PC memory
+  while the card was full now move back once it has room again. This runs once
+  a second, moves up to 256 MB at a time, and needs a tenth of the budget free.
+  The new copy goes through the next texture pass. Each slot keeps showing the
+  old copy until the new one has uploaded, then switches to it through the
+  same path used when a copy is replaced by one with more mip levels. The
+  `safe` presets set `VICTORY_TEXTURES_BACK=0`.
+- **rdna 0096: horizon-based occlusion for the stand-in indirect light.** It
+  uses Jimenez 2016's slice integral, with 4 slices and 6 steps per side, plus
+  a multi-bounce fit. It replaces the old shading, which only darkened
+  creases. The RDNA presets set `VICTORY_AMBIENT_AO=0.8,1.5`; the `safe`
+  presets set it to 0. A new test compiles every part of the stand-in's
+  shader with D3DCompile on the Windows runner, and it passed in run
+  46180528027.
+- **`rx7600-rdna-xlite`.** Series X textures and effects at 1080p × 0.67,
+  which is about the pixel count of Series S. It is now part of the default
+  session.
+- **`docs/amd-settings.md`.** Added Radeon Image Sharpening 2, on for the
+  `victory.exe` profile only.
