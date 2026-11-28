@@ -1,4 +1,4 @@
-From 64f70042c93853824adda4e709a50223a57bbdf3 Mon Sep 17 00:00:00 2001
+From fb88ce6d9a58289170200d3528afb24f115dd2e5 Mon Sep 17 00:00:00 2001
 From: k <k@k>
 Date: Sat, 28 Nov 2026 13:02:48 -0500
 Subject: [PATCH 91/92] thin lists: translate the decoration bake's draws at
@@ -57,7 +57,7 @@ index c39a698..251f584 100644
          // The milliseconds this frame's bake draws have taken so far: a
          // frame has several, and together they get `bake_ms`.
 diff --git a/crates/victory-gpu/src/list/thin.rs b/crates/victory-gpu/src/list/thin.rs
-index 4526ca2..9be3847 100644
+index 4526ca2..c062be8 100644
 --- a/crates/victory-gpu/src/list/thin.rs
 +++ b/crates/victory-gpu/src/list/thin.rs
 @@ -53,6 +53,44 @@ pub(crate) fn on() -> bool {
@@ -459,7 +459,7 @@ index 4526ca2..9be3847 100644
 +                    match next {
 +                        Some(r) => {
 +                            std::thread::sleep(std::time::Duration::from_millis(20));
-+                            r.run();
++                            r.run(None);
 +                        }
 +                        None if stop.load(Acquire) => break,
 +                        None => {}

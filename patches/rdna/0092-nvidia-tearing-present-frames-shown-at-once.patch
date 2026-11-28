@@ -1,4 +1,4 @@
-From f773412898863aa5df5e8ca50a7dc66671ef9842 Mon Sep 17 00:00:00 2001
+From 6dec99bc730cb9431c975458c4d58f660432c6d7 Mon Sep 17 00:00:00 2001
 From: k <k@k>
 Date: Sat, 28 Nov 2026 13:03:41 -0500
 Subject: [PATCH 92/92] present: let frames show as soon as presented where the
