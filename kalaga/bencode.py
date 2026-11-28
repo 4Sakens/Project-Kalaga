@@ -7,6 +7,7 @@ Only decoding is implemented; keys and strings come back as ``bytes``.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 
@@ -75,7 +76,7 @@ def file_entries(path: str | Path) -> tuple[str, list[tuple[str, int]]]:
         for entry in files:
             parts = [_text(p) for p in entry.get(b"path", [])]
             if parts:
-                entries.append(("/".join(parts).replace("/", "\\"), int(entry.get(b"length", 0))))
+                entries.append((os.path.join(*parts), int(entry.get(b"length", 0))))
     elif b"length" in info:
         entries.append((name, int(info[b"length"])))
     return name, entries

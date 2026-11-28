@@ -54,6 +54,11 @@ class RuntimeConfig:
     toolchain_bin: str = ""
     # Which build to prefer: "release" or "diag" (diagnostics aids).
     profile: str = "release"
+    # Code generation for this PC's CPU (rustc -C target-cpu): "native" uses
+    # every instruction set it has (a Ryzen 5000: AVX2, BMI2, FMA) instead of
+    # the 2003 x86-64 baseline, in the byte compares and copies the runtime
+    # spends its CPU time in. Empty: the baseline (a build to run elsewhere).
+    target_cpu: str = "native"
 
 
 @dataclass
@@ -136,6 +141,7 @@ def load(path: str | os.PathLike | None = None) -> Config:
         toolchain=_as_str(runtime.get("toolchain")),
         toolchain_bin=_as_str(runtime.get("toolchain_bin")),
         profile=_as_str(runtime.get("profile"), "release").lower(),
+        target_cpu=_as_str(runtime.get("target_cpu"), "native"),
     )
     launch = data.get("launch", {})
     cfg.launch = LaunchConfig(

@@ -1,0 +1,62 @@
+From de78961772bf5d1b1bb44bdafffe3a543049ace1 Mon Sep 17 00:00:00 2001
+From: k <k@k>
+Date: Sat, 28 Nov 2026 13:49:53 -0500
+Subject: [PATCH] input: hide the Windows cursor in the game window while mouse
+ look is locked
+
+The KBM port kept gameinput::cursor_locked() but not the window procedure
+side that reads it, so the arrow stayed on screen in the middle of the
+game while looking around with the mouse. WM_SETCURSOR over the client
+area now hides it while locked and gives the title's cursor (or the
+arrow) back when unlocked, as in Belobug's lifecycle.rs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01G6tkVHCftUUQbGm5NirGaG
+---
+ crates/victory-hle/src/modules/lifecycle.rs | 30 +++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/crates/victory-hle/src/modules/lifecycle.rs b/crates/victory-hle/src/modules/lifecycle.rs
+index 1bedc4e..60c2425 100644
+--- a/crates/victory-hle/src/modules/lifecycle.rs
++++ b/crates/victory-hle/src/modules/lifecycle.rs
+@@ -305,6 +305,36 @@ extern "system" fn window_proc(
+     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+         return 0;
+     }
++    // Auto-hide the Windows cursor inside the game window's client area while
++    // GTA mouse-look lock (`~` / `F2`) is active, and restore it immediately
++    // when unlocked (`~` / `F2` / `Esc` / `P`).
++    if message == wm::WM_SETCURSOR && (lparam as u32 & 0xFFFF) == wm::HTCLIENT {
++        static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
++        if super::gameinput::cursor_locked() {
++            CURSOR_HIDDEN.store(true, Ordering::Relaxed);
++            // SAFETY: hides the cursor only inside our client area on the UI thread.
++            unsafe { wm::SetCursor(std::ptr::null_mut()) };
++            return 1;
++        }
++        if CURSOR_HIDDEN.swap(false, Ordering::Relaxed) {
++            // SAFETY: let the title's procedure restore its cursor first; if it
++            // leaves none set, fall back to the standard arrow.
++            let res = unsafe {
++                let title = wm::GetPropW(hwnd, TITLE_PROC);
++                let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
++                wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
++            };
++            // SAFETY: runs on this window's UI thread; restores the standard
++            // arrow cursor if the title's window procedure left none set.
++            unsafe {
++                if wm::GetCursor().is_null() {
++                    let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
++                    wm::SetCursor(arrow);
++                }
++            }
++            return res;
++        }
++    }
+     // SAFETY: the procedure `hook` stored, called the way the system would.
+     unsafe {
+         let title = wm::GetPropW(hwnd, TITLE_PROC);
+-- 
+2.43.0
+

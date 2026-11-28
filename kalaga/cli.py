@@ -238,6 +238,11 @@ def cmd_build(args) -> int:
     if args.dry_run:
         return EXIT_OK
     build_env = dict(os.environ)
+    if cfg.runtime.target_cpu:
+        flags = build_env.get("RUSTFLAGS", "")
+        if "target-cpu" not in flags:
+            build_env["RUSTFLAGS"] = (flags + f" -C target-cpu={cfg.runtime.target_cpu}").strip()
+            print(f"cpu     : -C target-cpu={cfg.runtime.target_cpu} ([runtime] target_cpu = '' for the baseline)")
     if cfg.runtime.toolchain_bin:
         build_env["PATH"] = cfg.runtime.toolchain_bin + os.pathsep + build_env.get("PATH", "")
     rc, out, err = util.run(argv, cwd=str(source), timeout=3600, env=build_env)
@@ -866,9 +871,13 @@ def cmd_home(args) -> int:
             run(["git", "-C", str(config.REPO_ROOT), "pull", "--ff-only"], check=False)
 
         step(f"2. {checkout} checkout at {runtime_dir}")
+        # Line endings as committed: the patches are made and tested against
+        # LF files (CI checks out with core.autocrlf=false), and Git for
+        # Windows' default of true would turn every file CRLF under them.
         if not (runtime_dir / ".git").is_dir():
-            run(["git", "clone", series.repo, str(runtime_dir)])
+            run(["git", "clone", "-c", "core.autocrlf=false", series.repo, str(runtime_dir)])
         else:
+            run(["git", "-C", str(runtime_dir), "config", "core.autocrlf", "false"], check=False)
             rc, out, _ = util.run(["git", "-C", str(runtime_dir), "remote", "get-url", "origin"])
             if rc == 0 and series.repo.lower().rstrip("/").removesuffix(".git") not in out.lower():
                 raise SystemExit(f"\nstopped: {runtime_dir} is a clone of {out.strip()}, not {series.repo}. "

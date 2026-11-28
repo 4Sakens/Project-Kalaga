@@ -955,3 +955,21 @@ class TuneTests(unittest.TestCase):
             self.skipTest("no build_parser")
         args = parser.parse_args(["tune", "--switches", "tearing", "--no-pause"])
         self.assertEqual(args.switches, "tearing")
+
+
+class AuditFixTests(TempCase):
+    """Fixes from the 2026-11-28 audit."""
+
+    def test_manifest_paths_use_this_systems_separator(self) -> None:
+        from kalaga import bencode as bc
+        torrent = self.root / "t.torrent"
+        torrent.write_bytes(bencode({b"info": {b"name": b"x", b"files": [
+            {b"path": [b"pack", b"a.rpf"], b"length": 1}]}}))
+        _name, entries = bc.file_entries(torrent)
+        self.assertEqual(entries, [(os.path.join("pack", "a.rpf"), 1)])
+
+    def test_builds_target_this_cpu_by_default(self) -> None:
+        self.assertEqual(config.RuntimeConfig().target_cpu, "native")
+        path = self.root / "k.toml"
+        path.write_text("[runtime]\ntarget_cpu = ''\n", encoding="utf-8")
+        self.assertEqual(config.load(str(path)).runtime.target_cpu, "")

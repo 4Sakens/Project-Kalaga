@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import doctor, gamefs, presets, util
+from . import doctor, gamefs, presets
 from .config import Config
 from .plan import Assessment
 

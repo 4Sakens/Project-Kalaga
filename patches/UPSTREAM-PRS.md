@@ -470,3 +470,35 @@ From readmet3xt-lab/foxhound 0.2.0-pre.5 (diff 3d52ac8a..7c535276):
   Picture switches are measured only when named with `--switches`, and only
   reported.
 - CI run 46176423291 (`tune`) passed all required legs.
+
+## Audit (2026-11-28)
+
+Fixed:
+- **rdna 0094, cursor during mouse look.** The keyboard-and-mouse port kept
+  `cursor_locked()` but left out the window-procedure hook that reads it, so
+  the Windows arrow stayed in the middle of the screen while you looked around
+  with the mouse. The hook is now ported from Belobug's `lifecycle.rs`.
+- **Builds target this PC's CPU.** `[runtime] target_cpu = 'native'` is the
+  default, which builds with `-C target-cpu=native` (AVX2, BMI2 and FMA on a
+  Ryzen 5000) instead of the x86-64 baseline. The runtime's CPU time goes
+  mostly to byte compares and copies, which benefit from these instructions.
+  Set it to `''` for a build meant to run on another PC.
+- **Runtime checkout line endings.** `kalaga home` now clones, or sets, the
+  runtime checkout with `core.autocrlf=false`. That matches how CI tests the
+  patches; Git for Windows' default would check every file out as CRLF.
+- **Torrent manifest paths.** These were joined with a hard-coded `\`, which
+  only works on Windows. They now use the platform's separator, which also
+  fixes the two tests that failed off Windows.
+- An unused import.
+
+Checked and fine:
+- Every `VICTORY_*` switch in every RDNA and Belobug preset is read, by its
+  quoted name, somewhere in the patched runtime source.
+- No preset switch works against another.
+- The clippy warnings the series adds over the bare pin are lints and dead
+  code, not bugs (except the cursor hook above).
+- KNOWN-FAILING lists the same two tests for both the patched and bare legs.
+
+Known trade-off, left as is: a texture made in PC memory while the card is
+full (0083) stays there for the rest of the run. Sampling it is slower than
+from card memory, but it no longer shows black. foxhound behaves the same.

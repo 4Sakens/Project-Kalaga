@@ -31,6 +31,9 @@ fivestar_dir = 'fivestar'
 # 'release' or 'diag' (diagnostics aids; needed for VICTORY_CAPTURE).
 profile = 'release'
 
+# Build for this PC's CPU (AVX2 etc.); '' for the plain x86-64 baseline.
+target_cpu = 'native'
+
 # dxcompiler.dll + dxil.dll; launch stages them next to the runtime.
 dxc_dir = 'D:\projectz-deps\dxc'
 
