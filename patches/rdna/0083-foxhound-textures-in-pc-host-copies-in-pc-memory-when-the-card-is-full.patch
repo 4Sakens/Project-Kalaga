@@ -1,0 +1,239 @@
+From d950ceb1fbe83b648451bfde5a7a354434974d55 Mon Sep 17 00:00:00 2001
+From: k <k@k>
+Date: Sat, 28 Nov 2026 12:00:33 -0500
+Subject: [PATCH] textures: make host copies in the PC's memory when the card
+ is full
+
+When the card has no room for a host copy of a texture the title fills, make
+it in a custom heap in system memory (L0, CPU no access) instead of refusing
+it, while the PC's shared memory is under three quarters of its budget.
+Those textures sample slower over the bus but are no longer black.
+VICTORY_TEXTURES_IN_PC=0 restores waiting for room. Copies in PC memory are
+never cut from a pooled block, so the aliasing barrier skips them.
+
+Ported from readmet3xt-lab/foxhound 0.2.0-pre.5 (run pre5-test4: Series S
+budget 6 GB, 2,700 textures waiting, faces black in the opening).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01G6tkVHCftUUQbGm5NirGaG
+---
+ crates/victory-gpu/src/draw.rs     | 21 ++++++--
+ crates/victory-gpu/src/host.rs     | 13 ++++-
+ crates/victory-gpu/src/resource.rs | 87 ++++++++++++++++++++++++++++--
+ 3 files changed, 110 insertions(+), 11 deletions(-)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index a7d60bb..665e35e 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -2509,6 +2509,9 @@ impl State {
+         // returned here, and a slot whose texture had been streamed out
+         // kept its host copy for as long as the card was full).
+         let mut room = crate::resource::room(memory);
++        // Without room on the card: made in the PC's memory while it has room
++        // (`resource::textures_in_pc`).
++        let mut pc_room = !room && crate::resource::pc_room(memory);
+         // Bytes uploaded by this pass since the card was last asked
+         // whether it has room: asked again every 32 MiB (a pass may upload
+         // 192 MB and more, and one asking a pass let the queue run some
+@@ -2744,10 +2747,12 @@ impl State {
+             // had its colour only in the launches that entered the world
+             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
+             // before.
++            let mut in_pc = false;
+             if !room {
+                 let has_its_texture = reupload_when_full()
+                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+-                if !has_its_texture {
++                in_pc = !has_its_texture && pc_room;
++                if !has_its_texture && !in_pc {
+                     refused += 1;
+                     if full_card_pass() {
+                         // Held back for the frames of about four seconds
+@@ -2762,8 +2767,8 @@ impl State {
+                     }
+                     continue;
+                 }
+-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+-                if n == 1 || n.is_multiple_of(500) {
++                let n = if in_pc { 0 } else { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 };
++                if n == 1 || (n != 0 && n.is_multiple_of(500)) {
+                     tracing::info!(
+                         so_far = n,
+                         slot = index,
+@@ -2771,6 +2776,10 @@ impl State {
+                     );
+                 }
+             }
++            // Made in the PC's memory, wherever this slot's host texture is made
++            // from here on (the mirror, or the upload after it): to the end of
++            // the slot's turn.
++            let _in_pc = in_pc.then(crate::resource::InPc::new);
+             // (`VICTORY_RESIDENCY=1`: no new host texture or staging while
+             // commit is short; after the unmapped slots above were let go.)
+             if !crate::residency::admit_texture_pass(required) {
+@@ -2964,9 +2973,11 @@ impl State {
+             crate::texture::unstage(resource);
+             SPENT.fetch_add(bytes, Ordering::Relaxed);
+             since_asked += bytes;
+-            if room && since_asked >= 32 << 20 {
++            if since_asked >= 32 << 20 && (room || pc_room) {
+                 since_asked = 0;
+-                room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
++                let memory = crate::host::host().and_then(|h| h.video_memory());
++                room = crate::resource::room(memory);
++                pc_room = !room && crate::resource::pc_room(memory);
+             }
+             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index ed8d3e8..7a24a93 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1170,6 +1170,16 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
+     }
+ }
+ 
++/// Whether `texture` lies in the card's own memory (not the PC's:
++/// `resource::textures_in_pc`).
++#[cfg(windows)]
++pub(crate) fn in_card_heap(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
++    use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT};
++    let mut props = D3D12_HEAP_PROPERTIES::default();
++    // SAFETY: a plain query into a live out-parameter.
++    unsafe { texture.GetHeapProperties(Some(&raw mut props), None) }.is_ok_and(|()| props.Type == D3D12_HEAP_TYPE_DEFAULT)
++}
++
+ #[cfg(test)]
+ mod tests {
+     /// A list of ours is found by its name, with the debug layer's note or not.
+@@ -7247,7 +7257,8 @@ impl HostList {
+             let key = std::sync::Arc::as_ptr(copy) as usize;
+             // A texture cut from a block may lie where another did: what the card
+             // holds of that one is done with before the first upload into this one.
+-            if crate::pool::on() && *first_upload {
++            // (Not one made in the PC's memory: never cut from a block.)
++            if crate::pool::on() && *first_upload && in_card_heap(&copy.texture) {
+                 aliasing.push(D3D12_RESOURCE_BARRIER {
+                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index abd8a55..bb8db30 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2556,6 +2556,56 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+     hosted(this, false).map(|made| made.0)
+ }
+ 
++/// Host copies of textures the title fills, made while the card has no room
++/// for them, go into the PC's memory, which the card reads over the bus
++/// (`VICTORY_TEXTURES_IN_PC=0`: they wait for room, as before). foxhound's
++/// run pre5-test4 (Series S, a budget of 6 GB): with the card at its line,
++/// the faces and some surfaces of the opening stayed black while 2,700
++/// textures waited; read from the PC's memory they are slower to sample, not
++/// black. Only while the PC's memory shared with the card is under three
++/// quarters of the system's budget for it ([`pc_room`]). From
++/// readmet3xt-lab/foxhound 0.2.0-pre.5.
++#[cfg(windows)]
++pub(crate) fn textures_in_pc() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_IN_PC").map_or(true, |v| v.trim() != "0"))
++}
++
++/// Whether a texture may be made in the PC's memory now ([`textures_in_pc`]):
++/// `memory` as [`crate::host::Host::video_memory`] gives it.
++#[cfg(windows)]
++pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
++    textures_in_pc() && memory.is_some_and(|[_, _, budget, used]| budget > 0 && used < budget / 4 * 3)
++}
++
++#[cfg(windows)]
++thread_local! {
++    static IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Textures made in the PC's memory since the start: count, bytes.
++#[cfg(windows)]
++pub(crate) static IN_PC_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++
++/// While it lives, the host textures this thread makes for textures the title
++/// fills go into the PC's memory ([`textures_in_pc`]).
++#[cfg(windows)]
++pub(crate) struct InPc(bool);
++
++#[cfg(windows)]
++impl InPc {
++    pub(crate) fn new() -> Self {
++        Self(IN_PC.replace(true))
++    }
++}
++
++#[cfg(windows)]
++impl Drop for InPc {
++    fn drop(&mut self) {
++        IN_PC.set(self.0);
++    }
++}
++
+ /// A host texture like the title's: same description, in GPU memory,
+ /// without the console's layout and flags.
+ #[cfg(windows)]
+@@ -2631,14 +2681,27 @@ fn host_texture_as(
+         }
+         value
+     });
+-    let heap = D3D12_HEAP_PROPERTIES {
+-        Type: D3D12_HEAP_TYPE_DEFAULT,
+-        ..Default::default()
++    // In the PC's memory ([`InPc`]): a texture the title fills that only
++    // shaders read, with no memory given level by level.
++    let pc = IN_PC.get() && !reserved && fills(desc) && clear_value.is_none() && d.flags & PC_FLAGS == 0;
++    let heap = if pc {
++        D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_CUSTOM,
++            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
++            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
++            ..Default::default()
++        }
++    } else {
++        D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_DEFAULT,
++            ..Default::default()
++        }
+     };
+     // A texture the title fills, whose every subresource is uploaded before
+     // anything reads it: cut from a block (what the piece held before shows
+     // in no texel).
+-    if fills(desc)
++    if !pc
++        && fills(desc)
+         && d.sample_count <= 1
+         && clear_value.is_none()
+         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+@@ -2711,8 +2774,22 @@ fn host_texture_as(
+         texture = None;
+     }
+     if let Some(t) = &texture {
++        if pc {
++            use std::sync::atomic::Ordering::Relaxed;
++            // SAFETY: a plain query of the texture's size.
++            let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[t.GetDesc()]) }.SizeInBytes;
++            let n = IN_PC_MADE[0].fetch_add(1, Relaxed) + 1;
++            IN_PC_MADE[1].fetch_add(bytes, Relaxed);
++            if n == 1 || n.is_multiple_of(1000) {
++                tracing::info!(
++                    so_far = n,
++                    mb = IN_PC_MADE[1].load(Relaxed) >> 20,
++                    "textures made in the PC's memory, the card having no room (VICTORY_TEXTURES_IN_PC=0: they wait)"
++                );
++            }
++        }
+         crate::host::name(t, || {
+-            format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
++            format!("texture {}x{} f{} flags {:#x}{}", d.width, d.height, d.format, d.flags, if pc { " (PC memory)" } else { "" })
+         });
+     }
+     texture
+-- 
+2.43.0
+

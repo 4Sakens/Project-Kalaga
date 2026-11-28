@@ -107,7 +107,12 @@ _SERIES_X_1080P = {
 # not reserve anything: below it, textures load as before.
 # VICTORY_CARD_BUFFERS_MB is left alone on purpose: on budgets <= 12 GiB this
 # family already defaults it to 512 MiB, and the board's 1024 would double it.
-_EIGHT_GB_SERIES_S = {"VICTORY_TEXTURE_BUDGET_MB": "5120"}
+_EIGHT_GB_SERIES_S = {
+    "VICTORY_TEXTURE_BUDGET_MB": "5120",
+    # foxhound pre.5: the Series S 3 GB targets reserve left ~1.7 GB idle on
+    # 8 GB cards while textures stayed black; 1.5 GB is enough for targets.
+    "VICTORY_CARD_ROOM_FOR_TARGETS_MB": "1536",
+}
 # Series X's bigger render targets need more of the card.
 _EIGHT_GB_SERIES_X = {"VICTORY_TEXTURE_BUDGET_MB": "4608"}
 
@@ -213,6 +218,7 @@ _RDNA_SAFE = {
     "VICTORY_AMBIENT_SPECULAR": "0",
     # and each list keeping its own prelude (rdna 0082 pools them).
     "VICTORY_PRELUDE_POOL": "0",
+    "VICTORY_TEXTURES_IN_PC": "0",
 }
 _RDNA_COMMON = {**_RDNA_BASE, **_THIRTY_TWO_GB, **_PIPELINE_BOOK, **_FEEL}
 

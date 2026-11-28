@@ -373,3 +373,21 @@ BC7 64KB_S: 0.50 ms against 0.40 ms), so moving it to the GPU saves little
 while the CPU still copies the bytes into an upload buffer. What would pay
 is the card reading the title's texture memory in place (no CPU copy, no
 staging RAM), which needs the game running to build and check.
+
+## Fourteenth pass: black textures on 8 GB cards (2026-11-28)
+
+From readmet3xt-lab/foxhound 0.2.0-pre.5 (diff 3d52ac8a..7c535276):
+
+- **rdna 0083, textures in PC memory.** When the card has no room for a host
+  copy of a texture the title fills, the copy is now made in system memory
+  (custom heap, L0) instead of being refused. Before this change those textures
+  stayed black. The copy is made only while the PC's shared memory is under
+  three quarters of its budget. Copies in PC memory are never pooled, so the
+  aliasing barrier checks `in_card_heap`. Set `VICTORY_TEXTURES_IN_PC=0` (the
+  `safe` presets do this) to go back to waiting for room.
+- **Presets:** the Series S presets on 8 GB cards set
+  `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536`. The default was 3072, and
+  foxhound measured about 1.7 GB of that going unused while textures had no
+  host copy.
+- Not taken: foxhound's `texture.rs` pool condition. RDNA has no such upload
+  path; its only aliasing barrier is in `host.rs`, and that one is now guarded.
