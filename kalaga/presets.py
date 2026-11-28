@@ -129,10 +129,16 @@ _EIGHT_GB_SERIES_X = {"VICTORY_TEXTURE_BUDGET_MB": "4608"}
 #   primary monitor (Vice-Tay's VICTORY_FULLSCREEN, patches 0022/0020), as a
 #   console fills its screen. Also what AMD Fluid Motion Frames needs (it
 #   works only in full screen or borderless full screen).
+# - The display mode the title is told matches what it draws. Without it a 4K
+#   monitor reports 3840x2160 while the presets draw at 1080p (or Series S's
+#   720p scaled up), and the title sized its menus and HUD for the wrong
+#   screen: much too big (rdna-quality on a 4K monitor, 2026-11-28; with
+#   1920x1080 reported the HUD prompts were their normal size).
 _FEEL = {
     "VICTORY_MAX_STEP_MS": "100",
     "VICTORY_KBM_GTA": "1",
     "VICTORY_FULLSCREEN": "1",
+    "VICTORY_DISPLAY_MODE": "1920x1080",
 }
 # Once, on a fresh build: every pipeline the title creates is built at once
 # (not only those an earlier run asked for), so the driver's own cache holds

@@ -1,0 +1,90 @@
+From 2720feb024f1a4c9df9f25b35281e4d2a98809fe Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sat, 28 Nov 2026 16:16:20 -0500
+Subject: [PATCH] input: mouse look locks by itself, and again on a click in
+ the window
+
+With VICTORY_KBM_GTA=1 mouse look was locked only by F2 or the backtick key,
+so it looked like the mouse did not lock. It now locks when the game window
+first has focus, and again on a left click inside it after Esc, P or another
+window freed the mouse; that click is not passed on as a shot.
+VICTORY_KBM_AUTOLOCK=0 keeps the toggle keys only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-hle/src/modules/gameinput.rs | 38 ++++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+index 26226cc..f968755 100644
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -160,6 +160,17 @@ fn mouse_sens() -> f32 {
+     *SENS
+ }
+ 
++/// Lock mouse look by itself for `VICTORY_KBM_GTA=1`: when the game window
++/// first has focus, and again on a left click inside it (after Esc, P, or
++/// another window took the mouse). `VICTORY_KBM_AUTOLOCK=0` keeps the
++/// F2 / `~` toggle only.
++#[cfg(windows)]
++fn mouse_autolock() -> bool {
++    static ON: LazyLock<bool> =
++        LazyLock::new(|| std::env::var("VICTORY_KBM_AUTOLOCK").map_or(true, |v| parse_env_flag(&v)));
++    *ON
++}
++
+ /// Invert mouse Y axis for `VICTORY_KBM_GTA=1` (`VICTORY_MOUSE_INVERT_Y=1`).
+ #[cfg(windows)]
+ fn mouse_invert_y() -> bool {
+@@ -1411,6 +1422,12 @@ mod host {
+         mouse_last_poll: Option<Instant>,
+         mouse_look: MouseLook,
+         mouse_buttons: MouseButtons,
++        /// `mouse_autolock`: the first lock has happened.
++        autolocked: bool,
++        /// The left button as it was at the last poll, and whether the click
++        /// that locked mouse look is still held (not passed on as a shot).
++        lmb_was_down: bool,
++        swallow_lmb: bool,
+         /// PS5 pads, in the slots XInput leaves empty.
+         dualsense: super::dualsense::Pads,
+     }
+@@ -1580,6 +1597,25 @@ mod host {
+                 return PadState::default();
+             }
+ 
++            let in_client_now =
++                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
++            let lmb_now = key_down(0x01);
++            if mouse_autolock() && !self.mouse_locked {
++                let clicked = lmb_now && !self.lmb_was_down && in_client_now;
++                if !self.autolocked || clicked {
++                    self.autolocked = true;
++                    self.set_mouse_locked(true, Some(hwnd));
++                    self.just_locked = true;
++                    self.mouse_look.reset();
++                    self.swallow_lmb = clicked;
++                    tracing::info!(by_click = clicked, "mouse look locked (VICTORY_KBM_AUTOLOCK=0 turns this off)");
++                }
++            }
++            self.lmb_was_down = lmb_now;
++            if self.swallow_lmb && !lmb_now {
++                self.swallow_lmb = false;
++            }
++
+             let now = Instant::now();
+             let dt = self
+                 .mouse_last_poll
+@@ -1630,7 +1666,7 @@ mod host {
+             let in_client =
+                 (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
+             let [lmb, rmb, mmb] = self.mouse_buttons.update(
+-                [key_down(0x01), key_down(0x02), key_down(0x04)],
++                [lmb_now && !self.swallow_lmb, key_down(0x02), key_down(0x04)],
+                 self.mouse_locked || in_client,
+             );
+             let mut pad = PadState {
+-- 
+2.55.0.windows.5
+

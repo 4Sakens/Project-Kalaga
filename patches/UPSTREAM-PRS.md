@@ -524,3 +524,25 @@ from card memory, but it no longer shows black. foxhound behaves the same.
   session.
 - **`docs/amd-settings.md`.** Added Radeon Image Sharpening 2, on for the
   `victory.exe` profile only.
+
+## Nineteenth pass: playing on a 4K monitor (2026-11-28)
+
+- **rdna 0097: mouse look locks by itself.** With `VICTORY_KBM_GTA=1`, mouse
+  look locked only on F2 or the backtick key, so it looked as if the mouse did
+  not lock. It now locks when the game window first has focus, and again on a
+  left click inside the window after Esc, P or another window freed the
+  mouse. That click is not passed on as a shot. `VICTORY_KBM_AUTOLOCK=0`
+  keeps only the toggle keys. Verified in the log (`mouse look locked ...
+  by_click=false` at start).
+- **Presets: `VICTORY_DISPLAY_MODE=1920x1080`.** On a 4K monitor the title was
+  told 3840x2160 while the presets draw at 1080p, and its menus and HUD came
+  out much too big. With 1920x1080 reported, the prompts were their normal
+  size.
+- **Seen, not fixed:** stretched faces and arms on some characters (one or two
+  vertices of a skinned mesh in the wrong place). It is fork issue #1301,
+  also on an RX 7600 XT, and still open there. Turning the renderer ports off
+  does not help: the picture went dark and blocky, at 2 fps.
+- **`rx7600-rdna-quality` ran out of memory** twice during loading on this
+  32 GB PC with a fixed 10 GB page file (title null write at `+0x23cf683`,
+  host memory-pressure warnings, 3.6–3.8 GB of commit left). Set the page file
+  to system managed ([amd-settings.md](../docs/amd-settings.md)).
