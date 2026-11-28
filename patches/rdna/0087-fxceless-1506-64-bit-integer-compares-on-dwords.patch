@@ -1,0 +1,201 @@
+From b15b8e12e1979eb789ce963cf6bacaf3160c8d32 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Murillo=20Jorge=20N=C3=B3brega=20de=20Melo?=
+ <43727606+murillojndem@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 02:50:04 -0300
+Subject: [PATCH 87/89] Shaders: 64-bit integer compares on their dwords
+ (backport of Marvisak/VIctory#1599)
+
+v_cmp_{lt,le,gt,ge}_{i64,u64} lowered to one i64 icmp give the wrong
+answer on AMD's D3D12 driver when the operands share a dword:
+v_cmp_lt_i64 s20, v[1:2], v[2:3] with v1 = v2 = 0, v3 = 1 is false on an
+RX 7900 XT (driver 32.0.32015.7029); WARP gets it right. The compare now
+runs on the dwords, as in upstream's cc7ec2a by alexdeliu: the same lines
+and the same test. Without the lowering change the test fails on the card.
+
+Co-authored-by: alexdeliu <240865807+alexdeliu@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/lower.rs      | 90 +++++++++++++++++---
+ crates/victory-shader/src/emit/valu_tests.rs | 56 ++++++++++++
+ 2 files changed, 132 insertions(+), 14 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 996d215..d51d1f4 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -9975,6 +9975,44 @@ impl<'a> Lower<'a> {
+         }
+     }
+ 
++    /// Operand `k` of a 64-bit instruction as its low and high dwords (i32),
++    /// as [`Self::src64`] reads it: register pairs, inline constants and a
++    /// signed instruction's literal sign-extended, other literals and the
++    /// null register zero-extended.
++    fn src64_dwords(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
++        let Fields::Valu(v) = &inst.fields else {
++            unreachable!()
++        };
++        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 || v.sdwa.is_some() || v.dpp.is_some() {
++            return Err("64-bit operand modifiers");
++        }
++        let op = *v.src.get(k).ok_or("a missing operand")?;
++        let pair = |l: &mut Self, r: Reg, r1: Reg| -> Result<(V, V), Why> {
++            let lo = l.i32_of(inst.read(r).ok_or("an unread operand")?)?;
++            let hi = l.i32_of(inst.read(r1).ok_or("an unread operand")?)?;
++            Ok((lo, hi))
++        };
++        match op {
++            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1)),
++            Operand::Scalar { code, .. } if code != NULL => {
++                pair(self, Reg::S(code), Reg::S(code + 1))
++            }
++            Operand::Const(k @ 128..=208) => {
++                let x = crate::resource::inline(k).ok_or("a special operand")?;
++                let hi = if (x as i32) < 0 { u32::MAX } else { 0 };
++                Ok((self.s.m.i32(x), self.s.m.i32(hi)))
++            }
++            Operand::Literal(x) if inst.name().ends_with("_i64") => {
++                let hi = if (x as i32) < 0 { u32::MAX } else { 0 };
++                Ok((self.s.m.i32(x), self.s.m.i32(hi)))
++            }
++            _ => {
++                let x = self.operand(inst, &op)?;
++                Ok((x, self.s.m.i32(0)))
++            }
++        }
++    }
++
+     /// Reads an IEEE-754 binary64 operand as `(lo, hi)` 32-bit words, applying
+     /// `abs` and `neg` input modifiers on operand `k`.
+     fn f64_pair(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
+@@ -11363,22 +11401,46 @@ impl<'a> Lower<'a> {
+                 }
+             }
+             "u64" | "i64" => {
+-                let (a, b) = (self.src64(inst, 0)?, self.src64(inst, 1)?);
++                // On the two dwords, not as i64: AMD's D3D12 shader compiler
++                // orders 64-bit integers as if their dwords were swapped
++                // (RX 9070 and gfx1036 alike; equality is unaffected), where
++                // WARP compares them right. The high dwords decide, signed
++                // for i64; equal ones leave it to the low dwords, unsigned.
++                let (alo, ahi) = self.src64_dwords(inst, 0)?;
++                let (blo, bhi) = self.src64_dwords(inst, 1)?;
+                 let signed = ty == "i64";
+-                let p = match op {
+-                    "eq" => pred::EQ,
+-                    "ne" | "lg" => pred::NE,
+-                    "lt" if signed => pred::SLT,
+-                    "le" if signed => pred::SLE,
+-                    "gt" if signed => pred::SGT,
+-                    "ge" if signed => pred::SGE,
+-                    "lt" => pred::IULT,
+-                    "le" => pred::IULE,
+-                    "gt" => pred::IUGT,
+-                    "ge" => pred::IUGE,
++                let cmp = |l: &mut Self, p, x, y| l.s.m.cmp(c, p, x, y);
++                match op {
++                    "eq" | "ne" | "lg" => {
++                        let lo = cmp(self, pred::EQ, alo, blo);
++                        let hi = cmp(self, pred::EQ, ahi, bhi);
++                        let eq = self.s.m.bin(c, Bin::And, lo, hi);
++                        if op == "eq" {
++                            eq
++                        } else {
++                            let yes = self.s.m.bool(true);
++                            self.s.m.bin(c, Bin::Xor, eq, yes)
++                        }
++                    }
++                    "lt" | "le" | "gt" | "ge" => {
++                        let (hi_p, lo_p) = match (op, signed) {
++                            ("lt", true) => (pred::SLT, pred::IULT),
++                            ("le", true) => (pred::SLT, pred::IULE),
++                            ("gt", true) => (pred::SGT, pred::IUGT),
++                            ("ge", true) => (pred::SGT, pred::IUGE),
++                            ("lt", false) => (pred::IULT, pred::IULT),
++                            ("le", false) => (pred::IULT, pred::IULE),
++                            ("gt", false) => (pred::IUGT, pred::IUGT),
++                            _ => (pred::IUGT, pred::IUGE),
++                        };
++                        let hi = cmp(self, hi_p, ahi, bhi);
++                        let hi_eq = cmp(self, pred::EQ, ahi, bhi);
++                        let lo = cmp(self, lo_p, alo, blo);
++                        let lo = self.s.m.bin(c, Bin::And, hi_eq, lo);
++                        self.s.m.bin(c, Bin::Or, hi, lo)
++                    }
+                     _ => return Err("a 64-bit compare"),
+-                };
+-                self.s.m.cmp(c, p, a, b)
++                }
+             }
+             "u32" | "i32" | "u16" | "i16" => {
+                 let (a, b) = if ty.ends_with("16") {
+diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
+index 12a52b2..eb35bff 100644
+--- a/crates/victory-shader/src/emit/valu_tests.rs
++++ b/crates/victory-shader/src/emit/valu_tests.rs
+@@ -869,6 +869,62 @@ fn v_cmp_lg_is_false_for_nan() {
+     }
+ }
+ 
++/// 64-bit integer compares order by the high dword (signed for i64), then
++/// by the low one. AMD's D3D12 compiler runs an ordered i64 `icmp` as if the
++/// dwords were swapped (RX 9070 and gfx1036 alike), so the lowering compares
++/// the dwords; the values are picked so that the two orders disagree.
++#[test]
++fn v_cmp_u64_and_i64_order_by_the_high_dword() {
++    type Order = fn(u64, u64) -> bool;
++    let ops: [(u16, &str, Order); 12] = [
++        (0x0a1, "v_cmp_lt_i64", |a, b| (a as i64) < (b as i64)),
++        (0x0a2, "v_cmp_eq_i64", |a, b| a == b),
++        (0x0a3, "v_cmp_le_i64", |a, b| (a as i64) <= (b as i64)),
++        (0x0a4, "v_cmp_gt_i64", |a, b| (a as i64) > (b as i64)),
++        (0x0a5, "v_cmp_ne_i64", |a, b| a != b),
++        (0x0a6, "v_cmp_ge_i64", |a, b| (a as i64) >= (b as i64)),
++        (0x0e1, "v_cmp_lt_u64", |a, b| a < b),
++        (0x0e2, "v_cmp_eq_u64", |a, b| a == b),
++        (0x0e3, "v_cmp_le_u64", |a, b| a <= b),
++        (0x0e4, "v_cmp_gt_u64", |a, b| a > b),
++        (0x0e5, "v_cmp_ne_u64", |a, b| a != b),
++        (0x0e6, "v_cmp_ge_u64", |a, b| a >= b),
++    ];
++    let values: [u64; 10] = [
++        0,
++        1,
++        0xFFFF_FFFF,
++        0x1_0000_0000,
++        0x1_FFFF_FFFF,
++        0x0000_0040_C010_FBFF,
++        0x0001_8000_0000_0040,
++        0x7FFF_FFFF_FFFF_FFFF,
++        0x8000_0000_0000_0001,
++        0xFFFF_FFFF_0000_0000,
++    ];
++    let inputs: Vec<[u32; 4]> = values
++        .iter()
++        .flat_map(|&a| values.iter().map(move |&b| (a, b)))
++        .map(|(a, b)| [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32])
++        .collect();
++    for (op, name, order) in ops {
++        // op s20, v[1:2], v[3:4] and, sharing v2, op s20, v[1:2], v[2:3];
++        // v_cndmask_b32_e64 v0, 0, 1, s20
++        for second in [3, 2] {
++            let mut body = vop3(op, 20, vgpr(1), vgpr(second), 0x80).to_vec();
++            body.extend_from_slice(&vop3(0x101, 0, 0x80, 0x81, sgpr(20)));
++            let shader = build_valu_cs(&body);
++            let at = usize::from(second) - 1;
++            run_cases(&shader, &inputs, |backend, _, inp, got| {
++                let a = u64::from(inp[0]) | u64::from(inp[1]) << 32;
++                let b = u64::from(inp[at]) | u64::from(inp[at + 1]) << 32;
++                let want = u32::from(order(a, b));
++                assert_eq!(got, want, "{backend}: {name}({a:#018x}, {b:#018x})");
++            });
++        }
++    }
++}
++
+ #[test]
+ fn v_cvt_off_f32_i4_uses_the_signed_low_nibble() {
+     // v_cvt_off_f32_i4 v0, v1 (VOP1 opcode 0x00e)
+-- 
+2.43.0
+
