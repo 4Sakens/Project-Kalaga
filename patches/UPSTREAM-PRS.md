@@ -391,3 +391,29 @@ From readmet3xt-lab/foxhound 0.2.0-pre.5 (diff 3d52ac8a..7c535276):
   host copy.
 - Not taken: foxhound's `texture.rs` pool condition. RDNA has no such upload
   path; its only aliasing barrier is in `host.rs`, and that one is now guarded.
+
+## Fifteenth pass: VIctory-RDNA speed commits and three PRs (2026-11-28)
+
+- **rdna 0084, up 0acbf5d4.** Only the GPU parts: descriptor/host, draw, host,
+  spans and watch. Not taken:
+  - the BCPack table removal and the `VICTORY_BCPACK_TABLES` requirement (the
+    pin keeps its embedded tables);
+  - upstream's controller configuration (the series already has DualSense and
+    mouse input);
+  - the launcher and rename churn.
+  The 0082 pooled preludes stay. Upstream's `twins_writing` reset is merged
+  alongside them.
+- **rdna 0085, up bdb2875f.** Raises the in-flight list cap, moves deferred
+  release off the relay thread, and adds refresh ranges. One series test was
+  updated for the new `card_done` and `landed` signatures.
+- **rdna 0086, up 4e3a4d2a.** Batches snapshot copies, adds 32-slot keep locks
+  and caches unchanged SRV bindings. Upstream measured +55% FPS in scenes with
+  about 9.4k draws.
+- **rdna 0087, fxceless#1506.** 64-bit integer compares done on their two
+  dwords, a backport of Marvisak#1599 (RX 7900 XT report).
+- **rdna 0088, fxceless#1449.** Grouped resource footprints are padded to each
+  member's alignment.
+- **rdna 0089, Marvisak#3653.** Normalized rectangle attributes are rebuilt in
+  storage units. This covers DexNom#144 too.
+- CI run 46170018967 (`speed` branch) passed all required legs. "rdna (latest)"
+  is red as before because upstream now needs external BCPack tables.
