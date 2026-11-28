@@ -223,6 +223,8 @@ _RDNA_SAFE = {
     "VICTORY_TEARING": "0",
     # and bake draws translated by our threads like others (rdna 0091).
     "VICTORY_THIN_BAKE": "0",
+    # and every frame shown on a first start (rdna 0093 holds the loading screen).
+    "VICTORY_FIRST_HOLD": "0",
 }
 _RDNA_COMMON = {**_RDNA_BASE, **_THIRTY_TWO_GB, **_PIPELINE_BOOK, **_FEEL}
 

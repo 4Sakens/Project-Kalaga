@@ -1,0 +1,128 @@
+From 10241cdfbf11109a87319139dde3b30a6fd816d2 Mon Sep 17 00:00:00 2001
+From: k <k@k>
+Date: Sat, 28 Nov 2026 13:29:10 -0500
+Subject: [PATCH] first start: keep the last whole picture while the scene's
+ pipelines are made (VICTORY_FIRST_HOLD, from foxhound pre.5)
+
+On a first start nothing is listed to be made early and the first scene
+asks for about 1,200 pipelines at once: its frames dropped most draws, a
+black picture at 3-5 fps for half a minute. While 64 or more pipelines are
+being made on a cold start (at most 120 s), presents are skipped so the
+loading screen stays. VICTORY_FIRST_HOLD=0 shows every frame as before.
+
+From readmet3xt-lab/foxhound 0.2.0-pre.5 (#19).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01G6tkVHCftUUQbGm5NirGaG
+---
+ crates/victory-gpu/src/host.rs             | 12 +++++--
+ crates/victory-gpu/src/pipeline.rs         | 40 ++++++++++++++++++++++
+ crates/victory-gpu/src/pipeline/library.rs | 11 ++++++
+ 3 files changed, 60 insertions(+), 3 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 5186806..ba87989 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -10673,9 +10673,15 @@ impl Host {
+             #[cfg(feature = "diagnostics")]
+             crate::replay::record::present(texture, state);
+             let mut showing = crate::timeline::span("the host's Present");
+-            let mut status =
+-                p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+-            if status.is_err() && p.presents_tearing {
++            // A first start's frames that lack the pipelines being made: the
++            // last whole picture stays (`crate::pipeline::hold_present`).
++            let held = crate::pipeline::hold_present();
++            let mut status = if held {
++                windows::Win32::Foundation::S_OK
++            } else {
++                p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
++            };
++            if !held && status.is_err() && p.presents_tearing {
+                 // Presents that may tear were refused (a white window on an
+                 // RTX 5070, VIctory-NVIDIA): the rest of the run presents at
+                 // the next refresh.
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index 150c7dc..d9b509e 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -467,6 +467,46 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+     make::ready(&pipeline(this).host)
+ }
+ 
++/// Whether the frame about to be shown is not, and the picture on the screen
++/// stays as it was (`VICTORY_FIRST_HOLD`, on unless `0`): on a first start
++/// ([`library::cold_start`]) while at least 64 host pipelines are being made,
++/// for at most 120 s of a run from the first frame held.
++///
++/// On a first start nothing is listed to be made early, and the first scene
++/// asks for some 1,200 pipelines at once: its frames dropped 340 to 2,800
++/// draws each for want of them, a black picture at 3-5 fps for half a minute
++/// (foxhound #19). Shown instead is the last whole picture, the loading
++/// screen. Later starts make the scene's pipelines while the title loads.
++/// From readmet3xt-lab/foxhound 0.2.0-pre.5.
++#[cfg(windows)]
++pub(crate) fn hold_present() -> bool {
++    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++    const MANY: u64 = 64;
++    const MOST: std::time::Duration = std::time::Duration::from_secs(120);
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    static HELD: AtomicU64 = AtomicU64::new(0);
++    static HOLDING: AtomicBool = AtomicBool::new(false);
++    if !*ON.get_or_init(|| std::env::var_os("VICTORY_FIRST_HOLD").is_none_or(|v| v != "0")) || !library::cold_start() {
++        return false;
++    }
++    let waiting = make::waiting();
++    let hold = waiting >= MANY && SINCE.get().is_none_or(|since| since.elapsed() < MOST);
++    if hold {
++        let _ = SINCE.get_or_init(std::time::Instant::now);
++        HELD.fetch_add(1, Relaxed);
++        if !HOLDING.swap(true, Relaxed) {
++            tracing::info!(
++                waiting,
++                "first start: the picture stays as it was while the pipelines this place draws with are made (VICTORY_FIRST_HOLD)"
++            );
++        }
++    } else if HOLDING.swap(false, Relaxed) {
++        tracing::info!(held = HELD.load(Relaxed), waiting, "first start: frames are shown again");
++    }
++    hold
++}
++
+ /// Whether one of the containers of the title pipeline `this` is one `f`
+ /// picks (false for none bound). Known at the call, before any host
+ /// pipeline is made.
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index 26e0687..f22b5c0 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -770,6 +770,16 @@ pub(crate) fn note_time(key: &str, ms: u64) {
+ static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+ static USED_CHANGED: AtomicBool = AtomicBool::new(false);
+ 
++/// Whether no title pipeline was listed to start early when the list was
++/// first read: a first start, or the first after the cache was emptied.
++static COLD: OnceLock<bool> = OnceLock::new();
++
++/// A first start ([`COLD`]): every pipeline a place draws with is made when
++/// a draw first wants it.
++pub(crate) fn cold_start() -> bool {
++    COLD.get().copied().unwrap_or(false)
++}
++
+ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
+     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
+     if used.is_none() {
+@@ -779,6 +789,7 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
+             .unwrap_or_default();
+         let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+         tracing::info!(pipelines = set.len(), "title pipelines to start early");
++        let _ = COLD.set(set.is_empty());
+         *used = Some(set);
+     }
+     used
+-- 
+2.43.0
+

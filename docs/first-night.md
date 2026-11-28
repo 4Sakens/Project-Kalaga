@@ -39,6 +39,10 @@ that and it carries on (finished steps are skipped or quick).
 - [ ] Turn AFMF on (per-game profile) if you want the smoother feel.
 - [ ] Play with `py -3 -m kalaga launch`, or `Start-Kalaga.bat` again.
 - [ ] Send `logs\session-<time>.zip` for tuning.
+- [ ] Optional, another evening: double-click **`Tune-Kalaga.bat`**. It plays your
+      picked preset once as it is, once with each newer switch off, and once more as
+      it is (play the same stretch each time), and turns off any switch that is
+      measurably faster off on your PC. Picture switches are only reported.
 
 ## Something looks wrong (black textures, blur, crash)
 

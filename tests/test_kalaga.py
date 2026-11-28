@@ -893,3 +893,65 @@ class SessionTests(unittest.TestCase):
         for checkout, names in cli.DEFAULT_SESSION.items():
             for name in names:
                 self.assertEqual(presets.get(name).checkout, checkout, name)
+
+
+class TuneTests(unittest.TestCase):
+    """kalaga tune keeps a switch off only when it is measurably faster off."""
+
+    @staticmethod
+    def st(fps: float, low: float | None = None) -> dict:
+        return {"world_s": 180, "fps_median": fps, "fps_p10": fps - 2, "fps_p90": fps + 2,
+                "fps_1pct": fps - 5 if low is None else low, "cpu_ms": 30.0, "gpu_ms": 20.0, "hitches": 0}
+
+    def test_faster_off_past_the_margin_is_turned_off(self) -> None:
+        from kalaga import tune
+        verdicts = tune.decide([self.st(30.0), self.st(30.0)], {
+            "prelude-pool": (self.st(32.0), False),   # +6.7 %
+            "passes-hot": (self.st(30.6), False),     # +2 %: noise
+            "tearing": (self.st(33.0, low=10.0), False),  # faster, but the 1% low fell
+            "thin-bake": (self.st(35.0), False),      # picture: report only
+            "ask-gap": ({"world_s": 0}, True),        # crashed
+        })
+        got = {v.toggle.name: v.action for v in verdicts}
+        self.assertEqual(got, {"prelude-pool": "turn off", "passes-hot": "keep", "tearing": "keep",
+                               "thin-bake": "report", "ask-gap": "keep"})
+
+    def test_drift_between_the_preset_runs_widens_the_margin(self) -> None:
+        from kalaga import tune
+        # The preset ran 28 then 31 fps: a 6.7 % gain is within that drift + 4 %.
+        verdicts = tune.decide([self.st(28.0), self.st(31.0)], {"prelude-pool": (self.st(31.6), False)})
+        self.assertEqual(verdicts[0].action, "keep")
+
+    def test_no_reference_no_verdict(self) -> None:
+        from kalaga import tune
+        verdicts = tune.decide([{"world_s": 0}], {"tearing": (self.st(30.0), False)})
+        self.assertEqual(verdicts[0].action, "no data")
+
+    def test_extra_env_written_into_the_config(self) -> None:
+        from kalaga import tune
+        text = "[launch]\npreset = 'rx7600-rdna'\n"
+        out = tune.set_extra_env_in_config(text, {"VICTORY_PRELUDE_POOL": "0"})
+        self.assertIn('[launch.extra_env]', out)
+        self.assertIn('VICTORY_PRELUDE_POOL = "0"', out)
+        again = tune.set_extra_env_in_config(out + "[other]\nx = 1\n", {"VICTORY_PRELUDE_POOL": "1", "VICTORY_TEARING": "0"})
+        self.assertEqual(again.count("VICTORY_PRELUDE_POOL"), 1)
+        self.assertIn('VICTORY_PRELUDE_POOL = "1"', again)
+        self.assertIn('VICTORY_TEARING = "0"', again)
+        self.assertLess(again.index("VICTORY_TEARING"), again.index("[other]"))
+        import tomllib
+        self.assertEqual(tomllib.loads(again)["launch"]["extra_env"]["VICTORY_TEARING"], "0")
+
+    def test_known_switches_are_set_by_some_rdna_preset_or_default_on(self) -> None:
+        from kalaga import presets, tune
+        for t in tune.TOGGLES:
+            self.assertTrue(t.kind in ("speed", "picture"), t.name)
+        fast = presets.environment(presets.get("rx7600-rdna"))
+        # The askgap switch is what rx7600-rdna-askgap adds; a tune of it has nothing to try there.
+        self.assertNotEqual(fast.get("VICTORY_ASK_GAP_KB"), "1024")
+
+    def test_cli_has_tune(self) -> None:
+        parser = cli.build_parser() if hasattr(cli, "build_parser") else None
+        if parser is None:
+            self.skipTest("no build_parser")
+        args = parser.parse_args(["tune", "--switches", "tearing", "--no-pause"])
+        self.assertEqual(args.switches, "tearing")

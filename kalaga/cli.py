@@ -8,12 +8,13 @@ import os
 import sys
 from pathlib import Path
 
-from . import candidates, config, doctor, gamefs, launch, plan, presets, session, upstream, util
+from . import candidates, config, doctor, gamefs, launch, plan, presets, session, tune, upstream, util
 
 EXIT_OK = 0
 EXIT_INVALID_GAME = 2
 EXIT_NOT_READY = 3
 EXIT_RUNTIME_FAILED = 4
+EXIT_USAGE = 1
 
 
 def _cfg(args) -> config.Config:
@@ -479,6 +480,121 @@ def cmd_session(args) -> int:
         print(f"          to use it: python -m kalaga session --apply next time, or set "
               f"[launch] preset = '{pick.preset}'")
     print(f"\nsummary : {summary}\nsend    : {bundle}")
+    return EXIT_OK
+
+
+def cmd_tune(args) -> int:
+    """Run the configured preset with one newer switch off per run; keep what is faster."""
+
+    import time
+
+    cfg = _cfg(args)
+    base = args.preset or cfg.launch.preset
+    if not base:
+        print("no preset: set [launch] preset (kalaga session --apply picks one) or pass --preset",
+              file=sys.stderr)
+        return EXIT_USAGE
+    preset = presets.get(base)
+    preset_env = presets.environment(preset)
+    names = [n.strip() for n in args.switches.split(",") if n.strip()] if args.switches else \
+        [t.name for t in tune.TOGGLES if t.kind == "speed"]
+    try:
+        toggles = [tune.get(n) for n in names]
+    except KeyError as exc:
+        print(exc.args[0], file=sys.stderr)
+        return EXIT_USAGE
+    # A switch the preset (or extra_env) already has off is not worth a run;
+    # one it leaves unset is on by the runtime's default.
+    on = {**preset_env, **cfg.launch.extra_env}
+    toggles = [t for t in toggles if any(on.get(k) != v for k, v in t.env.items())]
+    if not toggles:
+        print(f"nothing to measure: {base} turns none of these switches on")
+        return EXIT_OK
+    directory = _ensure_game_dir(cfg)
+    scan = gamefs.scan(directory, expected_title_id=cfg.game.expected_title_id,
+                       expected_version=cfg.game.expected_version)
+    env = doctor.detect(victory_dir=cfg.runtime.victory_dir, xcl_dir=cfg.runtime.xcl_dir,
+                        dxc_dir=cfg.runtime.dxc_dir, toolchain_bin=cfg.runtime.toolchain_bin)
+    assessment = plan.assess("victory", env, scan, cfg)
+    if not assessment.can_run:
+        print("victory is not ready:", file=sys.stderr)
+        for blocker in assessment.blockers:
+            print(f"  - {blocker.message}", file=sys.stderr)
+        return EXIT_NOT_READY
+    launch.stage_dependencies(assessment, cfg)
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out_dir = cfg.logs_dir / f"tune-{stamp}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    run_seconds = int(args.minutes * 60) + args.load_seconds
+    plan_runs = [("", {})] + [(t.name, t.env) for t in toggles] + [("", {})]
+    print(f"tune    : {base}, {len(plan_runs)} runs of ~{run_seconds // 60} min "
+          f"(the preset, then {len(toggles)} with one switch off, then the preset again)")
+    print("          Play the same stretch every run (same save, same route), so the runs compare.")
+    kept_extra = dict(cfg.launch.extra_env)
+    cfg.launch.preset = base
+    base_stats: list[dict] = []
+    runs: dict[str, tuple[dict, bool]] = {}
+    logs: list[str] = []
+    for i, (name, override) in enumerate(plan_runs, 1):
+        label = f"{name} off" if name else "preset as it is"
+        cfg.launch.extra_env = {**kept_extra, **override}
+        launch_plan = launch.compose(assessment, scan, cfg)
+        if not args.no_pause:
+            try:
+                input(f"\n[{i}/{len(plan_runs)}] {label}: press Enter to start (Ctrl+C to stop) ")
+            except (EOFError, KeyboardInterrupt):
+                print("\nstopped")
+                break
+        print(f"[{i}/{len(plan_runs)}] {label}: running {run_seconds} s, log {launch_plan.log_path}")
+        try:
+            code = launch.execute(launch_plan, timeout=run_seconds, echo=False)
+        except KeyboardInterrupt:
+            print("\n          stopped (Ctrl+C)")
+            break
+        except OSError as exc:
+            print(f"          could not start {launch_plan.argv[0]}: {exc}", file=sys.stderr)
+            code = f"did not start ({exc.__class__.__name__})"
+        try:
+            text = launch_plan.log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        logs.append(str(launch_plan.log_path))
+        exit_label = session.exit_label(code, text)
+        st = session.Result(base, session.parse(text), exit_code=exit_label).stats()
+        if name:
+            runs[name] = (st, exit_label not in ("time up", 0))
+        else:
+            base_stats.append(st)
+        if st.get("world_s"):
+            print(f"          {st['fps_median']:.1f} fps median, 1% low {st['fps_1pct']:.1f}, "
+                  f"{st['hitches']} hitches")
+        else:
+            print(f"          never reached the world (exit {exit_label})")
+    cfg.launch.extra_env = kept_extra
+    verdicts = tune.decide(base_stats, runs)
+    report = tune.table(base_stats, runs, verdicts)
+    summary = out_dir / "summary.md"
+    summary.write_text(
+        f"# Kalaga tune {stamp}: `{base}`\n\n{report}\n\nLogs:\n" + "".join(f"- `{l}`\n" for l in logs),
+        encoding="utf-8")
+    print()
+    print(report)
+    off = {k: v for verdict in verdicts if verdict.action == "turn off" for k, v in verdict.toggle.env.items()}
+    if off and args.apply:
+        if cfg.path and Path(cfg.path).is_file():
+            path = Path(cfg.path)
+            path.write_text(tune.set_extra_env_in_config(path.read_text(encoding="utf-8"), off), encoding="utf-8")
+            print(f"\napplied : {', '.join(f'{k}={v}' for k, v in off.items())} in [launch.extra_env] of {path}")
+        else:
+            print("\napplied : no kalaga.toml to write to; add these to [launch.extra_env] by hand: "
+                  + ", ".join(f"{k}={v}" for k, v in off.items()))
+    elif off:
+        print("\nto keep : python -m kalaga tune --apply, or add to [launch.extra_env]: "
+              + ", ".join(f"{k}={v}" for k, v in off.items()))
+    else:
+        print("\nverdict : every measured switch stays as the preset has it")
+    print(f"summary : {summary}")
     return EXIT_OK
 
 
@@ -981,6 +1097,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--apply", action="store_true",
                    help="write the picked preset into kalaga.toml ([launch] preset)")
     p.set_defaults(func=cmd_session)
+
+    p = sub.add_parser("tune", parents=[common],
+                       help="run the preset with one newer switch off per run and keep what is faster")
+    p.add_argument("--preset", help="the preset to tune (default: [launch] preset)")
+    p.add_argument("--switches", help="comma-separated switch names (default: the speed switches; picture ones only when named)")
+    p.add_argument("--minutes", type=float, default=3.0, help="minutes in the world per run")
+    p.add_argument("--load-seconds", type=int, default=150, help="added per run for loading (default 150)")
+    p.add_argument("--no-pause", action="store_true", help="do not wait for Enter between runs")
+    p.add_argument("--apply", action="store_true",
+                   help="write the switches measured faster off into [launch.extra_env]")
+    p.set_defaults(func=cmd_tune)
 
     p = sub.add_parser("candidates", parents=[common],
                        help="try new upstream PRs on a patched checkout and report which apply")
