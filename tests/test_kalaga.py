@@ -432,9 +432,11 @@ class LaunchTests(TempCase):
 
     def test_only_the_six_core_preset_sizes_pools(self) -> None:
         from kalaga import presets
+        # rx7600-rdna-quality too: measured faster on the 6-core 5600X.
+        sized = lambda name: name.endswith("-6core") or name == "rx7600-rdna-quality"
         for name, preset in presets.PRESETS.items():
             env = presets.environment(preset)
-            self.assertEqual("VICTORY_THIN_THREADS" in env, name.endswith("-6core"), name)
+            self.assertEqual("VICTORY_THIN_THREADS" in env, sized(name), name)
             self.assertNotIn("VICTORY_PIPELINE_WORKERS", env, name)
             self.assertNotIn("VICTORY_VIEW_THREADS", env, name)
 

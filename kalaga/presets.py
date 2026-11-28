@@ -285,7 +285,10 @@ PRESETS: dict[str, Preset] = {
             summary="VIctory-RDNA, Series X at its 4K output drawn at 2/3: sharpest picture, HUD at its size",
             checkout="rdna",
             console="series-x",
-            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K, **_EIGHT_GB_SERIES_X},
+            # _SIX_CORES: 7.6 vs 6.8 fps median in the same boat scene on the
+            # 5600X; VICTORY_ASK_GAP_KB=1024 on top: 8.6 (2026-11-28).
+            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K, **_EIGHT_GB_SERIES_X, **_SIX_CORES,
+                 "VICTORY_ASK_GAP_KB": "1024"},
         ),
         Preset(
             name="rx7600-rdna-balanced",
