@@ -1,4 +1,4 @@
-From 189e923598bc44278d002be2e3573e77a7a92498 Mon Sep 17 00:00:00 2001
+From a8c4e5c470416d23515dbbb0b0d0125d8d9cfd98 Mon Sep 17 00:00:00 2001
 From: andrewpozdnakov7-jpg <andrewpozdnakov7-jpg@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 05:15:40 +0200
 Subject: [PATCH 89/89] GPU: reconstruct normalized rectangle attributes in

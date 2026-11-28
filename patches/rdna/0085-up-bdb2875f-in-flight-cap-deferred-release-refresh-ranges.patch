@@ -1,7 +1,7 @@
-From 148f77c8c7816b43f87bcd0d2b1330bc98f87c32 Mon Sep 17 00:00:00 2001
+From 61cdfd8057ad860312397f5297e66e4e947813d1 Mon Sep 17 00:00:00 2001
 From: k <k@k>
 Date: Sat, 28 Nov 2026 12:02:40 -0500
-Subject: [PATCH 85/86] up bdb2875f: higher in-flight list cap, deferred
+Subject: [PATCH 85/89] up bdb2875f: higher in-flight list cap, deferred
  release off the relay thread, refresh ranges
 
 From XaviFortes/VIctory-RDNA bdb2875f.
@@ -9,8 +9,8 @@ From XaviFortes/VIctory-RDNA bdb2875f.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01G6tkVHCftUUQbGm5NirGaG
 ---
- crates/victory-gpu/src/draw.rs                | 142 +++++--
- crates/victory-gpu/src/host.rs                | 402 +++++++++++++-----
+ crates/victory-gpu/src/draw.rs                | 142 ++++--
+ crates/victory-gpu/src/host.rs                | 408 +++++++++++++-----
  crates/victory-gpu/src/host/card_steps.rs     |   7 +-
  crates/victory-gpu/src/host/refresh_ranges.rs |  80 ++++
  crates/victory-gpu/src/host/release.rs        | 108 +++++
@@ -20,7 +20,7 @@ Claude-Session: https://claude.ai/code/session_01G6tkVHCftUUQbGm5NirGaG
  crates/victory-gpu/src/land.rs                |  13 +-
  crates/victory-gpu/src/list.rs                |  12 +-
  crates/victory-gpu/src/queue.rs               |   2 +-
- 11 files changed, 621 insertions(+), 168 deletions(-)
+ 11 files changed, 625 insertions(+), 170 deletions(-)
  create mode 100644 crates/victory-gpu/src/host/refresh_ranges.rs
  create mode 100644 crates/victory-gpu/src/host/release.rs
 
@@ -287,7 +287,7 @@ index 18c6003..a5baf86 100644
          HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
          Some(gpu)
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index eb115ff..0603da2 100644
+index eb115ff..3744d49 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
 @@ -621,7 +621,7 @@ fn bury_lag() -> u64 {
@@ -388,7 +388,22 @@ index eb115ff..0603da2 100644
  mod torn;
  #[cfg(feature = "diagnostics")]
  mod traffic;
-@@ -4926,28 +4943,31 @@ impl Host {
+@@ -4051,10 +4068,12 @@ mod late_tests {
+             WaitForSingleObject(host.event, INFINITE);
+         }
+         if let Some(plan) = sent.card {
+-            host.card_done(plan);
++            host.card_done(plan, None);
+         }
+         if let Some(own) = sent.own {
+-            own.landed();
++            let mut release = super::release::Batch::default();
++            own.landed(&mut release);
++            release.dispatch();
+         }
+         drop(submitted);
+ 
+@@ -4926,28 +4945,31 @@ impl Host {
      /// ([`Host::card_back`]): its lists are free for the next plan. Called
      /// when nothing of ours is on the card, so the compare's results start
      /// from the beginning again.
@@ -437,7 +452,7 @@ index eb115ff..0603da2 100644
          }
      }
  
-@@ -5318,6 +5338,8 @@ impl Host {
+@@ -5318,6 +5340,8 @@ impl Host {
          stage.next("landing: read-backs, telling the title");
          let mut last = 0;
          let mut landed = Vec::new();
@@ -446,7 +461,7 @@ index eb115ff..0603da2 100644
          let mut telling = std::time::Instant::now();
          for item in items {
              telling = match item {
-@@ -5329,20 +5351,30 @@ impl Host {
+@@ -5329,20 +5353,30 @@ impl Host {
                              flight.order.iter().flat_map(|&i| guards[i].texture_backs.iter()).collect();
                          crate::texback::land_many(&texture_backs);
                      }
@@ -481,7 +496,7 @@ index eb115ff..0603da2 100644
                  }
                  Late::Write(at, what, bytes) => {
                      what.write(at as *mut u8, bytes);
-@@ -5356,7 +5388,7 @@ impl Host {
+@@ -5356,7 +5390,7 @@ impl Host {
          }
          if last > 0 {
              FINISHED.store(last, Ordering::Release);
@@ -490,7 +505,7 @@ index eb115ff..0603da2 100644
          }
          stage.next("landing: the rest");
          self.log_messages();
-@@ -5397,6 +5429,7 @@ impl Host {
+@@ -5397,6 +5431,7 @@ impl Host {
          }
          LINE_MOVED.notify_all();
          LINE_LANDED.notify_all();
@@ -498,7 +513,7 @@ index eb115ff..0603da2 100644
      }
  
      /// After a submission ran, for copies in the card's memory: the pieces
-@@ -5557,7 +5590,7 @@ impl Host {
+@@ -5557,7 +5592,7 @@ impl Host {
      /// at each place of `order` in `parts` ([`joins`]).
      pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
          if order.is_empty() {
@@ -507,7 +522,7 @@ index eb115ff..0603da2 100644
              return;
          }
          late_threads();
-@@ -5586,7 +5619,7 @@ impl Host {
+@@ -5586,7 +5621,7 @@ impl Host {
          };
          let Some((mut submitted, sent)) = sent else {
              // (Not reached: a submission sent ahead always comes back.)
@@ -516,7 +531,7 @@ index eb115ff..0603da2 100644
              return;
          };
          let told = !sent.writes.is_empty();
-@@ -5812,7 +5845,7 @@ impl Host {
+@@ -5812,7 +5847,7 @@ impl Host {
                              read_backs_buffers(flight.lists[i].host());
                          }
                          if let Some(card) = flight.card {
@@ -525,7 +540,7 @@ index eb115ff..0603da2 100644
                          }
                          for detached in &mut flight.lists {
                              detached.release_tables();
-@@ -5825,7 +5858,7 @@ impl Host {
+@@ -5825,7 +5860,7 @@ impl Host {
              }
              if last > 0 {
                  FINISHED.store(last, Ordering::Release);
@@ -534,7 +549,7 @@ index eb115ff..0603da2 100644
              }
              line().landed.extend(landed);
          }
-@@ -6328,7 +6361,7 @@ impl Host {
+@@ -6328,7 +6363,7 @@ impl Host {
          }
          let _ = &firsts;
          FINISHED.store(this_submission, Ordering::Release);
@@ -543,7 +558,7 @@ index eb115ff..0603da2 100644
          let gpu = prepared.elapsed();
          SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
          SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
-@@ -6373,7 +6406,7 @@ impl Host {
+@@ -6373,7 +6408,7 @@ impl Host {
          let back = crate::picked::with(declared, &picked.written);
          hand_back(&back);
          if let Some(card) = card {
@@ -552,7 +567,7 @@ index eb115ff..0603da2 100644
          }
          #[cfg(feature = "diagnostics")]
          if !back.is_empty() {
-@@ -6845,13 +6878,17 @@ impl HostList {
+@@ -6845,13 +6880,17 @@ impl HostList {
      }
  
      pub(crate) fn reset(&self) {
@@ -571,7 +586,7 @@ index eb115ff..0603da2 100644
          self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
          {
              let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-@@ -6896,6 +6933,13 @@ impl HostList {
+@@ -6896,6 +6935,13 @@ impl HostList {
          crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
      }
  
@@ -585,7 +600,7 @@ index eb115ff..0603da2 100644
      /// Something changed in this list that bringing a draw's textures and
      /// buffers up to date depends on: a texture's state, a twin, what was
      /// refreshed.
-@@ -7444,8 +7488,8 @@ impl HostList {
+@@ -7444,8 +7490,8 @@ impl HostList {
              if !deferred.bound.insert(pso.as_raw() as usize) {
                  return;
              }
@@ -596,7 +611,7 @@ index eb115ff..0603da2 100644
          }
          self.used_pipeline(name);
      }
-@@ -7888,9 +7932,9 @@ impl HostList {
+@@ -7888,9 +7934,9 @@ impl HostList {
      }
  
      /// Keeps `object` alive until the list is reset.
@@ -608,7 +623,7 @@ index eb115ff..0603da2 100644
          }
      }
  
-@@ -8178,6 +8222,8 @@ static SUBMIT_DETAILS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::a
+@@ -8178,6 +8224,8 @@ static SUBMIT_DETAILS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::a
  // Worker time for unchanged checks, buffer refreshes and texture refreshes,
  // then submitted buffer spans and spans skipped by the unchanged check.
  static FRONT_WORK: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
@@ -617,7 +632,7 @@ index eb115ff..0603da2 100644
  
  pub(crate) fn submit_profile() -> bool {
      static ON: OnceLock<bool> = OnceLock::new();
-@@ -8225,7 +8271,6 @@ fn split_line(frames: f64) {
+@@ -8225,7 +8273,6 @@ fn split_line(frames: f64) {
      let f: Vec<f64> = FLUSHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
      let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
      let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
@@ -625,7 +640,7 @@ index eb115ff..0603da2 100644
      let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
      tracing::info!(
          "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
-@@ -8282,12 +8327,17 @@ fn split_line(frames: f64) {
+@@ -8282,12 +8329,17 @@ fn split_line(frames: f64) {
          s[2] / 1048576.0,
          s[3],
      );
@@ -646,7 +661,7 @@ index eb115ff..0603da2 100644
          aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
      );
  }
-@@ -8365,8 +8415,8 @@ struct Batch {
+@@ -8365,8 +8417,8 @@ struct Batch {
      /// Fills not done yet (destination, source, bytes): [`wide_fills`].
      fills: Vec<(usize, usize, usize)>,
      /// Copies (by address) brought up to date ahead of the steps, and the
@@ -657,7 +672,7 @@ index eb115ff..0603da2 100644
      /// Single-entry cache for the most recent `ahead` hit (`(key, from, to)`),
      /// skipping hash lookups on consecutive `Step::Refresh` entries for the same buffer.
      last_ahead: (usize, usize, usize),
-@@ -8405,17 +8455,33 @@ fn refresh_front() -> bool {
+@@ -8405,17 +8457,33 @@ fn refresh_front() -> bool {
      ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
  }
  
@@ -693,7 +708,7 @@ index eb115ff..0603da2 100644
      let mut given: Vec<u32> = Vec::new();
      let (mut part, mut last) = (1, usize::MAX);
      for step in steps {
-@@ -8426,7 +8492,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
+@@ -8426,7 +8494,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
                      last
                  } else {
                      *at.entry(copy).or_insert_with(|| {
@@ -702,7 +717,7 @@ index eb115ff..0603da2 100644
                          given.push(0);
                          spans.len() - 1
                      })
-@@ -8434,12 +8500,12 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
+@@ -8434,12 +8502,12 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
                  last = i;
                  if given[i] != part {
                      let span = &mut spans[i];
@@ -717,7 +732,7 @@ index eb115ff..0603da2 100644
                      given.push(0);
                      spans.len() - 1
                  });
-@@ -8449,7 +8515,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
+@@ -8449,7 +8517,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
              Touch::Title | Touch::Nothing => {}
          }
      }
@@ -726,7 +741,7 @@ index eb115ff..0603da2 100644
      spans
  }
  
-@@ -8461,10 +8527,10 @@ const WIDE_PLAN_STEPS: usize = 1024;
+@@ -8461,10 +8529,10 @@ const WIDE_PLAN_STEPS: usize = 1024;
  #[derive(Default)]
  struct ListFront {
      /// The copies it touches, in the order of their first touch, each with
@@ -740,7 +755,7 @@ index eb115ff..0603da2 100644
      /// Each refreshed copy and its whole range, including refreshes after
      /// writes. The write-watch journal needs those too.
      refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, (usize, usize))>,
-@@ -8507,7 +8573,7 @@ fn list_front(steps: &[Step], textures: bool, ask: bool) -> ListFront {
+@@ -8507,7 +8575,7 @@ fn list_front(steps: &[Step], textures: bool, ask: bool) -> ListFront {
          }
          _ => None,
      });
@@ -749,7 +764,7 @@ index eb115ff..0603da2 100644
      ListFront { copies, refreshes, textures: staged }
  }
  
-@@ -8563,9 +8629,9 @@ fn ask_ranges(runs: &[&HostList], fronts: Option<&[ListFront]>) -> Vec<(usize, u
+@@ -8563,9 +8631,9 @@ fn ask_ranges(runs: &[&HostList], fronts: Option<&[ListFront]>) -> Vec<(usize, u
  
  /// Touches of one list, per copy in the order of their first touch: the span
  /// of its refreshes before its first write, and whether it is written.
@@ -761,7 +776,7 @@ index eb115ff..0603da2 100644
      let mut last = usize::MAX;
      for touch in touches {
          let (key, range) = match touch {
-@@ -8578,16 +8644,16 @@ fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usiz
+@@ -8578,16 +8646,16 @@ fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usiz
              last
          } else {
              *at.entry(key).or_insert_with(|| {
@@ -781,7 +796,7 @@ index eb115ff..0603da2 100644
          }
      }
      copies
-@@ -8596,46 +8662,52 @@ fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usiz
+@@ -8596,46 +8664,52 @@ fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usiz
  /// [`front_spans`] of the lists whose parts are `lists` ([`fold_touches`]), a
  /// new part of the submission beginning at each of `parts`: the same spans,
  /// in the same order (`front_tests`).
@@ -846,7 +861,7 @@ index eb115ff..0603da2 100644
          .collect()
  }
  
-@@ -8657,7 +8729,27 @@ mod front_tests {
+@@ -8657,7 +8731,27 @@ mod front_tests {
          let spans = join_fronts(&fronts, &[]);
          assert_eq!(spans.len(), 1);
          assert!(std::sync::Arc::ptr_eq(&spans[0].0, &shadow));
@@ -875,7 +890,7 @@ index eb115ff..0603da2 100644
      }
  
      /// Random submissions of lists (refreshes and shaders' writes of a few
-@@ -8695,10 +8787,10 @@ mod front_tests {
+@@ -8695,10 +8789,10 @@ mod front_tests {
                          whole.push(Touch::Refresh(key, from, to));
                      }
                  }
@@ -889,7 +904,7 @@ index eb115ff..0603da2 100644
              assert_eq!(got, want, "parts {parts:?}");
          }
      }
-@@ -8746,7 +8838,7 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
+@@ -8746,7 +8840,7 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
  
  #[cfg(test)]
  mod written_spans_tests {
@@ -898,7 +913,7 @@ index eb115ff..0603da2 100644
  
      #[test]
      fn everything_is_refreshed_in_front_but_what_a_part_gave_its_shaders() {
-@@ -8771,8 +8863,13 @@ mod written_spans_tests {
+@@ -8771,8 +8865,13 @@ mod written_spans_tests {
                  Refresh(4, 0, 9),
              ]
              .into_iter(),
@@ -913,7 +928,7 @@ index eb115ff..0603da2 100644
      }
  
      #[test]
-@@ -8852,11 +8949,9 @@ impl Batch {
+@@ -8852,11 +8951,9 @@ impl Batch {
          if self.last_ahead.0 == key && self.last_ahead.1 <= address && end <= self.last_ahead.2 {
              return;
          }
@@ -927,7 +942,7 @@ index eb115ff..0603da2 100644
          }
          match self.index.entry(key) {
              std::collections::hash_map::Entry::Occupied(entry) => {
-@@ -8905,7 +9000,7 @@ impl Batch {
+@@ -8905,7 +9002,7 @@ impl Batch {
      }
  
      /// Brings `[from, to)` of a copy up to date, timed.
@@ -936,7 +951,7 @@ index eb115ff..0603da2 100644
          let started = std::time::Instant::now();
          let _one = crate::timeline::span("a copy's refresh");
          let copied = shadow.update(from, to - from);
-@@ -8925,6 +9020,7 @@ impl Batch {
+@@ -8925,6 +9022,7 @@ impl Batch {
              entry.1 += us;
              entry.2 += 1;
          }
@@ -944,7 +959,7 @@ index eb115ff..0603da2 100644
      }
  
      /// Whether `staging` is still to be refreshed in this submission (and
-@@ -8989,9 +9085,9 @@ impl Batch {
+@@ -8989,9 +9087,9 @@ impl Batch {
                  }
              }
              planning.next("refreshes in front: the spans");
@@ -956,7 +971,7 @@ index eb115ff..0603da2 100644
                  .collect()
          };
          let transfer = began.map(|began| {
-@@ -9009,7 +9105,7 @@ impl Batch {
+@@ -9009,7 +9107,7 @@ impl Batch {
      /// front, and the textures `due`.
      fn refresh_spans(
          &mut self,
@@ -965,7 +980,7 @@ index eb115ff..0603da2 100644
          due: Vec<std::sync::Arc<crate::texture::Staging>>,
          planning: crate::timeline::Span,
      ) {
-@@ -9018,9 +9114,24 @@ impl Batch {
+@@ -9018,9 +9116,24 @@ impl Batch {
          if spans.is_empty() && due.is_empty() {
              return;
          }
@@ -992,7 +1007,7 @@ index eb115ff..0603da2 100644
          }
          #[cfg(feature = "diagnostics")]
          {
-@@ -9033,39 +9144,47 @@ impl Batch {
+@@ -9033,39 +9146,47 @@ impl Batch {
          // Those known to copy nothing are said so here, unless they are very
          // many: then beside the others.
          const FEW: usize = 256;
@@ -1049,7 +1064,7 @@ index eb115ff..0603da2 100644
          let jobs = spans.len() + due.len();
          let refresh = move |i: usize| {
              let began = profile.then(std::time::Instant::now);
-@@ -9077,24 +9196,34 @@ impl Batch {
+@@ -9077,24 +9198,34 @@ impl Batch {
                  return;
              }
              let buffer = if i < large { i } else { i - due.len() };
@@ -1100,7 +1115,7 @@ index eb115ff..0603da2 100644
              }
          };
          match jobs {
-@@ -9143,7 +9272,7 @@ impl Batch {
+@@ -9143,7 +9274,7 @@ impl Batch {
              .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
              .collect();
          for (shadow, from, to) in &due {
@@ -1109,7 +1124,7 @@ index eb115ff..0603da2 100644
          }
          #[cfg(feature = "diagnostics")]
          let began = std::time::Instant::now();
-@@ -9283,7 +9412,9 @@ impl Batch {
+@@ -9283,7 +9414,9 @@ impl Batch {
                  let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                      .refreshes
                      .drain(..)
@@ -1120,7 +1135,7 @@ index eb115ff..0603da2 100644
                      .collect();
                  crate::shadow::wide_run(jobs);
              }
-@@ -9893,6 +10024,12 @@ impl Meter {
+@@ -9893,6 +10026,12 @@ impl Meter {
              crate::shadow::back_line(frames);
              #[cfg(feature = "diagnostics")]
              split_line(frames);
@@ -1133,7 +1148,7 @@ index eb115ff..0603da2 100644
              {
                  let p = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(|i| SUBMIT_PHASES[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
                  let tot: f64 = p.iter().sum();
-@@ -9919,6 +10056,12 @@ impl Meter {
+@@ -9919,6 +10058,12 @@ impl Meter {
                      buffers / 1e6,
                      textures / 1e6,
                  );
@@ -1146,7 +1161,7 @@ index eb115ff..0603da2 100644
              }
              if let Some(map) = TOP_COPIES.lock().unwrap_or_else(|e| e.into_inner()).take()
                  && !map.is_empty()
-@@ -11292,6 +11435,31 @@ mod refresh_tests {
+@@ -11292,6 +11437,31 @@ mod refresh_tests {
          crate::watch::ask_once_end();
      }
  

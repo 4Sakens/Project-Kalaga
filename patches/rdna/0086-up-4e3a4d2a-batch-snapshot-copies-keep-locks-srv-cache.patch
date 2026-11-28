@@ -1,7 +1,7 @@
-From 34a22a332d39495d4c40027436e91acd0c6cc6b9 Mon Sep 17 00:00:00 2001
+From b58c1ee66c351c41e248ddf421e128e8c2f8e718 Mon Sep 17 00:00:00 2001
 From: k <k@k>
 Date: Sat, 28 Nov 2026 12:02:48 -0500
-Subject: [PATCH 86/86] up 4e3a4d2a: batch snapshot copies, 32-slot keep locks,
+Subject: [PATCH 86/89] up 4e3a4d2a: batch snapshot copies, 32-slot keep locks,
  cache unchanged SRV bindings
 
 From XaviFortes/VIctory-RDNA 4e3a4d2a (upstream measured +55% FPS in heavy
@@ -880,7 +880,7 @@ index a5baf86..c39a698 100644
  
  /// Whether a table a list reads again, with nothing changed in the list
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index 0603da2..41037a3 100644
+index 3744d49..37b4612 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
 @@ -593,15 +593,23 @@ pub(crate) fn retire<T: 'static>(object: T) {

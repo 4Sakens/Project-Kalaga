@@ -1,7 +1,7 @@
 From c760ad1ea0d8f8fb5114fe0014103021ab063d80 Mon Sep 17 00:00:00 2001
 From: k <k@k>
 Date: Sat, 28 Nov 2026 12:02:35 -0500
-Subject: [PATCH 84/86] up 0acbf5d: RDNA profiling and per-draw speedups (GPU
+Subject: [PATCH 84/89] up 0acbf5d: RDNA profiling and per-draw speedups (GPU
  parts only; keeps embedded BCPack tables, no controller config)
 
 From XaviFortes/VIctory-RDNA 0acbf5d4. Taken: descriptor/host.rs, draw.rs,
