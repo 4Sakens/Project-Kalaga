@@ -219,6 +219,10 @@ _RDNA_SAFE = {
     # and each list keeping its own prelude (rdna 0082 pools them).
     "VICTORY_PRELUDE_POOL": "0",
     "VICTORY_TEXTURES_IN_PC": "0",
+    # and presents waiting for the refresh (rdna 0092 shows them at once),
+    "VICTORY_TEARING": "0",
+    # and bake draws translated by our threads like others (rdna 0091).
+    "VICTORY_THIN_BAKE": "0",
 }
 _RDNA_COMMON = {**_RDNA_BASE, **_THIRTY_TWO_GB, **_PIPELINE_BOOK, **_FEEL}
 
