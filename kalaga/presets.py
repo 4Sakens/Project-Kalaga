@@ -99,6 +99,16 @@ _SERIES_X_1080P = {
     "VICTORY_OUTPUT": "1920x1080",
     "VICTORY_RENDER_SCALE": "1.0",
 }
+# Series X at its own 4K output, drawn at 2/3 (2573x1447) and brought up by
+# the title's upscaler: the HUD at its size. Series X lays its HUD out for
+# its 4K output; with the output cut to 1080p the minimap and prompts came
+# out twice their size (2026-11-28, RX 7600 on a 4K monitor;
+# VICTORY_DISPLAY_MODE does not reach it, the title uses its own mode list).
+# The frame cost the same here (6-8 fps against ~6: the CPU is the wall).
+_SERIES_X_4K = {
+    "VICTORY_OUTPUT": "3840x2160",
+    "VICTORY_RENDER_SCALE": "0.67",
+}
 
 # 8 GB card: a hard cap on title textures. On 8 GB cards Series X runs out
 # of graphics memory in the first cutscene (i95's RTX 4060 runs, for Vice-Tay
@@ -129,16 +139,10 @@ _EIGHT_GB_SERIES_X = {"VICTORY_TEXTURE_BUDGET_MB": "4608"}
 #   primary monitor (Vice-Tay's VICTORY_FULLSCREEN, patches 0022/0020), as a
 #   console fills its screen. Also what AMD Fluid Motion Frames needs (it
 #   works only in full screen or borderless full screen).
-# - The display mode the title is told matches what it draws. Without it a 4K
-#   monitor reports 3840x2160 while the presets draw at 1080p (or Series S's
-#   720p scaled up), and the title sized its menus and HUD for the wrong
-#   screen: much too big (rdna-quality on a 4K monitor, 2026-11-28; with
-#   1920x1080 reported the HUD prompts were their normal size).
 _FEEL = {
     "VICTORY_MAX_STEP_MS": "100",
     "VICTORY_KBM_GTA": "1",
     "VICTORY_FULLSCREEN": "1",
-    "VICTORY_DISPLAY_MODE": "1920x1080",
 }
 # Once, on a fresh build: every pipeline the title creates is built at once
 # (not only those an earlier run asked for), so the driver's own cache holds
@@ -278,10 +282,10 @@ PRESETS: dict[str, Preset] = {
         ),
         Preset(
             name="rx7600-rdna-quality",
-            summary="VIctory-RDNA, Series X drawn at native 1080p: sharpest picture, most VRAM",
+            summary="VIctory-RDNA, Series X at its 4K output drawn at 2/3: sharpest picture, HUD at its size",
             checkout="rdna",
             console="series-x",
-            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_1080P, **_EIGHT_GB_SERIES_X},
+            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K, **_EIGHT_GB_SERIES_X},
         ),
         Preset(
             name="rx7600-rdna-balanced",

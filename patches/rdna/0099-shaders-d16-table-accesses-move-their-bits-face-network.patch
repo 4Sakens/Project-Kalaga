@@ -1,0 +1,197 @@
+From d929d815c511e3ef1322968e90479a600d925a82 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sat, 28 Nov 2026 17:53:56 -0500
+Subject: [PATCH] Shaders: 16-bit typed buffer accesses through a table move
+ their bits (face network)
+
+buffer_load_format_d16_* / buffer_store_format_d16_* through a view of a table
+now move each channel's 16 bits as unsigned integers (bufferLoad.i32,
+bufferStore.i32, an integer handle, no float conversion or NaN guard). The
+title's face network (compute_graph_ops, ped_standard_head_cs) keeps its
+tensors in R16G16B16A16_UINT / R16_UINT views in its tables; moved as floats
+they read 0 or were flushed as denormals, and no character's mouth moved.
+The tree already did this for views picked from the heap, not for tables.
+Ported from fxceless/victory-fork #927 (tippythetaidum), translator part only.
+VICTORY_HALF_BITS=0 keeps the float path; part of the shader cache key, and
+a marker keeps translations from before this out of the cache.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/shader_cache.rs  |  4 ++
+ crates/victory-shader/src/emit/lower.rs | 79 +++++++++++++++++++------
+ 2 files changed, 64 insertions(+), 19 deletions(-)
+
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index beb922a..eabd17d 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -128,6 +128,7 @@ fn build() -> [u8; BUILD_LEN] {
+             "VICTORY_BVH_BOUNDS",
+             "VICTORY_NAN_GUARD",
+             "VICTORY_LDS_FIRST_INIT",
++            "VICTORY_HALF_BITS",
+         ] {
+             bytes.extend_from_slice(name.as_bytes());
+             bytes.push(b'=');
+@@ -136,6 +137,9 @@ fn build() -> [u8; BUILD_LEN] {
+             }
+             bytes.push(0);
+         }
++        // Translations made before 16-bit table accesses moved their bits as
++        // integers (Kalaga rdna 0099) are not reused.
++        bytes.extend_from_slice(b"kalaga-half-bits-1\0");
+         // And which clean-up passes ran over the translated code.
+         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index d51d1f4..1ad2cd1 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -1633,6 +1633,14 @@ thread_local! {
+     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+ }
+ 
++/// `VICTORY_HALF_BITS=0`: 16-bit typed buffer accesses through a view of a
++/// table go by way of 32-bit floats as before, instead of moving their bits as
++/// unsigned integers (the face network: fxceless/victory-fork #927).
++fn half_bits() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_HALF_BITS").is_none_or(|v| v != "0"))
++}
++
+ /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
+ /// ([`super::own_bits`]).
+ fn own_bits_on() -> bool {
+@@ -7511,7 +7519,11 @@ impl<'a> Lower<'a> {
+                 let props = if un.starts_with("buffer_load_format")
+                     || un.starts_with("buffer_store_format")
+                 {
+-                    (10 | u, 0x409)
++                    // (Unsigned integers where the access moves halves.)
++                    let halves = un.contains("_format_d16_")
++                        && half_bits()
++                        && used.is_some_and(|u| u.root == RootType::Table);
++                    (10 | u, if halves { 0x405 } else { 0x409 })
+                 } else if !counted
+                     && *idxen
+                     && format.is_none()
+@@ -12836,6 +12848,13 @@ impl<'a> Lower<'a> {
+             .copied()
+             .ok_or("an untracked buffer")?;
+         let used = self.used_kind(src);
++        // Sixteen bits a channel through a view of a table: the bits go as
++        // they are, as unsigned integers (fxceless/victory-fork #927). The
++        // face network keeps its tensors in R16G16B16A16_UINT / R16_UINT views
++        // in its tables; moved as floats they read 0, or were flushed as
++        // denormals, and no character's mouth moved. `VICTORY_HALF_BITS=0`
++        // keeps the float path.
++        let halves = d16 && typed && half_bits() && used.is_some_and(|u| u.root == RootType::Table);
+         let (base, extra) = self.built_offset(src)?;
+         if base != 0 {
+             let b = self.s.m.i32(base);
+@@ -13081,7 +13100,7 @@ impl<'a> Lower<'a> {
+                 // noise). shortcut: that is known of the views a program
+                 // picks from the heap, not of those in its tables; and the
+                 // handle stays a float one, whose bits the drivers pass.
+-                let integer = if typed { self.integer_view(src)? } else { None };
++                let integer = if typed && !halves { self.integer_view(src)? } else { None };
+                 let mut wide = Vec::new();
+                 for k in 0..count {
+                     let mut x = vals[(k / 2) as usize];
+@@ -13089,6 +13108,11 @@ impl<'a> Lower<'a> {
+                         let k16 = self.s.m.i32(16);
+                         x = self.s.m.bin(c, Bin::LShr, x, k16);
+                     }
++                    if halves {
++                        let low = self.s.m.i32(0xffff);
++                        wide.push(self.s.m.bin(c, Bin::And, x, low));
++                        continue;
++                    }
+                     let f32t = self.s.t.f32;
+                     let f = self
+                         .s
+@@ -13113,13 +13137,19 @@ impl<'a> Lower<'a> {
+                 if count != 4 || *offen || *offset != 0 {
+                     return Err("a typed buffer store of some channels or at an offset");
+                 }
+-                args.push(self.handle(site, src, false, (10 | u, 0x409))?);
++                // Four unsigned integers for halves, four floats otherwise.
++                let component = if halves { 0x405 } else { 0x409 };
++                args.push(self.handle(site, src, false, (10 | u, component))?);
+                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+                 for x in vals {
+-                    let f = self.as_float(x);
+-                    args.push(self.nan_guard(f, false));
++                    if halves {
++                        args.push(x);
++                    } else {
++                        let f = self.as_float(x);
++                        args.push(self.nan_guard(f, false));
++                    }
+                 }
+-                (69, "bufferStore.f32")
++                (69, if halves { "bufferStore.i32" } else { "bufferStore.f32" })
+             } else {
+                 match index {
+                     // A raw buffer (stride 1) written by index: the index is the byte.
+@@ -13179,16 +13209,23 @@ impl<'a> Lower<'a> {
+             if uav {
+                 self.s.flags |= flags::TYPED_UAV_LOADS;
+             }
+-            let h = self.handle(site, src, false, (10 | u, 0x409))?;
+             let index = index.unwrap_or(self.s.m.i32(0));
+-            self.s.op(
+-                c,
+-                "bufferLoad.f32",
+-                Attr::ReadOnly,
+-                self.s.t.res_ret,
+-                68,
+-                &[h, index, iu],
+-            )
++            if halves {
++                let h = self.handle(site, src, false, (10 | u, 0x405))?;
++                let i32t = self.s.t.i32;
++                let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
++                self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
++            } else {
++                let h = self.handle(site, src, false, (10 | u, 0x409))?;
++                self.s.op(
++                    c,
++                    "bufferLoad.f32",
++                    Attr::ReadOnly,
++                    self.s.t.res_ret,
++                    68,
++                    &[h, index, iu],
++                )
++            }
+         } else {
+             let mask = self.s.m.i8((1u8 << count) - 1);
+             let align = self.s.m.i32(4);
+@@ -13240,16 +13277,20 @@ impl<'a> Lower<'a> {
+         if d16 {
+             // Two f16 channels per VGPR (an odd last high half 0); the low
+             // 16 bits of an integer view's (see the stores above).
+-            let integer = if typed { self.integer_view(src)? } else { None };
++            let integer = if typed && !halves { self.integer_view(src)? } else { None };
+             let k16 = self.s.m.i32(16);
+             let i32t = self.s.t.i32;
+             for k in 0..count.div_ceil(2) {
+                 let mut x = None;
+                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
+                     let f = self.s.m.extract(c, r, ch);
+-                    let mut h = self
+-                        .s
+-                        .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
++                    let mut h = if halves {
++                        let low = self.s.m.i32(0xffff);
++                        self.s.m.bin(c, Bin::And, f, low)
++                    } else {
++                        self.s
++                            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
++                    };
+                     if let Some((int, _)) = integer {
+                         let bits = self.as_int(f);
+                         let low = self.s.m.i32(0xFFFF);
+-- 
+2.55.0.windows.5
+

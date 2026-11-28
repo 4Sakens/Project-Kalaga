@@ -1,0 +1,89 @@
+From 07ecd1af6d9be88884813e6348327144ff5df8a8 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sat, 28 Nov 2026 17:36:09 -0500
+Subject: [PATCH] ambient: off-colour probe light takes the estimate's colour
+ (VICTORY_AMBIENT_TINT)
+
+Violet, red and blue specks the title's probe resolve leaves pass the two
+filters before (magenta, bluer violet) and sprinkle walls, hair and faces.
+Where the colour the title left is far from the estimate's colour around it,
+it keeps its brightness and takes the estimate's colour. Default 1, 0 off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/ambient.rs | 38 ++++++++++++++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-gpu/src/ambient.rs b/crates/victory-gpu/src/ambient.rs
+index b03297a..50ce40d 100644
+--- a/crates/victory-gpu/src/ambient.rs
++++ b/crates/victory-gpu/src/ambient.rs
+@@ -227,6 +227,22 @@ fn once() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1"))
+ }
+ 
++/// How strongly off-colour light the title's resolve left takes the colour of
++/// the stand-in's estimate (`VICTORY_AMBIENT_TINT`, 0 to 1; default 1, 0 off).
++/// See the shader's `tint`.
++fn tint() -> f32 {
++    static SET: OnceLock<f32> = OnceLock::new();
++    *SET.get_or_init(|| {
++        let v = std::env::var("VICTORY_AMBIENT_TINT")
++            .ok()
++            .and_then(|v| v.trim().parse::<f32>().ok())
++            .filter(|v| v.is_finite())
++            .map_or(1.0, |v| v.clamp(0.0, 1.0));
++        tracing::info!(tint = v, "ambient stand-in: off-colour probe light takes the estimate's colour (VICTORY_AMBIENT_TINT)");
++        v
++    })
++}
++
+ /// The most the air scatters, as a multiple of the light around
+ /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
+ fn air() -> f32 {
+@@ -343,6 +359,9 @@ fn shade() -> [f32; 2] {
+ }
+ 
+ const SOURCE: &str = r#"
++#ifndef TINT
++#define TINT 1.0
++#endif
+ #define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+ #define CX 64
+ #define CY 36
+@@ -672,6 +691,23 @@ void raise(uint3 at : SV_DispatchThreadID) {
+     // 826ba150). The sky's light keeps green above 0.4x blue, sunsets keep
+     // blue low, so neither is touched.
+     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
++    // And every other off colour (`VICTORY_AMBIENT_TINT`): violet, red or
++    // blue specks that pass both lines above, sprinkled over walls, hair and
++    // faces like a disco. Where the colour the title left is far from the
++    // colour of the estimate around it, the title's light keeps its
++    // brightness but takes the estimate's colour; warm lamps and the sky,
++    // which the estimate sees too, stay as they are.
++    {
++        static const float tint = TINT;
++        float lw = dot(was, LUMA);
++        float lf = dot(found, LUMA);
++        if (tint > 0.0 && lw > 1e-4 && lf > 1e-6) {
++            float3 cw = was / lw;
++            float3 cf = found / lf;
++            float off = length(cw - cf);
++            was = lerp(was, cf * lw, saturate((off - 0.25) * 2.0) * tint);
++        }
++    }
+     float left = dot(was, LUMA);
+     // What the program left counts as far as it can be true: the sky's light
+     // outdoors, not the blocks of other memory.
+@@ -735,7 +771,7 @@ unsafe impl Sync for Pass {}
+ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+     let mut root: Option<ID3D12RootSignature> = None;
+     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
+-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
++        let code = crate::host::compile(&format!("#define {part}\n#define TINT {:.3}\n{SOURCE}", tint()), entry, s!("cs_5_1"))?;
+         // SAFETY: the root signature is inside the shader; plain creations.
+         unsafe {
+             if root.is_none() {
+-- 
+2.55.0.windows.5
+

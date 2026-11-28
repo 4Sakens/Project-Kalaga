@@ -534,10 +534,34 @@ from card memory, but it no longer shows black. foxhound behaves the same.
   mouse. That click is not passed on as a shot. `VICTORY_KBM_AUTOLOCK=0`
   keeps only the toggle keys. Verified in the log (`mouse look locked ...
   by_click=false` at start).
-- **Presets: `VICTORY_DISPLAY_MODE=1920x1080`.** On a 4K monitor the title was
-  told 3840x2160 while the presets draw at 1080p, and its menus and HUD came
-  out much too big. With 1920x1080 reported, the prompts were their normal
-  size.
+- **HUD twice its size on Series X: `rx7600-rdna-quality` now outputs 4K.**
+  The title lays the Series X HUD out for its 4K output. With the output cut
+  to 1080p (`VICTORY_OUTPUT=1920x1080`), the minimap and prompts covered a
+  third and half of the screen. `VICTORY_DISPLAY_MODE` does not reach this:
+  the title uses its own mode list (`resolution.rs`). It was added to the
+  presets in 9aaa560 and is removed again. The normal-size prompt seen then
+  was on the Series S profile. The quality preset is now Series X at its 4K
+  output drawn at 2/3 (2573x1447) and brought up by the title's upscaler. The
+  HUD is the right size, and the frame cost the same (6-8 fps against ~6; the
+  CPU is the wall).
+- **rdna 0098: no more disco specks (`VICTORY_AMBIENT_TINT`, default 1).**
+  Violet, red and blue specks the title's probe resolve leaves got past both
+  existing filters (magenta, bluer violet) and covered walls, hair and faces.
+  Where the colour the title left is far from the stand-in estimate's colour,
+  that light keeps its brightness and takes the estimate's colour. Together
+  with `VICTORY_AMBIENT_SPECULAR=0`, the parole-office cutscene's faces went
+  from speckled to clean.
+- **rdna 0099: mouths move (`VICTORY_HALF_BITS`, default on).** The face
+  network (`compute_graph_ops`, `ped_standard_head_cs`) keeps its tensors in
+  `R16G16B16A16_UINT` / `R16_UINT` views in its descriptor tables. 16-bit
+  typed accesses through table views went by way of floats and read 0 (or
+  were flushed as denormals). The tree already handled views picked from the
+  heap, but not tables. Ported from fxceless/victory-fork #927
+  (tippythetaidum), translator part only: the GPU side that remakes float
+  views as unsigned ones is not taken, because the title's views are already
+  unsigned. A cache-key marker forces retranslation. victory-shader: 332
+  passed, 5 ignored. In the boat cutscene the talking character's mouth opens
+  and closes with his lines.
 - **Seen, not fixed:** stretched faces and arms on some characters (one or two
   vertices of a skinned mesh in the wrong place). It is fork issue #1301,
   also on an RX 7600 XT, and still open there. Turning the renderer ports off
