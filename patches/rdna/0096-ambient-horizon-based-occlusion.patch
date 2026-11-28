@@ -1,0 +1,181 @@
+From 9723b914821f3ec5ca88454a0089b4286f247c7c Mon Sep 17 00:00:00 2001
+From: k <k@k>
+Date: Sat, 28 Nov 2026 14:18:16 -0500
+Subject: [PATCH 96/96] ambient: horizon-based occlusion for the indirect
+ light's stand-in (VICTORY_AMBIENT_AO)
+
+The stand-in for the title's ray-traced indirect light shaded only
+creases: 12 points within 0.6 m, counted by how far each rises above the
+surface. VICTORY_AMBIENT_AO=<strength>[,<radius m>] replaces that with
+horizon-based occlusion: four screen-space slices of the hemisphere,
+six steps a side out to the radius, the cosine-weighted visible arc of
+each (Jimenez et al. 2016's slice integral), plus their multi-bounce fit
+for a mean albedo of 0.4 so creases are not darker than real. Unset or
+0: the creases, as before. A test compiles every part of the stand-in's
+source with D3DCompile, as at run time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01G6tkVHCftUUQbGm5NirGaG
+---
+ crates/victory-gpu/src/ambient.rs | 110 +++++++++++++++++++++++++++++-
+ 1 file changed, 108 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-gpu/src/ambient.rs b/crates/victory-gpu/src/ambient.rs
+index 4b1e813..b03297a 100644
+--- a/crates/victory-gpu/src/ambient.rs
++++ b/crates/victory-gpu/src/ambient.rs
+@@ -308,6 +308,25 @@ fn frame_ms(role: Role) -> f32 {
+     dt
+ }
+ 
++/// Strength (0 to 1) and radius in metres of the horizon-based occlusion
++/// that takes the creases' place (`VICTORY_AMBIENT_AO=<strength>[,<radius>]`;
++/// unset or 0: the creases' shade, as before). The creases look at 12 points
++/// within 0.6 m and count how far each rises above the surface; this finds
++/// the horizon in four slices out to the radius (1.5 m when not given), so
++/// the space under a car, a doorway or a room's corners is darker by how
++/// much of the sky it really hides.
++fn horizon() -> [f32; 2] {
++    static SET: OnceLock<[f32; 2]> = OnceLock::new();
++    *SET.get_or_init(|| parse_horizon(&std::env::var("VICTORY_AMBIENT_AO").unwrap_or_default()))
++}
++
++fn parse_horizon(set: &str) -> [f32; 2] {
++    let mut parts = set.split(',').map(|v| v.trim().parse::<f32>().ok());
++    let strength = parts.next().flatten().filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(0.0, 1.0));
++    let radius = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0).map_or(1.5, |v| v.min(8.0));
++    if strength > 0.0 { [strength, radius] } else { [0.0, 0.0] }
++}
++
+ /// Strength and radius of the creases' shade.
+ fn shade() -> [f32; 2] {
+     static SET: OnceLock<[f32; 2]> = OnceLock::new();
+@@ -335,7 +354,7 @@ cbuffer Set : register(b0) {
+     float near; float tan_y; uint width; uint height;
+     float follow; float most; float air; uint probe;
+     float jump; float fresh; float dt; float least;
+-    float once; float pad_once0; float pad_once1; float pad_once2;
++    float once; float ao; float ao_radius; float pad_once2;
+ };
+ Texture2D<float> depth : register(t0);
+ // Cells: the light they send out (then, at CELLS, the slow mean), from
+@@ -548,7 +567,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
+     float open = 1.0;
+     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
+     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
+-    if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
++    if (ao <= 0.0 && strength > 0.0 && px >= 1.5 && c.z < 400.0) {
+         float sum = 0.0;
+         const int N = 12;
+         for (int i = 0; i < N; i++) {
+@@ -561,6 +580,61 @@ void raise(uint3 at : SV_DispatchThreadID) {
+         }
+         open = saturate(1.0 - strength * 2.0 * sum / N);
+     }
++    // Horizon-based occlusion (`VICTORY_AMBIENT_AO`), in place of the
++    // creases' shade: in four slices of the half sphere above the surface,
++    // the highest point of the scene seen within `ao_radius` on either side
++    // of the point bounds the sky of that slice, and the cosine-weighted
++    // share of it left open is the light that comes in (the slice integral
++    // of Jimenez et al. 2016, "Practical Real-Time Strategies for Accurate
++    // Indirect Occlusion"). Then the light bounced back by what occludes it
++    // (their fit for a mean albedo), so creases are not darker than they are.
++    float ao_px = min(ao_radius * size.y / (2.0 * tan_y * c.z), 96.0);
++    if (ao > 0.0 && ao_px >= 2.0 && c.z < 400.0) {
++        const float PI = 3.14159265;
++        const int DIRS = 4;
++        const int STEPS = 6;
++        float3 view = normalize(-c);
++        float vis = 0.0;
++        float jitter = frac(noise * 7.13 + 0.37);
++        for (int i = 0; i < DIRS; i++) {
++            float a = (i + noise) * (PI / DIRS);
++            float2 d2 = float2(cos(a), sin(a));
++            // Screen y grows downwards, the eye's y upwards ([`seen`]).
++            float3 dir = float3(d2.x, -d2.y, 0.0);
++            float3 ortho = dir - dot(dir, view) * view;
++            float3 axis = normalize(cross(dir, view) + float3(1e-9, 0, 0));
++            float3 pn = n - axis * dot(n, axis);
++            float pl = max(length(pn), 1e-4);
++            float cos_n = saturate(dot(pn, view) / pl);
++            float ang_n = (dot(ortho, pn) < 0.0 ? -1.0 : 1.0) * acos(cos_n);
++            float hc[2] = { -1.0, -1.0 };
++            for (int side = 0; side < 2; side++) {
++                float2 step2 = d2 * (side == 0 ? -1.0 : 1.0);
++                for (int k = 0; k < STEPS; k++) {
++                    float t = (k + jitter) / STEPS;
++                    float2 o = step2 * (t * t * ao_px + 1.0);
++                    float3 q = seen(p + int2(round(o)), size) - c;
++                    float qq = dot(q, q);
++                    float h = dot(q, view) * rsqrt(qq + 1e-8);
++                    float fall = saturate(1.0 - qq / (ao_radius * ao_radius));
++                    hc[side] = max(hc[side], lerp(-1.0, h, fall));
++                }
++            }
++            float h0 = -acos(clamp(hc[0], -1.0, 1.0));
++            float h1 = acos(clamp(hc[1], -1.0, 1.0));
++            h0 = ang_n + max(h0 - ang_n, -PI / 2.0);
++            h1 = ang_n + min(h1 - ang_n, PI / 2.0);
++            float sn = sin(ang_n);
++            vis += pl * 0.25 * ((-cos(2.0 * h0 - ang_n) + cos_n + 2.0 * h0 * sn)
++                              + (-cos(2.0 * h1 - ang_n) + cos_n + 2.0 * h1 * sn));
++        }
++        vis = saturate(vis / DIRS);
++        // Multiple bounces, for an albedo of about 0.4.
++        float3 alb = float3(0.4, 0.4, 0.4);
++        float3 a3 = 2.0404 * alb - 0.3324, b3 = -4.7951 * alb + 0.6417, c3 = 2.7552 * alb + 0.6903;
++        float bounced = max(vis, ((vis * a3.x + b3.x) * vis + c3.x) * vis);
++        open = lerp(1.0, saturate(bounced), saturate(ao));
++    }
+     float3 found;
+     if (constant > 0.0) {
+         found = float3(1.0, 0.98, 0.94) * constant * open;
+@@ -885,6 +959,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
+     words[14] = (frame_ms(role) / 1000.0).to_bits();
+     words[16] = if once() { 1.0f32 } else { 0.0 }.to_bits();
++    let [ao, ao_radius] = horizon();
++    words[17] = ao.to_bits();
++    words[18] = ao_radius.to_bits();
+     let l = &list.list;
+     // SAFETY: an open list with the heap of the views set; the title's
+     // program has just used both views, so their textures are in the states
+@@ -954,6 +1031,35 @@ mod tests {
+         assert_eq!(parse_band("x,1"), None);
+     }
+ 
++    #[test]
++    fn horizon_settings() {
++        assert_eq!(parse_horizon(""), [0.0, 0.0]);
++        assert_eq!(parse_horizon("0"), [0.0, 0.0]);
++        assert_eq!(parse_horizon("off"), [0.0, 0.0]);
++        assert_eq!(parse_horizon("1"), [1.0, 1.5]);
++        assert_eq!(parse_horizon("0.7, 2"), [0.7, 2.0]);
++        assert_eq!(parse_horizon("3,99"), [1.0, 8.0]);
++    }
++
++    /// Every program of the stand-in compiles (D3DCompile, as at run time):
++    /// a mistake in the source would otherwise only show as no stand-in.
++    #[cfg(windows)]
++    #[test]
++    fn every_part_compiles() {
++        for (part, entry) in [
++            ("KEEP", windows::core::s!("keep")),
++            ("KEEP", windows::core::s!("mean")),
++            ("PLACE", windows::core::s!("place")),
++            ("GATHER", windows::core::s!("gather")),
++            ("AIR", windows::core::s!("clear_air")),
++            ("REFLECT", windows::core::s!("reflect_light")),
++            ("RAISE", windows::core::s!("raise")),
++        ] {
++            let compiled = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, windows::core::s!("cs_5_1"));
++            assert!(compiled.is_ok(), "{part}: {compiled:?}");
++        }
++    }
++
+     #[test]
+     fn specular_settings() {
+         assert_eq!(parse_specular(""), None);
+-- 
+2.43.0
+

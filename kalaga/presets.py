@@ -137,6 +137,16 @@ _FEEL = {
 # Once, on a fresh build: every pipeline the title creates is built at once
 # (not only those an earlier run asked for), so the driver's own cache holds
 # them for later runs. The first run is slower; later runs stutter less.
+# Series X's textures, shadows and effects drawn at the Series S pixel count:
+# 1080p output at the lowest scale the title's upscaler takes (0.67, VIctory-
+# RDNA's author: lower made textures jump or crash), 1286x723 against Series
+# S's 1280x720. The sharper Series X assets for about Series S's GPU cost in
+# pixels (its effects still cost more), within the 8 GB Series X texture cap.
+_SERIES_X_1080P_LITE = {
+    "VICTORY_OUTPUT": "1920x1080",
+    "VICTORY_RENDER_SCALE": "0.67",
+}
+
 _FIRST_RUN = {
     "VICTORY_EARLY_ALL": "1",
 }
@@ -175,6 +185,10 @@ _RDNA_BASE = {
     # blue sky (eyes and floors glowing blue indoors); water and glass keep
     # the title's. foxhound's launcher sets 1. Under 0.15 ms a frame.
     "VICTORY_AMBIENT_SPECULAR": "1",
+    # rdna 0096: horizon-based occlusion for that stand-in instead of the
+    # creases' shade: under cars, in doorways and room corners the light is
+    # held back by how much of the sky they really hide (strength, metres).
+    "VICTORY_AMBIENT_AO": "0.8,1.5",
     "VICTORY_CARD_BUFFERS_MIN_MB": "1",
 }
 _RDNA_FAST = {
@@ -225,6 +239,10 @@ _RDNA_SAFE = {
     "VICTORY_THIN_BAKE": "0",
     # and every frame shown on a first start (rdna 0093 holds the loading screen).
     "VICTORY_FIRST_HOLD": "0",
+    # and the creases' shade instead of horizon occlusion (rdna 0096),
+    "VICTORY_AMBIENT_AO": "0",
+    # and textures made in PC memory left there (rdna 0095).
+    "VICTORY_TEXTURES_BACK": "0",
 }
 _RDNA_COMMON = {**_RDNA_BASE, **_THIRTY_TWO_GB, **_PIPELINE_BOOK, **_FEEL}
 
@@ -265,6 +283,13 @@ PRESETS: dict[str, Preset] = {
             checkout="rdna",
             console="series-x",
             env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_1080P_BALANCED, **_EIGHT_GB_SERIES_X},
+        ),
+        Preset(
+            name="rx7600-rdna-xlite",
+            summary="VIctory-RDNA, Series X textures and effects drawn at Series S's pixel count (1080p at 0.67)",
+            checkout="rdna",
+            console="series-x",
+            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_1080P_LITE, **_EIGHT_GB_SERIES_X},
         ),
         Preset(
             name="rx7600-rdna-6core",

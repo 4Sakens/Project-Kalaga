@@ -287,8 +287,9 @@ QUALITY_SLACK = 0.85
 
 
 def picture_rank(env: dict[str, str], console: str) -> int:
-    """Higher = better picture: Series X native 1080p > Series X at a lower
-    render scale > Series S."""
+    """Higher = better picture: Series X native 1080p > Series X at 0.8 >
+    Series X at its lowest scale (Series X assets at Series S's pixels) >
+    Series S."""
 
     if console != "series-x":
         return 1
@@ -296,7 +297,9 @@ def picture_rank(env: dict[str, str], console: str) -> int:
         scale = float(env.get("VICTORY_RENDER_SCALE", "0.667"))
     except ValueError:
         scale = 0.667
-    return 3 if scale >= 0.99 else 2
+    if scale >= 0.99:
+        return 4
+    return 3 if scale >= 0.79 else 2
 
 
 @dataclass

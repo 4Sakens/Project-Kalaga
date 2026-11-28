@@ -1,0 +1,329 @@
+From 77f361ba45f3c6ec81c1e0748a07243cf63bb824 Mon Sep 17 00:00:00 2001
+From: k <k@k>
+Date: Sat, 28 Nov 2026 14:15:32 -0500
+Subject: [PATCH 95/96] textures: move host copies made in the PC's memory back
+ to the card when it has room again (VICTORY_TEXTURES_BACK)
+
+A texture that arrived while the card was full was made in the PC's
+memory (VICTORY_TEXTURES_IN_PC) and stayed there for the rest of the run,
+read over the bus: a long session drifted slower. Once a second, while
+the card has room with a tenth of its budget to spare, up to 256 MB of
+such copies are made again on the card: their slots are due at the next
+texture pass, which uploads the new copy, and each slot keeps showing the
+old copy until that upload has run (then grown -> levels_changed_after
+makes it from the new one), as for a copy replaced by one with more
+levels. VICTORY_TEXTURES_BACK=0: they stay where they were made.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01G6tkVHCftUUQbGm5NirGaG
+---
+ crates/victory-gpu/src/descriptor/host.rs |  34 +++++
+ crates/victory-gpu/src/draw.rs            |  12 ++
+ crates/victory-gpu/src/host.rs            |   1 +
+ crates/victory-gpu/src/resource.rs        | 172 +++++++++++++++++++++-
+ 4 files changed, 214 insertions(+), 5 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 960786e..2694c41 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -675,6 +675,17 @@ static SHORT: Mutex<(std::collections::BTreeSet<u64>, std::collections::BTreeMap
+ /// which its slots wait for the next notice of its memory.
+ const SHORT_IN_A_ROW: u32 = 8;
+ 
++/// Placed textures (by the start of their memory) whose host copy is made
++/// again (`crate::resource::promote_from_pc`): their slots are due at the
++/// next texture pass ([`HostHeap::texture_slots_reupload`]).
++static REUPLOAD: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++
++/// The host copy of the placed texture at `start` is to be made again and
++/// uploaded: its slots are due at the next texture pass.
++pub(crate) fn reupload(start: u64) {
++    REUPLOAD.lock().unwrap_or_else(|e| e.into_inner()).push(start);
++}
++
+ /// The placed texture at `start` was filled with less than was mapped.
+ pub(crate) fn read_short(start: u64) {
+     let mut short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
+@@ -2235,6 +2246,29 @@ impl HostHeap {
+         slots.len()
+     }
+ 
++    /// Makes the slots of the textures whose host copy is made again
++    /// ([`reupload`]) due from the next frame on. Returns how many.
++    pub(crate) fn texture_slots_reupload(&self, frame: u64) -> usize {
++        if self.sampler {
++            return 0;
++        }
++        let starts = std::mem::take(&mut *REUPLOAD.lock().unwrap_or_else(|e| e.into_inner()));
++        if starts.is_empty() {
++            return 0;
++        }
++        let mut slots: Vec<u32> = {
++            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
++            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
++        };
++        slots.sort_unstable();
++        slots.dedup();
++        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
++        for &slot in &slots {
++            textures.changed(slot, frame, frame + 1);
++        }
++        slots.len()
++    }
++
+     /// Makes the slots of the textures filled with less than was mapped
+     /// ([`read_short`]) due from the next frame on. Returns how many.
+     pub(crate) fn texture_slots_short(&self, frame: u64) -> usize {
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 251f584..ac64ddc 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -2775,6 +2775,7 @@ impl State {
+         // wrote since the last pass are due again.
+         host.texture_slots_remapped(frame);
+         host.texture_slots_short(frame);
++        host.texture_slots_reupload(frame);
+         // The slots of textures whose first level with memory (levels on
+         // demand), or whose host copy for one with more levels, changed since
+         // the last pass are made again from it; those whose new view's upload
+@@ -3036,6 +3037,17 @@ impl State {
+             let shows_other = !baking
+                 && crate::resource::held_only()
+                 && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle));
++            // A texture whose host copy moves from the PC's memory back to
++            // the card (`resource::promote_from_pc`): the slot goes on showing
++            // the old copy until the new one's upload has run, as above.
++            let shows_other = shows_other
++                || (!baking
++                    && heap.handle(index).and_then(crate::descriptor::view).is_some_and(|view| {
++                        match crate::descriptor::host::placed_texture(&view).as_ref().unwrap_or(&view) {
++                            &View::Shader(resource, _) => crate::resource::promoting(resource as This),
++                            _ => false,
++                        }
++                    }));
+             // A slot that shows nothing of it yet, or something else, shows it
+             // when the upload has run too.
+             let late = !shows_other
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index ba87989..3511262 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -568,6 +568,7 @@ fn sweep() {
+     crate::shadow::let_go_idle();
+     crate::texture::let_go_idle();
+     crate::resource::let_go_idle();
++    crate::resource::promote_from_pc();
+ }
+ 
+ /// The number of the newest submission begun, and of the newest of which all
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 7a5d606..9b537fc 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1732,6 +1732,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
+             return None;
+         };
+         r.host.refused_until.store(0, Relaxed);
++        if textures_in_pc() && fills(&r.desc) && !crate::host::in_card_heap(&texture) {
++            IN_PC_AT.lock().unwrap_or_else(|e| e.into_inner()).insert(this as usize);
++        }
+         let twin = twin_texture(&r.desc, &texture);
+         // One line per depth texture with unordered access: its address is
+         // the one target dumps and the captured frame's list of commands
+@@ -1813,14 +1816,40 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
+ /// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
+ /// which ended runs 20 and 24.
+ #[cfg(windows)]
+-pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+-    use std::sync::atomic::Ordering::Relaxed;
+-    const WITHOUT_BUDGET: u64 = 4 << 30;
++fn texture_limit() -> Option<u64> {
+     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+-    let limit = *LIMIT.get_or_init(|| {
++    *LIMIT.get_or_init(|| {
+         let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+         mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+-    });
++    })
++}
++
++/// Bytes of host copies that may move from the PC's memory back to the card
++/// now ([`promote_from_pc`]): what [`room`] still allows, less a tenth of the
++/// budget, so a copy moved back does not soon find the card full again.
++#[cfg(windows)]
++fn promote_room(memory: Option<[u64; 4]>) -> u64 {
++    use std::sync::atomic::Ordering::Relaxed;
++    let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
++    if let Some(limit) = texture_limit() {
++        return (limit - limit / 10).saturating_sub(filled);
++    }
++    match memory {
++        Some([budget, used, ..]) => {
++            let used = used.saturating_sub(crate::pool::texture_room())
++                + crate::shadow::card_room_kept()
++                + targets_room_kept();
++            (budget / 100 * room_percent().saturating_sub(10)).saturating_sub(used)
++        }
++        None => 0,
++    }
++}
++
++#[cfg(windows)]
++pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
++    use std::sync::atomic::Ordering::Relaxed;
++    const WITHOUT_BUDGET: u64 = 4 << 30;
++    let limit = texture_limit();
+     // (With the tiles of the copies made level by level, whose own bytes
+     // count as none: `crate::tiles`.)
+     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+@@ -2595,6 +2624,137 @@ thread_local! {
+ #[cfg(windows)]
+ pub(crate) static IN_PC_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+ 
++/// Title textures (by address) whose host copy was made in the PC's memory:
++/// moved back to the card once it has room again ([`promote_from_pc`]).
++#[cfg(windows)]
++static IN_PC_AT: std::sync::Mutex<std::collections::BTreeSet<usize>> =
++    std::sync::Mutex::new(std::collections::BTreeSet::new());
++
++/// Title textures (by address) being moved back to the card, and when
++/// ([`promote_from_pc`]): a texture pass that takes one of their slots
++/// uploads the new copy and leaves the slot as it is until that upload has
++/// run (`draw.rs`, as a slot that shows an earlier view of its texture).
++#[cfg(windows)]
++static PROMOTING: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
++    std::sync::Mutex::new(std::collections::BTreeMap::new());
++
++/// Whether `this` is being moved back to the card ([`PROMOTING`]).
++#[cfg(windows)]
++pub(crate) fn promoting(this: This) -> bool {
++    let promoting = PROMOTING.lock().unwrap_or_else(|e| e.into_inner());
++    !promoting.is_empty() && promoting.contains_key(&(this as usize))
++}
++
++/// Since the start: host copies moved back from the PC's memory to the card,
++/// and their bytes.
++#[cfg(windows)]
++pub(crate) static PROMOTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++
++/// Whether copies made in the PC's memory move back to the card when it has
++/// room again (`VICTORY_TEXTURES_BACK=0`: they stay where they were made).
++#[cfg(windows)]
++fn textures_back() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_BACK").map_or(true, |v| v.trim() != "0"))
++}
++
++/// Host copies made in the PC's memory while the card was full
++/// ([`textures_in_pc`]) are made again on the card once it has room: up to
++/// 256 MB a sweep (once a second), within [`promote_room`]. Without this,
++/// every texture that arrived in a full moment was read over the bus for the
++/// rest of the run, and a long session drifted slower. As a copy replaced
++/// by one with more levels ([`want_level`]): the old copy is kept until the
++/// slots that show it are made again from the new one, after its upload.
++#[cfg(windows)]
++pub(crate) fn promote_from_pc() {
++    use std::sync::atomic::Ordering::Relaxed;
++    const PER_SWEEP: u64 = 256 << 20;
++    if !textures_in_pc() || !textures_back() {
++        return;
++    }
++    // Those whose move began seconds ago: their uploads have run and their
++    // slots were made again from the new copies by now.
++    PROMOTING
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .retain(|_, at| !crate::host::long_ago(*at, 3000, 8));
++    let candidates: Vec<usize> = {
++        let set = IN_PC_AT.lock().unwrap_or_else(|e| e.into_inner());
++        if set.is_empty() {
++            return;
++        }
++        set.iter().copied().collect()
++    };
++    let memory = crate::host::host().and_then(|h| h.video_memory());
++    if !room(memory) {
++        return;
++    }
++    let mut left = promote_room(memory).min(PER_SWEEP);
++    let mut done: Vec<usize> = Vec::new();
++    let (mut moved, mut bytes) = (0u64, 0u64);
++    {
++        // Held while a texture is looked at: one leaves the table before it
++        // is freed (`Drop for Resource`).
++        let all = textures();
++        for at in candidates {
++            if left == 0 {
++                break;
++            }
++            if !all.contains(&at) {
++                done.push(at);
++                continue;
++            }
++            // SAFETY: in the table, under its lock (above).
++            let r = unsafe { &*(at as *const Resource) };
++            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
++            let Some((host, _)) = made.as_ref() else {
++                // Let go meanwhile: made again wherever there is room then.
++                done.push(at);
++                continue;
++            };
++            if crate::host::in_card_heap(&host.texture) || !r.host.placed.load(Relaxed) {
++                done.push(at);
++                continue;
++            }
++            if host.bytes > left {
++                continue;
++            }
++            left -= host.bytes;
++            bytes += host.bytes;
++            moved += 1;
++            // Under the lock, as in `want_level`.
++            crate::texture::unstage(at as This);
++            r.host.grown.store(true, Relaxed);
++            if let Some(old) = made.take() {
++                REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
++            }
++            drop(made);
++            // Its slots are due at the next texture pass, which makes the copy
++            // on the card and uploads it; once that has run, the slots are
++            // made from it (`grown`: `crate::descriptor::host::levels_changed_after`).
++            PROMOTING.lock().unwrap_or_else(|e| e.into_inner()).insert(at, crate::host::moment());
++            crate::descriptor::host::reupload(r.data() as u64);
++            done.push(at);
++        }
++    }
++    if !done.is_empty() {
++        let mut set = IN_PC_AT.lock().unwrap_or_else(|e| e.into_inner());
++        for at in done {
++            set.remove(&at);
++        }
++    }
++    if moved > 0 {
++        let n = PROMOTED[0].fetch_add(moved, Relaxed) + moved;
++        PROMOTED[1].fetch_add(bytes, Relaxed);
++        tracing::info!(
++            moved,
++            mb = bytes >> 20,
++            so_far = n,
++            "host copies made in the PC's memory moved back to the card, which has room again (VICTORY_TEXTURES_BACK=0: they stay)"
++        );
++    }
++}
++
+ /// While it lives, the host textures this thread makes for textures the title
+ /// fills go into the PC's memory ([`textures_in_pc`]).
+ #[cfg(windows)]
+@@ -2980,6 +3140,8 @@ impl Drop for Resource {
+             crate::texback::released(address);
+             crate::texlate::gone(address);
+             textures().remove(&address);
++            IN_PC_AT.lock().unwrap_or_else(|e| e.into_inner()).remove(&address);
++            PROMOTING.lock().unwrap_or_else(|e| e.into_inner()).remove(&address);
+             if !fills(&self.desc) {
+                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                 let at = self.data() as u64;
+-- 
+2.43.0
+

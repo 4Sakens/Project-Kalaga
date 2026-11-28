@@ -20,6 +20,7 @@ games.
 | Radeon Super Resolution, Radeon Boost | Off | Same reason |
 | Radeon Chill | Off | Caps the frame rate |
 | Texture Filtering Quality | High | Sharper textures at an angle for almost no cost |
+| **Radeon Image Sharpening (RIS 2)** | **On**, this profile only, 50–70 % | Contrast-adaptive sharpening of the finished picture, in the driver (search "Sharpen" in AMD Software). Takes the softness off the Series S picture (720p drawn, brought up to 1080p) for about 1–2 % of the frame rate. Turn it on before starting the game; it does not take effect in a running one |
 | Surface Format Optimization | Off | Can change how render targets are stored |
 | Tessellation Mode | Use application settings | |
 | Smart Access Memory / Resizable BAR | On (also in the BIOS: Above 4G Decoding + Re-Size BAR) | VIctory-RDNA's measurements were all with ReBAR on; its in-place memory path uses it |

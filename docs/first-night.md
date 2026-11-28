@@ -26,7 +26,7 @@ that and it carries on (finished steps are skipped or quick).
    slow on purpose: every pipeline is built as the game asks for it, so later
    runs are smooth. Expect stutter.
 6. **Prepares shaders** for each test preset (a few minutes each).
-7. **Test session**: five presets, 4 minutes each in the world (one of them, `rx7600-rdna-askgap`, differs only in how the runtime asks Windows about written memory: same picture, the fps decides). For each one,
+7. **Test session**: six presets, 4 minutes each in the world (one of them, `rx7600-rdna-askgap`, differs only in how the runtime asks Windows about written memory: same picture, the fps decides; `rx7600-rdna-xlite` is Series X textures and effects at Series S's pixel count). For each one,
    load the same save and stand still in the same spot for the first ~20 seconds
    (that is when the screenshot for the side-by-side is taken), then play
    normally. When it finishes, the best preset is written to `kalaga.toml`.
