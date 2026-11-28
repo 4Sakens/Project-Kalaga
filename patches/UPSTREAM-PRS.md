@@ -446,3 +446,27 @@ From readmet3xt-lab/foxhound 0.2.0-pre.5 (diff 3d52ac8a..7c535276):
   - fxceless `VICTORY_DYNAMIC_WAIT`: RDNA never settles under the lock there.
   - foxhound's wave32 underwater fix: AMD runs those shaders at wave64.
 - CI run 46174786771 (`perf2`) passed all required legs.
+
+## Seventeenth pass: first start, frame generation, measured tuning (2026-11-28)
+
+- **rdna 0093, from foxhound pre.5 #19: picture held on first start.** On a
+  cold start, while 64 or more pipelines are being built (for at most 120 s),
+  presents are skipped and the loading screen stays up. Before, the first scene
+  showed a black picture at 3–5 fps. The `safe` presets set
+  `VICTORY_FIRST_HOLD=0`.
+- **FSR 3 frame generation (VIctory-NVIDIA): not ported.** Upstream's df2daafe
+  makes it require DLSS upscaling on both consoles. On Series S, with the
+  title's own FidelityFX upscaler running alongside it, the title stopped on a
+  check seconds into the start (their issues #272, #308, #331). The RX 7600 has
+  no DLSS. For frame generation on AMD, use AFMF 2 in the driver; see
+  `docs/amd-settings.md`. The presets already run full screen for it.
+- **`kalaga tune` / `Tune-Kalaga.bat`.** Runs the picked preset as it is, then
+  once with each speed switch off, then as it is again. A switch is turned off
+  in `[launch.extra_env]` (with `--apply`) only if:
+  - turning it off is at least 4% faster, plus the drift between the preset's
+    two runs, and
+  - the 1% lows are no more than 5% worse.
+
+  Picture switches are measured only when named with `--switches`, and only
+  reported.
+- CI run 46176423291 (`tune`) passed all required legs.
