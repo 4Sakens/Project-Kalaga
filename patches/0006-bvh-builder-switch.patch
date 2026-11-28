@@ -1,0 +1,131 @@
+From 98d978f2817b07acb0ad1dc645a018e0c71b9044 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sat, 28 Nov 2026 15:17:38 -0500
+Subject: [PATCH] GPU: switch the ray-tracing structure builder on and off
+ while the title runs
+
+VICTORY_BVH_BUILDER_START=off starts with it off, VICTORY_BVH_BUILDER_AFTER=<s>
+switches it on that long after the title first asks for it, and F9 (while the
+title's window is in front) toggles it. With the builder on a frame takes
+seconds and the title streams its detailed models a few per frame, so a scene
+entered with it on shows placeholder models for minutes; load with it off,
+then switch it on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/Cargo.toml      |  2 +-
+ crates/victory-gpu/src/pipeline.rs | 78 ++++++++++++++++++++++++++++++
+ 2 files changed, 79 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-gpu/Cargo.toml b/crates/victory-gpu/Cargo.toml
+index d380f3a..358dd92 100644
+--- a/crates/victory-gpu/Cargo.toml
++++ b/crates/victory-gpu/Cargo.toml
+@@ -27,7 +27,7 @@ diagnostics = []
+ workspace = true
+ 
+ [target.'cfg(windows)'.dependencies]
+-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
++windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+ windows = { workspace = true, features = [
+     "Win32_Graphics_Direct3D",
+     "Win32_Graphics_Direct3D_Fxc",
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index 60ed05c..34601c9 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -287,6 +287,9 @@ pub(crate) fn builder_runs() -> bool {
+     if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+         return false;
+     }
++    if !builder_gate::open() {
++        return false;
++    }
+     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+     if b.off {
+         return false;
+@@ -312,6 +315,81 @@ pub(crate) fn builder_runs() -> bool {
+     true
+ }
+ 
++/// Switching the structure builder on and off while the title runs (with
++/// `VICTORY_BVH_BUILDER=1`). With the builder on, a frame takes seconds, and
++/// the title asks for its detailed models and textures a few per frame: a
++/// scene entered with the builder on shows placeholder models for minutes.
++/// So the title can load with the builder off and have it switched on once
++/// the scene is in.
++/// - `VICTORY_BVH_BUILDER_START=off`: start with the builder off (default on).
++/// - `VICTORY_BVH_BUILDER_AFTER=<seconds>`: switch it on that long after the
++///   title first asks for it (the world's first frame), once.
++/// - F9, while the title's window is in front, switches it on or off.
++///
++/// A builder switched off keeps the structures it last built; switched on
++/// again it builds them anew each frame, as the title asks.
++#[cfg(windows)]
++mod builder_gate {
++    use std::sync::Mutex;
++    use std::time::{Duration, Instant};
++
++    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
++    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F9};
++    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
++
++    struct Gate {
++        on: bool,
++        /// When the title first asked for the builder.
++        first: Option<Instant>,
++        /// `VICTORY_BVH_BUILDER_AFTER`, until it has fired.
++        after: Option<Duration>,
++        key_down: bool,
++    }
++
++    static GATE: Mutex<Option<Gate>> = Mutex::new(None);
++
++    fn focused() -> bool {
++        let mut process = 0;
++        // SAFETY: plain queries; a null window gives process 0.
++        unsafe {
++            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
++            process == GetCurrentProcessId()
++        }
++    }
++
++    pub(super) fn open() -> bool {
++        let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
++        let g = gate.get_or_insert_with(|| {
++            let on = std::env::var("VICTORY_BVH_BUILDER_START").map_or(true, |v| v.trim() != "off");
++            let after = std::env::var("VICTORY_BVH_BUILDER_AFTER")
++                .ok()
++                .and_then(|v| v.trim().parse::<u64>().ok())
++                .map(Duration::from_secs);
++            tracing::info!(on, ?after, "ray-tracing structure builder: F9 switches it on and off");
++            Gate { on, first: None, after, key_down: false }
++        });
++        let now = Instant::now();
++        let first = *g.first.get_or_insert(now);
++        if let Some(after) = g.after
++            && now.duration_since(first) >= after
++        {
++            g.after = None;
++            if !g.on {
++                g.on = true;
++                tracing::info!(seconds = after.as_secs(), "ray-tracing structure builder switched on (VICTORY_BVH_BUILDER_AFTER)");
++            }
++        }
++        // SAFETY: plain query.
++        let down = focused() && unsafe { GetAsyncKeyState(i32::from(VK_F9)) } < 0;
++        if down && !g.key_down {
++            g.on = !g.on;
++            tracing::info!(on = g.on, "ray-tracing structure builder switched with F9");
++        }
++        g.key_down = down;
++        g.on
++    }
++}
++
+ /// Whether a console program can store to buffer memory: it has a buffer,
+ /// typed-buffer, scalar-memory, flat or global store or atomic, or code
+ /// that is not all known (an instruction of those kinds outside our table,
+-- 
+2.55.0.windows.5
+

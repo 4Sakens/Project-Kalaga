@@ -163,11 +163,40 @@ What the picture looks like with the builder on:
   CPU is busy and the GPU mostly idle: the runtime re-copies title memory the
   builder changes (step 4).
 
-Next for correctness: (1) why some characters stay black with the builder on;
-(2) the mesh-like noise on faces (denoise / temporal accumulation, which may
-need several frames that 0.3 fps makes look worse); (3) the two meshlet-culling
-programs (ceiling) and the three jacket pixel programs, now that speed does not
-matter; (4) the crash without quarantine.
+#### Black characters with the builder on — cause found, worked around
+
+- **Cause: streaming, not lighting.** The title asks for its detailed models
+  and textures a few per frame. With the builder on, a frame takes 2–7 s, so a
+  scene entered that way shows the title's placeholder models for minutes:
+  solid black or faceless, untextured figures. At the black cutscene frame,
+  13,900 textures were still waiting (`victory-20261124-221137.log`).
+- **A bigger upload budget does not help.** With `VICTORY_TEXTURE_STAGE_MB=768`
+  and `_MS=3000`, uploads stall at about 20,400 with about 8,000 waiting,
+  while upload time per frame is under 40 ms. The title has not asked for the
+  rest yet. With 2048 MB / 15 s, two runs crashed early at title `+0x8f92a`.
+  A third run with the same settings and freshly copied saves ran 20 minutes,
+  so the builder setup still crashes now and then.
+- **Workaround: load with the builder off, then switch it on.**
+  [`patches/0006-bvh-builder-switch.patch`](../patches/0006-bvh-builder-switch.patch)
+  adds `VICTORY_BVH_BUILDER_START=off`, `VICTORY_BVH_BUILDER_AFTER=<seconds>`
+  and an F9 toggle (while the game window is in front). In
+  `victory-20261124-231930.log` the opening ran at normal speed with fully
+  detailed characters. The builder switched on by itself after 240 s, at the
+  prologue doorway (`builder runs ... pipelines=53`), and ran 4 minutes until
+  the window was closed by hand. The yard characters stayed detailed and lit
+  (`logs/gate-compare.png`). **The F9 key itself is not verified yet:** the
+  test run for it was cut short when the session ended.
+
+Still open for correctness: (1) the mesh-like noise on faces (denoise /
+temporal accumulation, which may need several frames that 0.3 fps makes look
+worse); (2) the two meshlet-culling programs (ceiling) and the three jacket
+pixel programs; (3) the crash without quarantine, and the occasional early
+crash with it.
+
+These patches are for the `victory-fork` base (`D:\VIctory-step3`, branch
+`step3-builder` = step 1 + 0005 + 0006). The project's recommended runtime is
+now VIctory-RDNA ([hardware-pick.md](hardware-pick.md)). Whether 0005/0006
+apply there is not checked.
 
 ### 4. Make the builder affordable — large, open
 
