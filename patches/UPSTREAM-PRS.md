@@ -646,8 +646,7 @@ Measured on the way (details in [docs/shader-coverage.md](../docs/shader-coverag
   declare inputs that are a subset of the mesh shader's outputs, so a subset
   test cannot name the partner. That is why #397 is a *linked* translation and
   why #400's own batch summary still reads `195 stopped at GS emit`.
-- The executable's 15 embedded records (`VS_Clear`, `PS_Clear*`, the debug-text
-  shaders) all translate and validate already.
+- The executable's 15 embedded records all translate and validate already.
 
 **No patch this pass.** Both groups need those unmerged upstream designs, and
 neither raises the batch count without teaching `victory translate` to pair

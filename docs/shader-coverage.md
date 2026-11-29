@@ -22,8 +22,8 @@ tables (at `0x9000` and `0x1028_1000`) whose records are found by their marker.
 
 ## The number
 
-**25,623 of 26,084 programs validate (98.23 %).** The same run twice gives the
-same per-program outcomes.
+**25,623 of 26,084 programs validate (98.23 %).** Two independent runs of the
+whole pack print the same 52,197 per-program lines.
 
 | | count |
 |---|---|
@@ -67,9 +67,9 @@ Every one of the 71 is a 128-thread, 128-vertex mesh program (`threads 128`,
 | Scalars | Programs | Bytes at 128 vertices (`4 × scalars × 128`) |
 |---|---|---|
 | 65 | 6 | 33,280 |
-| 66 | 35 | 33,792 |
+| 66 | 33 | 33,792 |
 | 67 | 15 | 34,304 |
-| 68 | 9 | 34,816 |
+| 68 | 8 | 34,816 |
 | 69 | 6 | 35,328 |
 | 71 | 3 | 36,352 |
 
@@ -91,9 +91,9 @@ Checked, and the emitter is not at fault:
   the `float` and the `min16float` (`-enable-16bit-types`) forms both fail with
   the same message. The validator charges 4 bytes per component whatever its
   width, as upstream's PR #397 also found.
-- **The maxima are already down to the lanes.** `mesh_prologue` lowers the
-  declared maxima to the thread count; for these programs the console's maxima
-  are already 128. Lowering further would drop vertices the program emits.
+- **There is no slack in the vertex count.** Every one asks for
+  `SetMeshOutputCounts(128, 128)` from 128 threads, and the loops can write all
+  128 vertices; lowering the maximum would drop vertices the program writes.
 - **This PC's driver accepts all 71.** With `--pipelines` on the same 71
   containers the RX 7600 makes all 71 pipelines (`71 pipelines`, no failure),
   and the runtime does not validate a shader before creating its pipeline. So
@@ -112,13 +112,10 @@ pipeline.
 
 Why the batch cannot measure it: the pairing is not in the container. The
 pixel shaders that share a program key declare **different** semantics from the
-mesh shader's outputs. For the `70522ddb` family, `PS_PedAlphaPrepass` and eight
-siblings read `TEXCOORD 0–11, 15` with `COLOR0`, while the mesh shader writes
-`TEXCOORD 0–13, 17, 19–21` with `COLOR0`; `TEXCOORD15` is not in the mesh
-shader at all. Pairing on "the pixel shader reads a subset of the outputs" is
-not sound either: 2,543 pixel shaders in the pack (linear depth, shadow
-passes, fog volumes) declare inputs that are a subset of this mesh shader's
-outputs, so a subset test cannot identify the real partner. Only the title's
+mesh shader's outputs. For the `70522ddb` family, the pixel shaders read `TEXCOORD15`, which the mesh
+shader does not write at all (it writes `TEXCOORD0–13, 17, 19–21`). Pairing on "the pixel shader reads a subset of the outputs" is
+not sound either: 2,543 other pixel shaders in the pack declare inputs that are
+a subset of this mesh shader's outputs, so a subset test cannot identify the real partner. Only the title's
 pipeline knows it.
 
 ## Group 2: the 195 geometry programs
@@ -135,9 +132,8 @@ GS_VoxelizeGeneric_b300ca2e_Wrapped #f3ce8cbe0a878df5 ~859cc4f2 Gs at 0x44
 The printed layout shows why: for a merged stage the record's root-parameter
 table is not the layout the parser reads. `native.rs` says so in its own notes
 ("Merged stages keep their stage data in another layout (not read)"), and the
-container prints 13 immediate samplers with `base_register` values 0–32 and 60
-table entries at `table_offset_dwords` 104–536 with `base_register` values
-184–480 — a descriptor table read as a root signature, not a signature.
+container reports a page of sampler and descriptor-table entries whose base
+registers and table offsets do not form any valid root signature.
 
 Even with that traced there is nowhere to go: **this tree has no geometry
 emitter.** `HwStage::Gs` appears only in the native-record tables and the
@@ -173,7 +169,8 @@ runs.
 ## Regressions
 
 None. No translator change was made in this pass, and two independent runs of
-the full pack give the same per-program outcomes (25,623 validated).
+the full pack print the same per-program outcomes (25,623 validated), so every
+program that validated before still does.
 
 ## Still needed
 
