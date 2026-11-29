@@ -786,6 +786,76 @@ prompt showing a key, because this mechanism can no longer put one there; and
 the frame rate, which is untouched because nothing is drawn (no measurement was
 taken, and none is claimed).
 
+## The pad's prompts: where they are drawn (2026-11-29)
+
+rdna 0104 (Kalaga's own, GPL-3.0 like the rest of the series) makes the series
+0001-0104 (0103 is the pass before it). 0103 ended on a lever: the art is
+geometry, so a key cap has to be stamped over the disc in screen space, and a
+new pass has to find the discs. This answers "where": a prompt's placement is
+in the title's own UI constant buffer, and it reads as a position in NDC that
+matches the picture to under a pixel. It stops one step short of drawing,
+because the position is not the button.
+
+`VICTORY_UI_DUMP=<dir>` writes, for each frame `VICTORY_CAPTURE_FRAMES` names,
+every UI draw: its shaders, target and scissor, its index range and buffer, the
+vertices those indices name, and the words of the constant buffers it reads
+through its tables (40 frames a run; `VICTORY_UI_SHADERS=<hash,...>` narrows it
+to those shaders, `VICTORY_UI_FROM=<n>` dumps every frame from n on instead).
+The words are read at draw time out of title memory; no game data enters the
+repository.
+
+**The account picker's legend.** In the dump, nine indexed draws — a 60-index
+quad and eight batches of 3,231 to 4,596 indices — all with the same shader pair (vertex
+`d166c341988178de`, pixel `e370f602fa0db9b2`), to the 3840x2160 UI target with
+a full scissor. They index one 16-bit index buffer into one vertex buffer,
+stride 16 bytes: a colour `0xffffffff` and three 16-bit pairs whose values run
+the whole -1..1 square. The glyph outlines are tessellated into it; no texture
+and no page is behind any of it (0103's finding).
+
+**Each draw binds one 1,536-byte constant buffer** through its table
+(`Cbv s0+0`). Its 24 records of 16 dwords hold a 16-byte colour (four floats)
+and a 32-byte placement, `[small, small, 0, x][0, small, 0, y]`, where x and y
+are in NDC and the small words are ~1e-7 read as floats. Against
+`frame-400.png`:
+
+| the picture | in `frame-400.png` | in the buffer |
+|---|---|---|
+| the legend's line, y | -0.920 | -0.9204 to -0.9210 |
+| the legend's letters, x | 0.6111 ... 0.9108 | 0.6111 ... 0.9108, within 0.001 |
+| the two discs (the only two 27x27 white blobs in the band) | 0.8070, 0.9439 | 0.8072, 0.9440 |
+| the letters inside them | the discs' x | 0.8069, 0.9440 |
+
+So a prompt's disc, its letter, and the letters of the line around it each
+have a placement with their own (x, y), and a cap would go at the disc's: 27 px
+of a 1920-wide capture, i.e. 54 px of the title's 3840, a fixed size.
+
+**What is not decoded: which button.** At one prompt's x sit three placements;
+two carry the same 32-byte payload at both prompts (the disc's shape) and the
+third differs (the letter's): `34493e3b 27bbd668` for (Y), `3450a54c 278dc78b`
+for (A). In the line's own text those packed words are stable per letter within
+one buffer (`P` at 0.7132 and at 0.8482, `E` at 0.7608 and 0.8977, `R` at
+0.7739 and 0.9108 are bit-identical), so they do name a glyph at a size. But
+the letter inside a disc is drawn smaller than the line's text, and its payload
+matches no text letter, so a table cannot name the button from one screen: it
+would have to be built from captures of every screen that shows prompts (the
+pause menu, the HUD's prompts), or those packed words decoded, which needs the
+shader's own reading of them (they are not positions, and the vertex format and
+the constant buffer's layout do not agree on what they are).
+
+**Verified:** the worktree builds (`cargo build --release -p victory-gpu`) and
+its tests pass: `cargo +1.98.1-x86_64-pc-windows-gnu test -p victory-gpu
+--target x86_64-pc-windows-gnu --lib` 456 passed, 38 ignored. (One run of
+that suite failed `watch::tests::freed_memory_leaves_no_notes`; the same
+binary then passed it alone three times and passed all 456 on the next full
+run, so that test is order-dependent, not this patch.) In game: a
+diagnostics build ran the account picker with `VICTORY_UI_DUMP` for 480 s and
+wrote 28 dumps (`logs/keycaps-run1/ui/ui-*.txt`, with the frame's picture
+beside them, e.g. `frame-400.png` from `VICTORY_CAPTURE_FRAMES=400`); the table
+above is read from `ui-400.txt` and `frame-400.png`. **Not verified:** any
+prompt showing a key, because nothing is drawn; and the frame rate, which is
+untouched because nothing is drawn (no measurement was taken, and none is
+claimed). No preset changed: the dump is off unless asked for.
+
 ## Twenty-second pass: CPU time, a frame's refreshes phase by phase (2026-11-29)
 
 The target was the submit thread's CPU time, offline: Kalaga's bench branch
