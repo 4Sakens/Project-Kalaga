@@ -841,3 +841,40 @@ what the journal is asked for, and the benchmark's own accounting shows the
 copies are the same bytes; in-game fps still needs a measured run, since the
 game was not launched.
 
+
+## The clamp's barriers, priced, and not taken (2026-11-29)
+
+The profile's list had it that a wait naming only the clamped buffers should be
+cheaper than the all-UAV wait the clamp records on both sides of its dispatch.
+Built (`VICTORY_NARROW_BARRIERS=1`, worktree `D:\rdna-narrow`, commit `921af34`:
+one UAV barrier per buffer the clamp reads — arguments, count, budget — and the
+second wait kept global for the budget's atomics and the scratch) and measured
+on the same diag build, same config, same save, 640 s runs, median of the last
+25 frame lines with 1,000+ draws:
+
+| | switch off | switch on |
+| --- | --- | --- |
+| fps median | **7.00** (143 ms) | **6.40** (156 ms) |
+| preparing | 85.0 ms | 94.2 ms |
+| copying back | 50.6 ms / 15.9 MB | 53.0 ms / 16.0 MB |
+| draws | 3,903 | 3,950 |
+| card busy | ~93 % (10.9 ms nothing queued) | ~95 % (8.3 ms) |
+
+- **It lost 9 %.** The evening read 7.00 rather than the reference session's
+  8.4 (other agents share the PC), so only the same-build A/B is read; the
+  switch-off half repeated 20 minutes later at 6.50 fps is the drift.
+- **Why.** Narrowing adds up to two barrier *entries* per clamp (~9,000 a frame)
+  and the frame grew 13 ms: ~1.4 µs an entry. The card pays per entry, not per
+  buffer named, and the second wait cannot go (the budget's atomics and the
+  scratch both need it).
+- **The upper bound is still unmeasured.** Both waits compiled out was built;
+  every later slot had two `victory.exe` or a `cargo test` binary on the card,
+  and the switch-on repeat lost its window after 37 s to another agent's
+  launch. In a quiet session it is one run: the diagnostics build's
+  `VICTORY_BARRIER_TEST=indirect`.
+- **Leaves it at:** nothing taken, no preset changed. The lever is the 4,725
+  executions themselves (~127.6 ms), i.e. merging records into windows once the
+  culling passes have finished writing the arguments.
+
+**Status: measured and rejected**, no patch. `cargo test -p victory-gpu` 449
+passed on the candidate; the worktree keeps the commit.

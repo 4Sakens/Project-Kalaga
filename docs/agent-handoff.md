@@ -39,6 +39,10 @@ checked, and each says which.
    lines with 1000+ draws/frame, same save (Chapter I, the boat), against a
    same-build baseline.
 7. No personal data and no game files or extracted game art in the repo.
+8. **Never edit `logs\rdna-config.toml`** (the user's play config, used by the
+   desktop shortcut) or leave uncommitted edits in `D:\VIctory-RDNA`. Copy the
+   config (for example `logs\rdna-config.<topic>.toml`) and point the copy at
+   your worktree. Scripted keys, dumps and captures belong only in copies.
 
 ## Facts that are easy to get wrong (checked)
 
@@ -59,8 +63,31 @@ checked, and each says which.
 | Agent | Topic | Status | Started | Last update | Notes / where the results are |
 |---|---|---|---|---|---|
 | Claude (desktop) | Coordination, prompts, verifying reports | ongoing | 2026-11-28 | 2026-11-28 | This file |
-| Freebuff | GPU per-command cost (barriers, lists, indirect windows) | handed over | 2026-11-28 | — | Prompt based on `docs/performance.md` (f4c8fe8) |
-| Freebuff (memory) | Out-of-memory during loading: the memory account, the window copies, peak commit | patch 0100 built and tested; the three-load A/B owed | 2026-11-28 19:44 | 2026-11-28 20:20 | `docs/performance.md` "The out-of-memory crash"; `patches/rdna/0100`; `scripts/memreport.py`; worktree `D:dna-mem` |
+| Freebuff | GPU per-command cost (barriers, lists, indirect windows) | done: narrowing the clamp's first wait measured 7.00 → 6.40 fps (switch off → on), so **not taken**; barrier entries, not their breadth, are what the card pays | 2026-11-28 19:20 | 2026-11-29 02:55 | `docs/performance.md` "The clamp's barriers, priced"; worktree `D:\rdna-narrow` commit `921af34` (kept, not shipped); `logs/victory-20261128-210357.log` (off) vs `211503.log` (on); the switch-on repeat was voided by another agent's launch at the same second |
+| Freebuff (memory) | Out-of-memory during loading: the memory account, the window copies, peak commit | patch 0100 built and tested; the three-load A/B owed | 2026-11-28 19:44 | 2026-11-28 20:20 | `docs/performance.md` "The out-of-memory crash"; `patches/rdna/0100`; `scripts/memreport.py`; worktree `D:
+dna-mem` |
+| Freebuff (GPU cost) | Translated shader cost and graphics/compute overlap | starting: reading the translator and the queue setup | 2026-11-29 | 2026-11-29 | Worktree `D:\VIctory-RDNA-gpucost` (branch `gpu-cost`); results go to `docs/performance.md` |
+| Claude (desktop) | In-game A/B of rdna 0100 + 0102, then ported upstream PRs (Marvisak#3817 LOD/cull switches, #3805, #3715, DexNom#205, NVIDIA s_min/s_max) | **game slot FREE from ~22:48 - go ahead.** Claude queues its next runs (warm-up + small-object cull off/on) behind yours and builds at low CPU priority meanwhile | 2026-11-28 22:00 | 2026-11-28 22:45 | `logs\measure-ab.log`; ports in worktree `D:/VIctory-RDNA-up12` (branch up12) |
+| Freebuff (geometry) | 195 geometry + 71 mesh shaders: measure dropped draws first, port #400 only if they matter on screen | starting: offline evidence gathered; **taking the game after Claude at ~23:15** | 2026-11-28 22:12 | 2026-11-28 22:30 | Worktree `D:\VIctory-RDNA-geom` (branch `geom`); config copy `logs
+dna-config.geom.toml`; results in `docs\shader-coverage.md` |
+| Freebuff (upstream port) | Upstream XaviFortes GPU commits onto `kalaga-prs` (a55664e7, 3474ae51, 25889ccb, 068a9ee3, 3fcc41e9 + deps), one at a time, measured | starting: worktree `D:\VIctory-RDNA-upstream` (branch `upstream`); **this chat owns the a55664e7 barrier/indirect port and the 3474ae51 / 25889ccb / 068a9ee3 / 3fcc41e9 codegen ports - do not port those separately**; waits for the game | 2026-11-29 | 2026-11-29 | Config copy `logs\rdna-config.upstream.toml`; results in `patches/UPSTREAM-PRS.md` twenty-third pass; patches exported as the next free numbers |
+
+## Upstream news (checked 2026-11-28 22:30, not yet ported)
+
+- **XaviFortes/VIctory-RDNA** (our base, pinned at c0d38c34) has 12 commits
+  nobody here has reviewed: 50719932 ... 3fcc41e9. All conflict with our
+  series when cherry-picked one by one (trial in worktree D:/VIctory-RDNA-up12).
+  GPU-side ones overlap the GPU chats: **a55664e7** scoped indirect clamps,
+  coalesced title barriers, batched prelude barriers (barrier chat);
+  **3474ae51, 25889ccb, 068a9ee3** DXIL codegen / reuse / vector-load opts and
+  an opt-in shader GPU profiler (shader-cost chat); 3fcc41e9
+  VICTORY_FAST_LEGACY_MUL. Upstream gives no measured fps for them. Read them
+  before writing your own version.
+- **trustno1-coder/VIctory-NVIDIA**: shader correctness fixes from tonight.
+  532127a7 (s_min/s_max SCC) is ported in D:/VIctory-RDNA-up12 (Claude, not
+  built yet). c4cc5453 + 42aa872a (quad reads in divergent flow: garbage
+  normals/mips, bloom smearing bright pixels) need helpers from earlier NVIDIA
+  commits (lane_bit_of, quad_divergent_on).
 
 ## Done recently (verified)
 

@@ -256,10 +256,11 @@ runs of frames (`POPIN.md`, runs pop-5/11/12/13/15).
 66 ms of card work, roughly half of today's. In order of what the profile
 points at:
 
-1. **The per-record clamp and its two all-UAV waits** (4,598 a frame). A wait
-   naming only the buffer being clamped is correct and cheaper than a wait on
-   every shader write; upstream's order-free batching is the other half and
-   costs the picture.
+1. **The per-record clamp and its two all-UAV waits** (4,598 a frame). The
+   waits are not the cost: naming the buffers a clamp orders instead of every
+   shader write measured *slower* ("The clamp's barriers, priced" below), and
+   the second wait is what keeps the budget and the scratch legal. Upstream's
+   order-free batching is the other half and costs the picture.
 2. **List boundaries.** 299 lists a frame; the least a list took 80 µs in the
    timing run (fence, signal, what of ours is recorded between lists).
 3. **The 4,725 indirect executions themselves.** Merging records into windows
@@ -394,6 +395,56 @@ the measured 22.6 GB private with 18-22 GB of other commit:
 a 10 GB page file leaves 3-4 GB (the crash), 16 GB leaves 9-10 GB. Two games
 at once on this PC (an accident of two agents) pushed Windows to grow the file
 until the limit read 63-64.8 GB, and neither crashed; the limit is not fixed at
-42.9 GB in practice, which is why the same build both crashed and survived. The
-setting is the user's to make; no preset depends on it.
+42.9 GB in practice, which is why the same build both crashed and survived. The setting is the user's to make; no preset depends on it.
+
+## The clamp's barriers, priced (2026-11-29)
+
+4,598 of the frame's 4,725 indirect executions are each bounded by a compute
+dispatch between two "wait for every earlier shader write" barriers. The list
+above had it that the first wait could name only the buffers the clamp reads
+and charges, and be cheaper than a wait on every shader write. It is correct,
+and it is not cheaper.
+
+The change (`D:\rdna-narrow`, commit `921af34`, `VICTORY_NARROW_BARRIERS=1`):
+when the clamp reads a named argument buffer, a count buffer and the budget,
+its first barrier becomes one UAV barrier per buffer read (1–3 entries) instead
+of the single all-UAV wait. The second stays global, because it also orders the
+budget's atomics for the end-of-list copy and the clamp's scratch for the draws.
+
+Same diag binary (`target/x86_64-pc-windows-gnu/diag/victory.exe`, built
+21:01), same config, same save, 640 s runs; median of the last 25 frame lines
+with 1,000+ draws:
+
+| | switch off | switch on |
+|---|---|---|
+| fps median | **7.00** (143 ms) | **6.40** (156 ms) |
+| preparing | 85.0 ms | 94.2 ms |
+| copying back | 50.6 ms / 15.9 MB | 53.0 ms / 16.0 MB |
+| draws | 3,903 | 3,950 |
+| card busy | ~93 % (10.9 ms nothing queued) | ~95 % (8.3 ms nothing queued) |
+
+**9 % slower with the waits narrowed.** The session drifted under the other
+agents' runs — the switch-off half, repeated 20 minutes later, read 6.50 fps
+(154 ms, 3,890 draws) — so one clean pair is not precise to a few percent. It
+is still the wrong sign: if the breadth of the all-UAV wait were the cost,
+ordering three buffers instead of every shader write could not lose 13 ms.
+
+The arithmetic points the same way. Narrowing adds up to two barrier *entries*
+per clamp — 4,598 × 2 ≈ 9,000 more a frame — and 13 ms / 9,000 ≈ 1.4 µs an
+entry. What the card pays is per barrier entry, not per buffer named, so a
+cheaper wait would have to be a fewer-entry one; the second wait cannot go (the
+budget and the scratch need it), and the clamp has no room left there.
+
+The repeat never reached the world: another agent's title launched in the same
+second (window closed after 37 s). The upper bound, both waits compiled out,
+was built for the same reason it could not be run — every later slot had two
+`victory.exe` or a `cargo test` binary beside it. In a quiet session that
+number is one run: the diagnostics build's `VICTORY_BARRIER_TEST=indirect`
+drops both waits (timing only; a shader may then read what is not finished).
+
+**Not taken**: nothing is shipped and no preset changes. What it leaves
+standing is item 3: the 4,725 individual indirect executions at ~27 µs each,
+which merging records into windows would cut, once the culling passes have
+finished writing the arguments.
+
 
