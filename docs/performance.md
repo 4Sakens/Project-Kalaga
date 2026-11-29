@@ -159,3 +159,115 @@ was not remeasured at 640×360. Logs: `logs/perf5-console.log`,
 Both are runtime changes in `D:\VIctory`, not configuration. Until they are
 made and measured, 15–30 fps in the world is not a supported claim for this
 machine.
+
+## VIctory-RDNA, quality preset: where the 8.5 fps frame goes (2026-11-29)
+
+Measured on the same PC with `rx7600-rdna-quality` (Series X, 4K output drawn
+at 0.67, `VICTORY_PORT_CONSTANTS_ORDER=1`), the Kalaga patch series through
+rdna 0099, on the Chapter I boat scene. Log:
+`logs/victory-20261128-181255.log`; 90 s in the world.
+
+| | |
+|---|---|
+| Frame | **8.4 fps, 118.5 ms**, 3,817–4,125 draws |
+| Preparing (submit thread) | 87.3–101.9 ms: copies 14.7 ms / 17.1 MB, textures 1.7 ms / 26.7 MB |
+| Copying back | 48.6 ms for 15.8 MB (relay thread) |
+| "on the GPU" | 8.6 ms — **not the card's work**, see below |
+| Card | nothing queued 5.5 ms, **about 95 % busy** |
+
+### The frame line's "on the GPU" is a wait, not work
+
+The frame line prints `SUBMISSION_US[1]`: how long the submitting thread
+waited for the card. It is not the card's execution time. The card's clock
+line (`the card's clock per frame`) measures the opposite: how long nothing
+of ours was queued. At 8.4 fps that was **5.5 ms of 118.5**, so the card holds
+roughly **113 ms of work a frame**. The world here is not CPU-bound.
+
+This matters for the plan: the 100 ms of preparing and the 49 ms of copying
+back run beside the card, and the card is starved for 5 ms of the frame.
+Cutting preparation cannot take the frame below the card's ~113 ms.
+
+### Where the preparing time goes
+
+The `submitting phases per frame` line splits the 101.9 ms:
+
+| Phase | ms | What it is |
+|---|---|---|
+| snapshots | 49.0 | 240.6 MB of title buffers' copies captured before the shaders run (the compare that finds what they wrote) |
+| refresh_front | 15.3 | bringing copies up to date with the title's writes |
+| ask_once | 9.9 | asking the write watch what was written |
+| pre | 10.1 | |
+| run_deferred | 4.3, prelude 2.5, card_before 1.5, heaps+waiting 4.1, send 1.1 | |
+
+The 240 MB are the reason the snapshots cost 49 ms. Those copies live in the
+PC's memory: the card's budget for buffer copies (`VICTORY_CARD_BUFFERS_MB`,
+512 MiB on an 8–12 GB card) is full, so the card cannot do the compare
+(240.0 MB of the 240.6 is in copies of 1 MiB or more, which a bigger budget
+would move). `VICTORY_KEEP_SNAPSHOTS=1` would stop re-capturing unchanged
+pieces; it is off by default because a shader writing through a view we did
+not declare would leave stale bytes.
+
+### Where the card's time goes
+
+A diagnostics build with `VICTORY_GPU_TIMING=1` (each list timed alone, so
+the run itself is ~2 fps; the weights are what matter) sums the noted
+commands of a frame to 191.4 ms:
+
+| Commands | ms a frame | Count | µs each |
+|---|---|---|---|
+| indirect (mesh and compute) | 127.6 | 4,725 | 27 |
+| dispatch | 39.0 | 1,343 | 29 |
+| alias copy | 14.8 | 84 | 176 |
+| draw | 6.3 | 502 | 12.5 |
+| mesh | 2.3 | 331 | 7 |
+| copy | 0.9 | 80 | 11 |
+
+The card's time is **per command, not pixels**: thousands of small indirect
+executions at ~27 µs each. 4,598 of them a frame are bounded by our clamp
+(a compute dispatch between two "wait for every earlier shader write"
+barriers), and the title asks for another 920–940 barrier groups. The legacy
+all-UAV barrier each of those records is a pipeline sync on the PC.
+
+### The experiment that did not work: batching the clamps
+
+`VICTORY_PORT_CONSTANTS_ORDER=0` (records clamped in batches or windows
+instead of alone) with `VICTORY_INDIRECT_PROFILE=1`, same preset and save
+(log `logs/victory-20261128-191305.log`):
+
+| | ORDER=1 (preset) | ORDER=0 |
+|---|---|---|
+| fps median | **8.4** | **6.9** |
+| frame | 118.5 ms | 145 ms |
+| preparing | 87–102 ms | 100.6 ms |
+| copying back | 48.6 ms | 57.9 ms |
+| card busy | 95 % (~113 ms) | 59–64 % (~87 ms) |
+| clamp routes a frame | 4,598 alone | 230 new batches, 4,907 batch hits |
+
+Batching did what it says: the card's work fell by about 26 ms and the clamp
+dispatches nearly vanished. But the frame got **worse**, because preparing and
+copying back stayed where they were and the card began waiting for the CPU
+(55–69 ms with nothing queued). It is also not shippable: with the records
+clamped ahead, the title's culling passes fill them after the clamp has read
+them, and VIctory-RDNA measured the boat scene's palms and trees missing for
+runs of frames (`POPIN.md`, runs pop-5/11/12/13/15).
+
+### What 15 fps needs
+
+66 ms of card work, roughly half of today's. In order of what the profile
+points at:
+
+1. **The per-record clamp and its two all-UAV waits** (4,598 a frame). A wait
+   naming only the buffer being clamped is correct and cheaper than a wait on
+   every shader write; upstream's order-free batching is the other half and
+   costs the picture.
+2. **List boundaries.** 299 lists a frame; the least a list took 80 µs in the
+   timing run (fence, signal, what of ours is recorded between lists).
+3. **The 4,725 indirect executions themselves.** Merging records into windows
+   cuts their number and is the only lever of that size; it needs arguments
+   the culling passes have finished writing.
+4. **Alias copies** (84 a frame at ~176 µs each), the runtime's format-change
+   copies through a buffer.
+
+Running the frame below 10 fps of CPU work (the snapshots) does not move the
+frame until the card's work is cut: the two sides are already within 15 % of
+each other.

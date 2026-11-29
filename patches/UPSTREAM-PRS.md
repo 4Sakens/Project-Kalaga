@@ -570,3 +570,39 @@ from card memory, but it no longer shows black. foxhound behaves the same.
   32 GB PC with a fixed 10 GB page file (title null write at `+0x23cf683`,
   host memory-pressure warnings, 3.6–3.8 GB of commit left). Set the page file
   to system managed ([amd-settings.md](../docs/amd-settings.md)).
+
+## Twentieth pass: a frame profiled, nothing taken (2026-11-29)
+
+The target was 8.5 → 15 fps on the boat scene. The profile says the frame is
+not CPU-bound, and the one cheap experiment made it slower; no runtime patch
+was taken. Numbers and method: [docs/performance.md](../docs/performance.md).
+
+- **What the frame is.** `rx7600-rdna-quality`, 8.4 fps (118.5 ms): 87–102 ms
+  preparing, 48.6 ms copying back 15.8 MB, and the card idle for 5.5 ms of the
+  frame (about 95 % busy). The frame line's "8.6 ms on the GPU" is the
+  submit thread's wait for the card, not the card's work (`SUBMISSION_US[1]`).
+  The card holds ~113 ms of work; the CPU side runs beside it.
+- **Where the preparing goes.** Snapshots 49.0 ms of the 101.9: 240.6 MB of
+  title-buffer copies re-captured every frame before the shaders run, because
+  those copies are in PC memory (the 512 MiB card-buffer budget is full), so
+  the compare cannot run on the card. `VICTORY_KEEP_SNAPSHOTS=1` would cut it
+  and was not tried: it is off for a correctness reason, and the card is the
+  wall, so the 40 ms would not show.
+- **Where the card's time goes.** Diagnostics build with `VICTORY_GPU_TIMING`:
+  191.4 ms of noted commands a frame, 127.6 of it in 4,725 indirect executions
+  (~27 µs each), 39.0 in 1,343 dispatches, 14.8 in 84 alias copies (~176 µs
+  each). Per command, not pixels. 4,598 indirects a frame sit between two
+  all-UAV waits for every earlier shader write, plus 920–940 barrier groups
+  from the title.
+- **Tried and rejected: `VICTORY_PORT_CONSTANTS_ORDER=0`.** Clamping records in
+  batches instead of alone cut the card's work to ~87 ms (230 new batches +
+  4,907 batch hits a frame) but measured **6.9 fps against 8.4**, because
+  preparing stayed at 100 ms and the card then waited for the CPU 55–69 ms a
+  frame. It also re-opens the pop-in upstream measured with order-free
+  clamping (palms and trees missing for runs of frames, `POPIN.md`).
+- **Not tried, and why.** Whole-page refreshes (Marvisak #3289) and appended
+  snapshot capture (#3211) target bytes: here the copies are 17.1 MB and the
+  snapshots 240 MB, but the frame is the card. The card's per-command cost is
+  the next thing to attack: a wait naming only the clamped buffer instead of
+  every shader write, fewer list boundaries (299 a frame), and windows for the
+  4,725 small indirects with arguments that are finished being written.
