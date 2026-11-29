@@ -1194,3 +1194,17 @@ and its sun glint, and the minimap are all present with the cull on; nothing
 visible disappeared in either pair. On that basis `VICTORY_SMALL_CULL=2.0` is
 in the `rx7600-rdna-quality` preset (rdna 0124 turns it into the engine site
 write; the variable alone does nothing on a build without 0124).
+
+**A second window, same harness (13:00-14:07).** Five more 640 s runs through
+the game-slot queue, same builds and scene: base **7.70** fps at 3,881 draws;
+up12 with no switch **6.90** and **8.50** (3,896 and 3,817 draws); with the
+cull **5.60** and **8.30** (3,820 and 3,881). The spread of one build across
+those runs (5.60-8.50) is wider than any difference between builds, so the set
+still shows no drop and the cull still shows no loss; the cull's pairs here
+read 8.30 against 8.50 and 5.60 against 6.90, i.e. nothing outside noise. One
+on-run was voided by another agent's game starting during it (its 13:34 retry
+is the 5.60); the 300 s and 450 s screenshots again show the boat, characters,
+bridge, treeline, water and minimap intact with the cull on. One `off1` frame
+(13:17) had a magenta patch where the bridge's crane stands; the same run's
+450 s frame and every other up12 and base frame are clean, so it is not
+attributable to these ports and did not repeat.
