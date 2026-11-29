@@ -653,3 +653,46 @@ neither raises the batch count without teaching `victory translate` to pair
 containers the way the title's pipeline does, so there was nothing to take that
 would move the number. The series stays 0001-0099. No game was run.
 
+
+## Memory: the window copies, and the crash they feed (2026-11-28)
+
+rdna 0100 (Kalaga's own, GPL-3.0 like the rest of the series) makes the series
+0001-0100. **The windows of title memory outside buffers no longer take a whole
+4 MiB cell each.** Both switches already existed (`VICTORY_WINDOW_TAILS`,
+`VICTORY_WINDOW_KB`) and neither had a measured value; this makes them the
+default, with `4096` and `0` as the way back.
+
+Why: the quality preset was crashing with an access violation inside the title
+while loading, at 3.6-3.8 GB of commit left (`docs/performance.md`, "The
+out-of-memory crash"). At the boat the process peaked at **22.6 GB private**
+against a commit limit of 32 GiB of RAM plus the page file (42.9 GB as the user
+had it; Windows grew it to 63 GB by itself once). The game's own memory is about
+11.6 GB of that; the runtime's largest live pieces were **4.1 GB of host copies
+of title memory** and **4.3 GB of host textures** (2.9 GB of them render targets
+that cannot be let go).
+
+The window copies were shaped badly rather than pinned: 1,132 windows held
+4,065 MB while only 2,354 MB of their pages had ever been copied, and 656 of
+them (2,624 MB) were asks without a length that took a whole 4 MiB cell. A tail
+starts such a window at the ask's 256 KiB step and still ends where its cell
+ends; the finer grid rounds a sized window up to 256 KiB instead of 4 MiB. Every
+ask stays covered by its window, and a window is a copy of title memory, so the
+bytes are the same and the PC's memory for them is not.
+
+Status: **builds and its tests pass, but it was never run on the card.**
+`cargo test -p victory-gpu` 449 passed, `-p victory-hle` 174 passed; the
+diagnostics build of the worktree is at `D:dna-mem`. The three-load
+before/after was not run: every slot that evening was taken by the other
+agents' runs (`docs/agent-handoff.md`), and two game processes on this PC cannot
+both be measured. So the default is on by design and arithmetic, not by
+measurement. `scripts/run-mem.sh` with `logs/mem-config.toml` and
+`logs/mem-config-mem.toml` runs the pair; what to compare is the memory line's
+"windows outside buffers" (MB and count), the private peak and the commit
+floor. `VICTORY_WINDOW_KB=4096` and `VICTORY_WINDOW_TAILS=0` put the old cells
+back without rebuilding.
+
+The rest of the account is not reclaimable without picture risk: a window a
+descriptor slot or a list holds cannot be freed under it (2.8 GB of the 4.1),
+and a render target's pixels only exist in its host copy (2.9 GB of the 4.3).
+What is left is the page file: each GB added to it is a GB more of commit.
+

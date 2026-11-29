@@ -1,0 +1,122 @@
+From f3387f4239464ee7ff49c32977f1fe43aec1a560 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sat, 28 Nov 2026 20:08:00 -0500
+Subject: [PATCH] windows: unsized asks start at the ask, sized ones on a 256
+ KiB grid
+
+A window of title memory outside buffers was a whole 4 MiB cell of the PC's
+memory however little of it was read. At the boat of the Chapter I save,
+1,132 windows held 4,065 MB while 2,354 MB of their pages had ever been
+copied, and 656 of them (2,624 MB) were asks without a length that take the
+whole cell.
+
+Two switches already existed for this and neither had a measured value:
+VICTORY_WINDOW_TAILS began an unsized window at the ask's 256 KiB step
+instead of the cell's first byte, VICTORY_WINDOW_KB cut the windows of asks
+that give a length on a finer grid. Both are now the default (4096 restores
+the 4 MiB cell, 0 turns tails off), and every ask stays covered: a tail ends
+where its cell ends, a sized window holds its whole ask.
+
+The grid's test moved with the default.
+---
+ crates/victory-gpu/src/shadow.rs | 54 ++++++++++++++++----------------
+ 1 file changed, 27 insertions(+), 27 deletions(-)
+
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index bef8cde..23b3315 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -5836,22 +5836,21 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+ /// the title's interface vertices, from its own allocator). Such memory
+ /// gets copies of the aligned windows it touches.
+ /// A window nothing names any more is let go ([`let_go_idle`]).
+-/// shortcut: a window is 4 MiB however little of it is read (the memory
+-/// line says how much was ever asked for, and how much was ever copied);
+-/// [`window`] cuts the windows of asks that give a length on a finer grid.
++/// A window is a copy of title memory, all of it, however little of it is
++/// read: 803 windows held 3.3 GB in run 60's gameplay while all that was
++/// ever asked for in them lay within 1.6 GB. So the windows of asks that
++/// give a length are cut on a finer grid ([`window`]) and those of asks
++/// without one begin at the ask ([`tails`]).
+ const WINDOW: u64 = 4 << 20;
+ 
+-/// The grid the windows of asks with a length are cut on, in bytes: 4 MiB
+-/// unless `VICTORY_WINDOW_KB` names a smaller power of two (64 at least).
+-/// A window is the PC's memory, all of it, however little of it is read:
+-/// 803 windows held 3.3 GB in run 60's gameplay, and all that was ever
+-/// asked for in them lay within 1.6 GB. On a grid of 1 MiB or 256 KiB a
+-/// window ends nearer to what is read. An ask without a length keeps the
+-/// 4 MiB grid whatever is set: a root view reads from its address to its
+-/// window's end, and mesh streams bound that way reach megabytes.
+-/// shortcut: the default stays 4 MiB until a run with the memory line's
+-/// window counts has shown what the finer grids give; the same memory
+-/// asked for with different ranges then lies in more than one window.
++/// The grid the windows of asks with a length are cut on, in bytes: 256 KiB
++/// unless `VICTORY_WINDOW_KB` names another power of two (64 KiB to 4 MiB;
++/// 4096 is the 4 MiB cell grid of the builds before 2026-11-28).
++/// An ask without a length always keeps the 4 MiB cell grid: a root view
++/// reads from its address to its window's end, and mesh streams bound that
++/// way reach megabytes.
++/// The same memory asked for with different ranges lies in more than one
++/// window on a finer grid, which copies it once per window.
+ fn window() -> u64 {
+     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+     *GRID.get_or_init(|| {
+@@ -5861,11 +5860,14 @@ fn window() -> u64 {
+ }
+ 
+ /// The window grid in bytes for a setting in KiB: a power of two from
+-/// 64 KiB to 4 MiB, 4 MiB for anything else.
++/// 64 KiB to 4 MiB; unset gives the 256 KiB default; anything else leaves
++/// the 4 MiB grid of the builds before 2026-11-28.
+ fn grid(kb: Option<u64>) -> u64 {
++    const FINE: u64 = 256 << 10;
+     match kb {
+         Some(kb) if kb.is_power_of_two() && (64..=4096).contains(&kb) => kb << 10,
+-        _ => WINDOW,
++        Some(_) => WINDOW,
++        None => FINE,
+     }
+ }
+ 
+@@ -5885,16 +5887,13 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
+ /// window is the cell's tail from the ask's step on ([`TAIL_STEP`]); an ask
+ /// lower in the cell later makes a longer tail, which every ask from then
+ /// on takes, and the shorter one goes when nothing holds it any more.
+-/// shortcut: off unless `VICTORY_WINDOW_TAILS=1`. A longer tail is another
+-/// host buffer than the shorter one: what was bound to the shorter stays
+-/// right only because every list brings up to date the copy it bound
+-/// (`draw.rs` keeps a root view's copy with its slot). It pays only
+-/// together with `VICTORY_WINDOW_KB` below 4096: on the 4 MiB grid an ask
+-/// with a length in the same cell makes the whole cell's window, and the
+-/// tail is that.
++/// On unless `VICTORY_WINDOW_TAILS=0`. A longer tail is another host
++/// buffer than the shorter one: what was bound to the shorter stays right
++/// only because every list brings up to date the copy it bound (`draw.rs`
++/// keeps a root view's copy with its slot).
+ fn tails() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_some_and(|v| v == "1"))
++    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_none_or(|v| v != "0"))
+ }
+ 
+ /// Tails begin on multiples of this. A longer tail is a new host buffer,
+@@ -6359,11 +6358,12 @@ mod window_tests {
+         assert_eq!(longest_tail(with_whole.into_iter(), ask, ask + 1), Some((cell, WINDOW)));
+     }
+ 
+-    /// The setting takes powers of two from 64 KiB to 4 MiB; anything else
+-    /// leaves the grid as it was.
++    /// Unset gives the 256 KiB default; the setting takes powers of two from
++    /// 64 KiB to 4 MiB (4096 being the old cell grid); anything else leaves
++    /// the 4 MiB grid as it was.
+     #[test]
+     fn the_grid_is_a_power_of_two_or_the_default() {
+-        assert_eq!(grid(None), WINDOW);
++        assert_eq!(grid(None), 256 << 10);
+         assert_eq!(grid(Some(4096)), WINDOW);
+         assert_eq!(grid(Some(1024)), 1 << 20);
+         assert_eq!(grid(Some(256)), 256 << 10);
+-- 
+2.56.0.windows.2
+

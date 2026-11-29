@@ -60,6 +60,11 @@ checked, and each says which.
 |---|---|---|---|---|---|
 | Claude (desktop) | Coordination, prompts, verifying reports | ongoing | 2026-11-28 | 2026-11-28 | This file |
 | Freebuff | GPU per-command cost (barriers, lists, indirect windows) | handed over | 2026-11-28 | — | Prompt based on `docs/performance.md` (f4c8fe8) |
+| Freebuff (memory) | Out-of-memory during loading: the memory account, the window
+  copies, peak commit before/after | patch 0100 built and tested; the three-load
+  A/B is still owed | 2026-11-28 19:44 | 2026-11-28 20:20 |
+  `docs/performance.md` "The out-of-memory crash"; `patches/rdna/0100`;
+  `scripts/memreport.py`; worktree `D:dna-mem` |
 
 ## Done recently (verified)
 

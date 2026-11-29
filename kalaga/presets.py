@@ -125,6 +125,16 @@ _EIGHT_GB_SERIES_S = {
 }
 # Series X's bigger render targets need more of the card.
 _EIGHT_GB_SERIES_X = {"VICTORY_TEXTURE_BUDGET_MB": "4608"}
+# The host's copies of title memory outside buffers ("windows") are what
+# the game's own memory does not explain: at the boat 1,132 of them held
+# 4,065 MB while only 2,354 MB of their pages had ever been copied, because
+# each took a whole 4 MiB cell however little was read. rdna 0100 makes both
+# switches the runtime's default; set here as well so an unpatched build gets
+# them too. Off switches: 4096 (the old cells), 0 (tails).
+_WINDOW_SHAPE = {
+    "VICTORY_WINDOW_KB": "256",
+    "VICTORY_WINDOW_TAILS": "1",
+}
 
 # How it plays, for every VIctory-RDNA and Belobug preset:
 # - The world at real speed below 15 fps. The title never steps the world
@@ -287,8 +297,10 @@ PRESETS: dict[str, Preset] = {
             console="series-x",
             # _SIX_CORES: 7.6 vs 6.8 fps median in the same boat scene on the
             # 5600X; VICTORY_ASK_GAP_KB=1024 on top: 8.6 (2026-11-28).
+            # _WINDOW_SHAPE: the memory the crash report points at (4 GB of
+            # windows, 2.6 GB of it whole cells nobody read).
             env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K, **_EIGHT_GB_SERIES_X, **_SIX_CORES,
-                 "VICTORY_ASK_GAP_KB": "1024"},
+                 **_WINDOW_SHAPE, "VICTORY_ASK_GAP_KB": "1024"},
         ),
         Preset(
             name="rx7600-rdna-balanced",

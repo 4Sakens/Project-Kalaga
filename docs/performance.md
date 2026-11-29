@@ -271,3 +271,129 @@ points at:
 Running the frame below 10 fps of CPU work (the snapshots) does not move the
 frame until the card's work is cut: the two sides are already within 15 % of
 each other.
+
+## The out-of-memory crash: where the 22 GB sits (2026-11-28)
+
+The quality preset (`rx7600-rdna-quality`: Series X, 4K output drawn at 0.67,
+`VICTORY_WINDOW_BUDGET_MB=1536`, `VICTORY_TEXTURE_BUDGET_MB=4608`) stopped with
+an access violation inside the title (`victory-image ...+0x23cf683`, write
+`0x0`) while loading, right after the runtime logged
+
+```text
+victory_gpu::residency: host memory pressure: reclaiming idle upload storage
+  physical_free_mib=12243 available_commit_mib=3794 ...
+```
+
+with 3.6-3.8 GB of commit left, and the title's own crash report (its
+`BacktraceBreakpad` lines) gave `memory.load_percent 70` and
+`system.memory.swap.free 2634028` KB.
+
+**The limit is Windows' commit limit, not VRAM.** Measured on this PC:
+`GlobalMemoryStatusEx` reports 31.92 GiB of RAM and a commit limit of 42.9-45 GiB
+(the 10 GB page file plus RAM; Windows has grown the page file to 49.6 GiB by
+itself in later sessions, so the limit moves). At the crash the system was 39.9 GB
+committed with the game at 22.6 GB private; the card was about 95 % busy and the
+texture budget never came into it.
+
+### The account at the boat
+
+From the runtime's own memory line (`victory-20261128-192620.log`, the boat,
+frames 1,200-1,500: 3,800-4,125 draws, 8.4 fps):
+
+| What | MB | Note |
+|---|---:|---|
+| **Private bytes, peak** | **22,570** | 455 MB of commit left at the peak; 1.9 fps there |
+| The title's own memory | ~11,600 | a Series X has 13.5 GB of game memory; not ours to cut |
+| Host copies of title memory | 4,272 peak (4,065 at the boat) | 1,132 windows outside buffers |
+| ... of them asked for without a length | 2,624 | 656 windows, a full 4 MiB cell each |
+| ... pages ever copied, all windows | 2,354 | 1.7 GB of the 4.1 GB was never read by anything |
+| ... shown by a descriptor slot | 2,788 | 673 windows: a slot keeps the buffer it views |
+| ... held by a list or the heap pass | 2,752 | 666 windows |
+| Host textures | 4,350 (5,358 peak) | 12,539 copies, 72,631 more placed in title memory |
+| ... render targets the host renders to or writes | 2,903 | 723 of them; the sweep never lets those go |
+| Snapshot buffers kept | 157 | |
+| Texture staging | 53-66 | |
+| Our own allocations | 1,643 | 1.69 M blocks; 308 MB of it in 1.67 M blocks under 4 KiB |
+
+So the game's own memory is about half of the process. Of the rest, the two
+largest live consumers are **host copies of title memory outside buffers**
+(4.1 GB) and **host copies of textures** (4.3 GB, 2.9 GB of it render targets
+whose pixels only exist there).
+
+### Why the pressure response does not help
+
+`residency::refresh` reacts at 3 GiB of free RAM or 4 GiB of commit, and what it
+reclaims is *idle upload storage*: the staging pool, 53-66 MB. The window sweep
+(`shadow::let_go_idle`) does shrink windows under the 1,536 MB budget, but only
+those that nothing else holds; at the boat 673 windows were held by a descriptor
+slot and 666 by a list, so the eligible remainder was already under the budget and
+nothing was freed (no `sweep:` line in the log at all). The texture sweep likewise
+will not touch a render target: its pixels are in the host copy.
+
+That leaves the shape of the windows themselves: a window is the PC's memory, all
+of it, however little of it is read. A root view (no length) took a whole 4 MiB
+cell, and an ask with a length was rounded up to the same cell.
+
+### The change: a window is what is asked for (rdna 0100)
+
+The two switches that shape a window already existed and neither had a
+measured value:
+
+| Switch | Was | Now |
+|---|---|---|
+| `VICTORY_WINDOW_TAILS` | off | **on** (`=0` off) |
+| `VICTORY_WINDOW_KB` | unset = 4 MiB cells | **unset = 256 KiB** (`=4096` puts the cells back) |
+
+A tail begins an unsized window at the ask's 256 KiB step instead of the first
+byte of its 4 MiB cell, and still ends where the cell ends, so nothing the root
+view can reach is outside it. The finer grid rounds a sized window up to
+256 KiB, so a window covers its ask instead of its cell. Both copies are of
+title memory: the bytes are the same, the PC's memory for them is not.
+
+Against the account above, the 4.1 GB of windows become roughly what was ever
+asked for in them (the memory line's "pages ever copied", 2.4 GB) plus grid
+rounding, and the 2.6 GB of full cells goes away. The exact figure is what the
+live run is for; the runtime now prints the grid it used in its window line
+(`windows outside buffers (grid 256 KiB): ...`).
+
+**Builds and tests, but not yet played.** `cargo test -p victory-gpu` 449
+passed, `cargo test -p victory-hle` 174 passed. The three loads before and
+after were not run: every slot this evening was held by the other agents'
+runs (`docs/agent-handoff.md`), and two game processes at once cannot be
+measured. To run it:
+
+```powershell
+python -m kalaga build --diag --config logs\mem-config-mem.toml
+scripts/run-mem.sh logs/mem-config.toml     memwatch-before.csv 300
+scripts/run-mem.sh logs/mem-config-mem.toml memwatch-after.csv  300
+python scripts/memreport.py logs/victory-*.log
+```
+
+The two configs are copies of `logs/rdna-config.toml` per build (`victory_dir`
+pointing at `D:\VIctory-RDNA` and at `D:dna-mem`) with
+`[runtime] profile = 'diag'`, whose scripted `VICTORY_KEYS` presses A at the
+account picker so a load needs nobody. `scripts/memreport.py` prints the private peak, the commit floor, the window and
+texture peaks, and the median frame of the last 25 world seconds, from the
+runtime's own lines, so the two logs read the same way. The switches can be
+undone without a build: `VICTORY_WINDOW_KB=4096 VICTORY_WINDOW_TAILS=0`.
+
+### What is left, and what the page file adds
+
+Nothing else in the account can be reclaimed without risking the picture:
+
+- 2.8 GB of the window copies are held by descriptor slots (a slot keeps the
+  buffer it views) and 2.75 GB by lists; neither can be released under a draw.
+- 2.9 GB of the host textures are render targets the host writes: their pixels
+  exist only in that copy.
+- the title's own 11.6 GB is its 13.5 GB Series X budget at work.
+
+So the crash margin is the commit limit. The PC has 31.92 GiB of RAM; the page
+file adds the rest, and Windows measures it as `GlobalMemoryStatusEx`'s
+`ullTotalPageFile`. **Each extra GB of page file is one GB more of commit.** At
+the measured 22.6 GB private with 18-22 GB of other commit:
+a 10 GB page file leaves 3-4 GB (the crash), 16 GB leaves 9-10 GB. Two games
+at once on this PC (an accident of two agents) pushed Windows to grow the file
+until the limit read 63-64.8 GB, and neither crashed; the limit is not fixed at
+42.9 GB in practice, which is why the same build both crashed and survived. The
+setting is the user's to make; no preset depends on it.
+
