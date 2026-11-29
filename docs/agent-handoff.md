@@ -51,6 +51,12 @@ cannot launch at the same time.
 
 ## Facts that are easy to get wrong (checked)
 
+- **Scripted keys need the diagnostics build.** `VICTORY_KEYS` (Enter at the account picker),
+  captures and dumps are compiled only with the diagnostics feature: build with
+  `python -m kalaga build --diag` and set `profile = 'diag'` in your copied config. A release
+  build sits on the account picker for the whole run (3-13 draws/frame) and the run is void.
+  Check that a run reached the world (frame lines with 1000+ draws) before reading its numbers.
+
 - **The frame is GPU-bound, not CPU-bound** (f4c8fe8, `docs/performance.md`):
   the card is ~95 % busy, ~113 ms of a ~118 ms frame. The frame line's
   "on the GPU" figure is the submit thread's *wait*, not GPU work. GPU time is
