@@ -286,3 +286,21 @@ class LaunchSlotOptionTests(unittest.TestCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+class MainCheckoutTests(unittest.TestCase):
+    """Every worktree of the repo shares the main checkout's queue."""
+
+    def test_a_worktree_resolves_to_its_main_checkout(self):
+        import tempfile
+        from pathlib import Path
+        from kalaga.gameslot import main_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            main = Path(tmp) / "main"
+            (main / ".git" / "worktrees" / "topic").mkdir(parents=True)
+            wt = Path(tmp) / "topic"
+            wt.mkdir()
+            (wt / ".git").write_text(f"gitdir: {main / '.git' / 'worktrees' / 'topic'}\n", encoding="utf-8")
+            self.assertEqual(main_checkout(wt).resolve(), main.resolve())
+            self.assertEqual(main_checkout(main).resolve(), main.resolve())

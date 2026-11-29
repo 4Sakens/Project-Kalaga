@@ -199,7 +199,31 @@ def default_state_dir() -> Path:
         return Path(override)
     from .config import REPO_ROOT
 
-    return Path(REPO_ROOT) / "logs" / "gameslot"
+    return main_checkout(Path(REPO_ROOT)) / "logs" / "gameslot"
+
+
+def main_checkout(root: Path) -> Path:
+    """The main checkout of the repository `root` belongs to.
+
+    Agents run from separate git worktrees of this repo; each worktree's
+    `.git` is a file (`gitdir: <main>/.git/worktrees/<name>`). The queue must
+    be one queue for all of them, so its state lives in the main checkout.
+    """
+    marker = root / ".git"
+    if marker.is_file():
+        try:
+            text = marker.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return root
+        for line in text.splitlines():
+            if line.startswith("gitdir:"):
+                gitdir = Path(line[len("gitdir:"):].strip())
+                if not gitdir.is_absolute():
+                    gitdir = (root / gitdir).resolve()
+                # <main>/.git/worktrees/<name> -> <main>
+                if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+                    return gitdir.parent.parent.parent
+    return root
 
 
 # ---------------------------------------------------------------------------
