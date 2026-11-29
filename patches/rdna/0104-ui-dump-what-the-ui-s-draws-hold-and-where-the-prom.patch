@@ -1,0 +1,392 @@
+From 1899bdb9febb1a78405a8178b85286e9d6b1d1a0 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sat, 28 Nov 2026 23:18:31 -0500
+Subject: [PATCH] ui dump: what the UI's draws hold, and where the prompts sit
+
+The pad's prompt art is geometry (the pcglyphs pass: no texture behind
+it), so neither where a prompt is drawn nor what a key cap would be
+stamped into could be read from a texture. VICTORY_UI_DUMP=<dir>
+writes what the UI draws are made of, for the frames
+VICTORY_CAPTURE_FRAMES names: each draw's shaders, targets, scissor,
+indices, the vertices those indices name, and the words of the constant
+buffers it reads through its tables (VICTORY_UI_FROM=<n> dumps every
+frame from n on instead).
+
+What it shows on the account picker: the whole legend is one shader pair
+(vertex d166c341988178de, pixel e370f602fa0db9b2), a shared index and
+vertex buffer, and one 1536-byte constant buffer per draw. That buffer
+is a list of 16-byte colour records and 32-byte placement records whose
+last two floats are a glyph's (x, y) in NDC: they match the picture's
+letters and the two discs to under a pixel at 4K (records 0.8072 and
+0.9440 against the discs at 0.8070 and 0.9439).
+---
+ crates/victory-gpu/src/draw.rs   | 119 ++++++++++++++++++++
+ crates/victory-gpu/src/lib.rs    |   2 +
+ crates/victory-gpu/src/uidump.rs | 184 +++++++++++++++++++++++++++++++
+ docs/README-fxceless.md          |   2 +
+ 4 files changed, 307 insertions(+)
+ create mode 100644 crates/victory-gpu/src/uidump.rs
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index ac64ddc..6c37920 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -3648,6 +3648,113 @@ impl State {
+         text
+     }
+ 
++    /// `VICTORY_UI_DUMP` (`crate::uidump`): one block for the frame's file —
++    /// what this draw runs, and the words of its index, vertex and constant
++    /// buffers. The button prompts are geometry, so the only way to learn
++    /// what their shapes and positions are is to read the buffers the title
++    /// filled.
++    #[cfg(feature = "diagnostics")]
++    fn ui_dump(&self, kind: &str, indices: u32, first: u32, base: i32) {
++        use std::fmt::Write;
++        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
++            return;
++        };
++        if !crate::uidump::wants(p.stages.iter().map(|s| s.shader.hash.as_str()))
++            || !crate::uidump::room(crate::frame::current())
++        {
++            return;
++        }
++        let mut text = format!("\n## {kind} pipeline {}\n", p.name);
++        for stage in &p.stages {
++            let _ = writeln!(text, "  shader {}", stage.shader.hash);
++        }
++        let described = |t: usize| {
++            crate::resource::host_made(t as This).map(|r| {
++                // SAFETY: a live resource.
++                let d = unsafe { r.GetDesc() };
++                format!("{t:#x} {}x{} f{}", d.Width, d.Height, d.Format.0)
++            })
++        };
++        let targets: Vec<String> = self.targets.iter().filter_map(|&t| described(t)).collect();
++        let _ = writeln!(text, "  targets {targets:?} depth {:?}", described(self.depth));
++        if let Some(r) = self.scissors.first() {
++            let _ = writeln!(text, "  scissor [{} {} {} {}]", r.left, r.top, r.right, r.bottom);
++        }
++        if let Some(v) = self.viewports.first() {
++            let _ = writeln!(
++                text,
++                "  viewport [{} {} {} {} depth {}..{}]",
++                v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth
++            );
++        }
++        // The constant buffers it reads through its tables: the title's own
++        // words (a text run's placements, if that is what they are).
++        for stage in &p.stages {
++            let t = stage.translated();
++            for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv) {
++                let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
++                    continue;
++                };
++                let Some(View::Constant(address, size)) =
++                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
++                else {
++                    continue;
++                };
++                let label = format!("  cbv s{}+{}", u.slot, u.table_offset_dwords);
++                crate::uidump::words(&mut text, &label, address, size as usize, true);
++            }
++        }
++        // The indices this draw runs: the vertices they name are the draw's
++        // own shape (a glyph's outline, if the art is a vector font).
++        let index = &self.index;
++        let unit = if index.format == 57 { 2 } else { 4 };
++        let count = indices.min(index.size / unit);
++        let mut first_vertex = u32::MAX;
++        let mut last_vertex = 0u32;
++        if index.address != 0 && count != 0 {
++            let mut bytes = vec![0u8; count as usize * unit as usize];
++            if crate::host::read_into((index.address + u64::from(first) * u64::from(unit)) as *const u8, &mut bytes) {
++                let values: Vec<u32> = bytes
++                    .chunks_exact(unit as usize)
++                    .map(|b| if unit == 2 {
++                        u32::from(u16::from_le_bytes([b[0], b[1]]))
++                    } else {
++                        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
++                    })
++                    .collect();
++                let shown: Vec<u32> = values.iter().copied().take(crate::uidump::INDICES).collect();
++                for &v in &values {
++                    first_vertex = first_vertex.min(v);
++                    last_vertex = last_vertex.max(v);
++                }
++                let _ = writeln!(
++                    text,
++                    "  index at {:#x} format {} first {first} base {base} count {count}: {shown:?}",
++                    index.address, index.format
++                );
++                let _ = writeln!(
++                    text,
++                    "  index range: vertices {}..={} ({} values read)",
++                    first_vertex.saturating_sub(base as u32),
++                    last_vertex.saturating_sub(base as u32),
++                    values.len()
++                );
++            } else {
++                let _ = writeln!(text, "  index at {:#x} bytes {} unreadable", index.address, index.size);
++            }
++        }
++        if let Some(v) = self.vertex.iter().find(|v| v.size != 0) {
++            let count = if first_vertex != u32::MAX {
++                (last_vertex.saturating_sub(first_vertex) + 1).min(48)
++            } else {
++                48
++            };
++            let at = if first_vertex != u32::MAX { v.address + u64::from(first_vertex) * u64::from(v.stride) } else { v.address };
++            crate::uidump::vertices(&mut text, "  vb0", at, count, v.stride);
++        }
++        crate::uidump::write(crate::frame::current(), text);
++    }
++
+     /// For the frame listing, after a draw whose shader `VICTORY_LIST_SLOTS`
+     /// names: the heap slots it will pick textures from by index, and what
+     /// the title and the host hold there (one `~slot` line each), with the
+@@ -4361,6 +4468,12 @@ impl State {
+             };
+             #[cfg(feature = "diagnostics")]
+             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
++            #[cfg(feature = "diagnostics")]
++            if crate::capture::listed(crate::queue::presented() + 1)
++                || crate::uidump::now(crate::frame::current())
++            {
++                self.ui_dump(&format!("draw {count}x{instances}"), 0, 0, 0);
++            }
+             // SAFETY: an open list with everything set.
+             unsafe {
+                 list.list
+@@ -4466,6 +4579,12 @@ impl State {
+         if ran {
+             #[cfg(feature = "diagnostics")]
+             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
++            #[cfg(feature = "diagnostics")]
++            if crate::capture::listed(crate::queue::presented() + 1)
++                || crate::uidump::now(crate::frame::current())
++            {
++                self.ui_dump(&format!("indexed {indices}x{instances}"), indices, first, base);
++            }
+             // SAFETY: an open list with everything set.
+             unsafe {
+                 list.list
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index ebe8672..64fa054 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -23,6 +23,8 @@ mod lightprobe;
+ mod texlate;
+ #[cfg(windows)]
+ mod pcglyphs;
++#[cfg(feature = "diagnostics")]
++mod uidump;
+ #[cfg(windows)]
+ mod texstore;
+ #[cfg(all(windows, feature = "diagnostics"))]
+diff --git a/crates/victory-gpu/src/uidump.rs b/crates/victory-gpu/src/uidump.rs
+new file mode 100644
+index 0000000..65c4b17
+--- /dev/null
++++ b/crates/victory-gpu/src/uidump.rs
+@@ -0,0 +1,184 @@
++//! Diagnostics: the draws that make the title's button prompts, written to
++//! files (`VICTORY_UI_DUMP=<folder>`, with `VICTORY_CAPTURE` and
++//! `VICTORY_CAPTURE_FRAMES` naming the frame): each draw's shaders, its
++//! index and vertex buffers, and the words of the constant buffers it reads
++//! through its tables. The prompts are drawn as geometry (0103's pass found
++//! no texture behind them), so what to change — and where — can only be
++//! read out of the buffers the title fills.
++//!
++//! `VICTORY_UI_SHADERS=<hash>[,<hash>...]` narrows it to draws with one of
++//! those shader hashes (prefixes match); without it every draw of the frame
++//! is written, up to [`PER_FRAME`].
++
++use std::io::Write;
++use std::path::PathBuf;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicU32, Ordering};
++
++/// At most this many draws a frame (a world frame has thousands).
++const PER_FRAME: u32 = 60;
++/// At most this many frames of a run.
++const FRAMES: u32 = 40;
++/// At most this many bytes of a constant buffer, index or vertex buffer.
++const BYTES: usize = 4096;
++/// At most this many index values.
++pub(crate) const INDICES: usize = 96;
++/// At most this many floats (a quarter of [`BYTES`]).
++const FLOATS: usize = 256;
++
++fn folder() -> Option<&'static PathBuf> {
++    static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
++    FOLDER
++        .get_or_init(|| std::env::var_os("VICTORY_UI_DUMP").map(PathBuf::from))
++        .as_ref()
++}
++
++/// Whether a draw with these shader hashes is written.
++pub(crate) fn wants<'a>(hashes: impl Iterator<Item = &'a str>) -> bool {
++    if folder().is_none() {
++        return false;
++    }
++    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
++    let list = LIST.get_or_init(|| {
++        std::env::var("VICTORY_UI_SHADERS")
++            .unwrap_or_default()
++            .split(',')
++            .map(|h| h.trim().to_ascii_lowercase())
++            .filter(|h| !h.is_empty())
++            .collect()
++    });
++    if list.is_empty() {
++        return true;
++    }
++    hashes.into_iter().any(|h| {
++        let h = h.to_ascii_lowercase();
++        list.iter().any(|named| h.starts_with(named.as_str()))
++    })
++}
++
++/// Whether frame `frame` is dumped: `VICTORY_UI_FROM=<n>` dumps every frame
++/// from `n` on (the first [`FRAMES`] of them), for screens whose numbers
++/// cannot be named ahead (the world's HUD).
++pub(crate) fn now(frame: u64) -> bool {
++    if folder().is_none() {
++        return false;
++    }
++    static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    let from = *FROM.get_or_init(|| {
++        std::env::var("VICTORY_UI_FROM")
++            .ok()
++            .and_then(|v| v.trim().parse().ok())
++            .unwrap_or(u64::MAX)
++    });
++    frame >= from
++}
++
++/// The frame the file is for, how many blocks it holds, and how many frames
++/// of the run have been written.
++static FRAME: AtomicU32 = AtomicU32::new(u32::MAX);
++static COUNT: AtomicU32 = AtomicU32::new(0);
++static DONE: AtomicU32 = AtomicU32::new(0);
++
++/// Whether `frame` has room for another block: asked before a draw's buffers
++/// are read, since a world frame's thousands of draws would each be read and
++/// then dropped.
++pub(crate) fn room(frame: u64) -> bool {
++    if folder().is_none() {
++        return false;
++    }
++    if FRAME.load(Ordering::Relaxed) != frame as u32 {
++        return DONE.load(Ordering::Relaxed) < FRAMES;
++    }
++    COUNT.load(Ordering::Relaxed) < PER_FRAME
++}
++
++/// Writes one draw's block into the frame's file, if this frame has room
++/// for another.
++pub(crate) fn write(frame: u64, block: String) {
++    if FRAME.swap(frame as u32, Ordering::Relaxed) != frame as u32 {
++        COUNT.store(0, Ordering::Relaxed);
++        if DONE.fetch_add(1, Ordering::Relaxed) >= FRAMES {
++            return;
++        }
++    }
++    if COUNT.fetch_add(1, Ordering::Relaxed) >= PER_FRAME {
++        return;
++    }
++    let Some(folder) = folder() else { return };
++    static FILE: Mutex<Option<(u64, std::fs::File)>> = Mutex::new(None);
++    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
++    if file.as_ref().is_none_or(|f| f.0 != frame) {
++        let Ok(made) = std::fs::File::create(folder.join(format!("ui-{frame}.txt"))) else {
++            return;
++        };
++        *file = Some((frame, made));
++    }
++    if let Some((_, f)) = file.as_mut() {
++        let _ = f.write_all(block.as_bytes());
++    }
++}
++
++/// `count` vertices of `stride` bytes at `address`: each one's words in hex
++/// and as f32 (a vertex is a position first in every format this runtime
++/// has met), so the shape a draw's indices name can be read off.
++pub(crate) fn vertices(text: &mut String, label: &str, address: u64, count: u32, stride: u32) {
++    use std::fmt::Write;
++    const MOST: u32 = 48;
++    if address == 0 || stride == 0 {
++        let _ = writeln!(text, "{label}: none");
++        return;
++    }
++    let words = (stride as usize / 4).min(8);
++    let count = count.min(MOST);
++    let mut bytes = vec![0u8; count as usize * stride as usize];
++    if !crate::host::read_into(address as *const u8, &mut bytes) {
++        let _ = writeln!(text, "{label} at {address:#x}: unreadable");
++        return;
++    }
++    let _ = writeln!(text, "{label} at {address:#x} stride {stride} first {count}:");
++    for v in bytes.chunks_exact(stride as usize) {
++        text.push_str("  v");
++        for w in v.chunks_exact(4).take(words) {
++            let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
++            let _ = write!(text, " {w:08x}/{:.3}", f32::from_bits(w));
++        }
++        text.push('\n');
++    }
++}
++
++/// Title memory at `address` as hex words (four bytes each, twelve a line)
++/// and, if `floats`, the same words as f32 (four a line).
++pub(crate) fn words(text: &mut String, label: &str, address: u64, len: usize, floats: bool) {
++    use std::fmt::Write;
++    let take = len.min(BYTES) & !3;
++    if address == 0 || take == 0 {
++        let _ = writeln!(text, "{label}: none");
++        return;
++    }
++    let mut bytes = vec![0u8; take];
++    if !crate::host::read_into(address as *const u8, &mut bytes) {
++        let _ = writeln!(text, "{label} at {address:#x} bytes {len}: unreadable");
++        return;
++    }
++    let words: Vec<u32> = bytes
++        .chunks_exact(4)
++        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
++        .collect();
++    let _ = writeln!(text, "{label} at {address:#x} bytes {len}:");
++    for line in words.chunks(12) {
++        text.push_str("  w");
++        for w in line {
++            let _ = write!(text, " {w:08x}");
++        }
++        text.push('\n');
++    }
++    if floats {
++        for (i, line) in words.chunks(4).take(FLOATS / 4).enumerate() {
++            let _ = write!(text, "  f{:>4}", i * 4);
++            for w in line {
++                let _ = write!(text, " {:>14.6}", f32::from_bits(*w));
++            }
++            text.push('\n');
++        }
++    }
++}
+diff --git a/docs/README-fxceless.md b/docs/README-fxceless.md
+index d85085d..436e05f 100644
+--- a/docs/README-fxceless.md
++++ b/docs/README-fxceless.md
+@@ -335,6 +335,8 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
+ | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
+ | `VICTORY_TEX_DUMP=<dir>` | saves the level 0 bytes of every texture the title stages (`tex-<w>x<h>-f<format>-m<mips>-<digest>.bin`, `index.txt` with the address of each), once per content, to look for a page's art offline; `VICTORY_TEX_DUMP_SIDE=<least>-<most>` picks the sides (0-1024 by default) |
+ | `VICTORY_PC_GLYPHS=0` | leaves the pad's button art alone: the prompts' key caps are drawn over it when its sheet is known (none is yet: this title draws its prompts as geometry) |
++| `VICTORY_UI_DUMP=<dir>` | saves what the UI draws are made of, one `ui-<frame>.txt` per frame (the frame numbers `VICTORY_CAPTURE_FRAMES` names, 40 frames a run): each draw's shaders, target, scissor, indices, the vertices its indices name, and the words of the constant buffers it reads through its tables; `VICTORY_UI_SHADERS=<hash>[,<hash>...]` keeps only draws with one of those shader hashes |
++| `VICTORY_UI_FROM=<n>` | dumps every frame from `n` on instead (the first 40), for screens whose frame numbers cannot be named ahead |
+ | `VICTORY_PC_GLYPH_TABLE=<file>` | the cells to redraw, one a line: width, height, format, mips, digest, x, y, cell width, cell height, control (as `VICTORY_TEX_DUMP`'s `index.txt` names them) |
+ | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
+ | `VICTORY_D3D12_DEBUG=1` | host debug layer |
+-- 
+2.56.0.windows.2
+
