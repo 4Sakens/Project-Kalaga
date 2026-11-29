@@ -1252,7 +1252,7 @@ game-slot queue; median of the last 25 frame lines with 1,000+ draws:
   shore's trees, the sailboat's mast and the water's sparkle, nothing missing or
   doubled. The base runs of this campaign took no pictures (the runner counted
   the launcher's seven processes, so its "one game" condition never held); the
-  12:33 base run's 300 s and 450 s pictures of the same save are the reference.
+  up12 campaign's base run is the reference: its 300 s and 450 s pictures (`logs/shot-base1-{1,2}.png`, 13:05 and 13:09) show the same save and the same scene.
 - **Tests:** 462 victory-gpu tests pass, including 5 new run/window arithmetic
   tests and a WARP test that runs every record of a merged call. The alias
   copies did not move: 84-86 a frame for 57 distinct views, 1,185-1,193 binds

@@ -820,7 +820,7 @@ the bridge and its cranes, the shore's trees, the sailboat's mast on the left,
 the water's sparkle. The base runs of this campaign took no pictures -- the
 runner's process count saw the launcher's seven processes, so its "one game"
 condition never held -- and the reference is the 300 s and 450 s picture of the
-same save from the 12:33 base run (`logs/shot-base1-{1,2}.png`), which shows
+same save from the up12 campaign's base run (pictures at 13:05 and 13:09) (`logs/shot-base1-{1,2}.png`), which shows
 the same scene.
 - **The alias copies do not move**: 84-86 a frame for 57 distinct views in
 every run, 1,185-1,193 binds still needing none (below).
@@ -830,3 +830,20 @@ A note on the runs: the campaign's own gate was wrong (it counted every
 config ran three times in a row instead of the planned A/B/A/B. The repeats are
 used as samples here, and the m1 side has one run before the slot was handed
 back to the queue.
+
+### The 84 alias copies a frame: counted, not removed
+
+The frame also makes 84-86 **alias copies** (13 ms of a 157 ms frame): a drawn
+texture is an alias of another texture -- a placed `R9G9B9E5` view of a
+compute-written `R32_UINT` one -- and the copy converts every level and layer
+into the view's own texture on the copy queue. The instrumentation separates
+copies from the views they are for (`alias_line`; `ALIASED`/`ALIAS_PAIRS` in
+`texture.rs`, fed by `host.rs`'s `alias_source_changed`): 84-86 copies for
+**57 distinct (view, source) pairs** in every run. The ~27 extra are the same
+view copied again by another list in the same frame (the per-list cache already
+avoids repeats inside a list), so a frame-wide cache would remove at most a
+third of them (~4 ms), and only where the source was not written between the
+two lists, which needs a validity check per list. The copies themselves cannot
+go while the view's format differs from the source's; that would be a shader
+translation change, not a port. 1,185-1,193 buffer views a frame still need no
+copy at all. **Not attempted; no fps claimed.**
