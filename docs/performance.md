@@ -778,7 +778,7 @@ indirect merge per frame: N executions for M records (x.y a call); runs by recor
 
 ### Measured: the windows pay, the one-call run does not
 
-Same diag build (`96f4f15`), switch only, one game at a time through the
+Same diag build (`b161419`), switch only, one game at a time through the
 game-slot queue, at the boat (Chapter I); median of the last 25 frame lines
 with 1,000+ draws. Configs `logs/indirect-run-{base,w2,m1}.toml` (copies of the
 quality preset plus `VICTORY_INDIRECT_PROFILE=1`), runner
