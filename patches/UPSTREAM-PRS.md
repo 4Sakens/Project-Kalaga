@@ -1015,8 +1015,10 @@ full table is in `docs/performance.md`, "The card's memory: 1.3 GB over budget".
 **What was added, with no behaviour change:**
 
 - a `residency` line with the memory line (~5 s), attributing the card's use:
-  budget, use, over/under, texture blocks and how much of them holds no texel,
-  render targets' host copies, card buffer copies, windows on the card, BVH
+  budget, use, over/under, texture blocks, how much of them holds no texel and
+  how many of those blocks are whole (the rest is fragmentation, which only a
+  move of textures gives back), render targets' host copies, card buffer
+  copies, windows on the card, BVH
   arenas, the rest, the PC's shared memory, and title buffer copies in the PC's
   memory (which shaders read over the bus) against all alive;
 - `mapped_card_supported` asked at startup, so every run's log says whether

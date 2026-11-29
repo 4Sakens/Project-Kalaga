@@ -512,8 +512,10 @@ every frame, but by vertices and constants, not by the indirect records.
 ### What changed in the build (instrumentation only)
 
 - `copystat`: a `residency` line with the memory line (every ~5 s): budget,
-  use, over/under, texture blocks and how much of them holds no texel, render
-  targets' host copies, card buffer copies, windows on the card, BVH arenas,
+  use, over/under, texture blocks, how much of them holds no texel and how
+  many of those blocks are whole (the rest is fragmentation, which only a
+  move of textures gives back), render targets' host copies, card buffer
+  copies, windows on the card, BVH arenas,
   the rest; the PC's shared memory in use; and title buffer copies in the PC's
   memory (which shaders read over the bus) against all alive.
 - `host`: `mapped_card_supported` asked at startup, so every run's log says

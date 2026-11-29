@@ -1,4 +1,4 @@
-From ceed5f430372dddd590260990be363248820e5b6 Mon Sep 17 00:00:00 2001
+From dde5d965869c7a1f5be259cd79e70bd56df4f39d Mon Sep 17 00:00:00 2001
 From: 4Sakens <4Sakens@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 23:37:30 -0500
 Subject: [PATCH] residency: the card's memory attributed, and whether the CPU
@@ -25,17 +25,17 @@ the startup question. Builds; cargo test -p victory-gpu --features diagnostics
 504 passed, 1 failed (timeline::report::tests::real_waits_are_recorded_with_
 who_ended_them, the same failure on the bare base).
 ---
- crates/victory-gpu/src/copystat.rs | 39 +++++++++++++++++++++++
+ crates/victory-gpu/src/copystat.rs | 44 ++++++++++++++++++++++++--
  crates/victory-gpu/src/host.rs     | 51 +++++++++++++++++++-----------
- crates/victory-gpu/src/pool.rs     |  9 ++++++
+ crates/victory-gpu/src/pool.rs     | 23 ++++++++++++--
  crates/victory-gpu/src/shadow.rs   | 17 ++++++++++
- 4 files changed, 98 insertions(+), 18 deletions(-)
+ 4 files changed, 112 insertions(+), 23 deletions(-)
 
 diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
-index 2a3dc38..31bcbfd 100644
+index 2a3dc38..d0334af 100644
 --- a/crates/victory-gpu/src/copystat.rs
 +++ b/crates/victory-gpu/src/copystat.rs
-@@ -827,6 +827,45 @@ fn log_memory() {
+@@ -827,6 +827,46 @@ fn log_memory() {
      if let Some(h) = crate::host::host() {
          h.log_video_memory("with the memory line");
      }
@@ -56,7 +56,7 @@ index 2a3dc38..31bcbfd 100644
 +        let in_pc = buffer_copies.saturating_sub(copies_on_card);
 +        tracing::info!(
 +            "residency, the card as the system counts it: budget {:.0} MB, in use {:.0} MB ({} by {:.0} MB / {:.0} MB free); \
-+             our blocks of textures {:.0} MB ({:.0} MB of them in no texture), host copies the host writes {:.0} MB, \
++             our blocks of textures {:.0} MB ({:.0} MB of them in no texture, {} whole blocks of it), host copies the host writes {:.0} MB, \
 +             title buffer copies on the card {:.0} MB, windows on the card {:.0} MB, BVH arenas {:.0} MB, the rest \
 +             (swap chain, pipelines, placed title memory) {:.0} MB; the PC's memory shared with the card: {:.0} MB \
 +             in use of {:.0} MB; title buffer copies in the PC's memory, which shaders read over the bus: {:.0} MB of {:.0} MB alive",
@@ -67,6 +67,7 @@ index 2a3dc38..31bcbfd 100644
 +            mb(card[0].saturating_sub(card[1])),
 +            mb(blocks),
 +            mb(empty),
++            pool[2],
 +            mb(targets),
 +            mb(copies_on_card),
 +            mb(windows_on_card),
@@ -81,6 +82,17 @@ index 2a3dc38..31bcbfd 100644
      // What else holds memory: the map, on a thread of its own, with every
      // sixth line; and what the shader table and the pipeline library keep.
      static LINES: AtomicU64 = AtomicU64::new(0);
+@@ -877,8 +917,8 @@ fn log_memory() {
+         mb(card[3]),
+     );
+     {
+-        let [textures, staging] = pool;
+-        tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
++        let [textures, staging, whole_free] = pool;
++        tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures ({whole_free} blocks of it with nothing in them), {staging} MB of their staging buffers");
+     }
+     let targets = crate::resource::targets_census();
+     tracing::info!(
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
 index 26cc1f0..ce31fa9 100644
 --- a/crates/victory-gpu/src/host.rs
@@ -159,13 +171,29 @@ index 26cc1f0..ce31fa9 100644
  
      /// A buffer in the card's own memory that the CPU maps, shaders read and
 diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
-index bd0152f..ef63b77 100644
+index bd0152f..c6aecc8 100644
 --- a/crates/victory-gpu/src/pool.rs
 +++ b/crates/victory-gpu/src/pool.rs
-@@ -373,6 +373,15 @@ pub(crate) fn memory() -> [u64; 2] {
-     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+@@ -368,9 +368,26 @@ pub(crate) fn texture_room() -> u64 {
+     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
  }
  
+-/// For the memory line: blocks of textures and of staging buffers, in MiB.
+-pub(crate) fn memory() -> [u64; 2] {
+-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
++/// For the memory line: blocks of textures and of staging buffers, in MiB,
++/// and how many of the texture blocks have nothing in them: the whole-free
++/// ones, which a sweep can give back. Block memory with no texel in it that
++/// is not in one of those is free pieces scattered through used blocks
++/// (fragmentation), which only a move of textures gives back.
++pub(crate) fn memory() -> [u64; 3] {
++    let (blocks, whole_free) = {
++        let pool = lock(&TEXTURES);
++        (pool.blocks(), pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count())
++    };
++    [blocks as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20), whole_free as u64]
++}
++
 +/// The bytes of the texture blocks' pieces a texture holds now
 +/// ([`HELD`]): what [`memory`]'s first number holds less than it reserves is
 +/// block memory with no texel in it, and on a card over its budget that is
@@ -173,11 +201,9 @@ index bd0152f..ef63b77 100644
 +#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 +pub(crate) fn texture_held() -> u64 {
 +    HELD.load(Ordering::Relaxed)
-+}
-+
- /// Part of a block of mapped upload memory, back in the pool when dropped.
- pub(crate) struct StagingPiece(Piece);
+ }
  
+ /// Part of a block of mapped upload memory, back in the pool when dropped.
 diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
 index e2e3e8f..a93823f 100644
 --- a/crates/victory-gpu/src/shadow.rs
