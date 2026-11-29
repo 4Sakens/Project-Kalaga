@@ -1,0 +1,206 @@
+From 55decb9eb4198514946fc3e8e7fef02bc69d87ed Mon Sep 17 00:00:00 2001
+From: 4Sakens <4Sakens@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 23:37:30 -0500
+Subject: [PATCH] residency: the card's memory attributed, and whether the CPU
+ can map it
+
+Item B's account, measured on a clean boat run of the playing preset: the
+card's budget was 6,432 MB with 7,767 MB in use (1,335 over), and the PC's
+shared memory held 6,546 MB. The per-command path is already on the card
+(title buffer copies 506 MB of a 512 MB cap, by-address copies 0 of 3 in the
+PC's memory, the clamp's scratch device-local, each list's budget in card
+memory); what shaders do read over the bus is the 1,577 MB of windows outside
+buffers.
+
+The memory line now says where the card's use comes from (blocks of texture
+memory and how much of them holds no texel, render targets' host copies, card
+buffer copies, windows on the card, BVH arenas, the rest, the PC's shared
+memory, and title buffer copies in the PC's memory), and the device asks at
+startup whether D3D12_HEAP_TYPE_GPU_UPLOAD exists here at all: before, that
+was only asked when VICTORY_WINDOWS_BAR_MB was already set, so no run on this
+PC said whether the ReBAR window path has a mechanism.
+
+No behaviour change and no fps claimed: adds a log line, three accessors and
+the startup question. Builds; cargo test -p victory-gpu --features diagnostics
+504 passed, 1 failed (timeline::report::tests::real_waits_are_recorded_with_
+who_ended_them, the same failure on the bare base).
+---
+ crates/victory-gpu/src/copystat.rs | 39 +++++++++++++++++++++++
+ crates/victory-gpu/src/host.rs     | 51 +++++++++++++++++++-----------
+ crates/victory-gpu/src/pool.rs     |  8 +++++
+ crates/victory-gpu/src/shadow.rs   | 13 ++++++++
+ 4 files changed, 93 insertions(+), 18 deletions(-)
+
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+index 2a3dc38..31bcbfd 100644
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -827,6 +827,45 @@ fn log_memory() {
+     if let Some(h) = crate::host::host() {
+         h.log_video_memory("with the memory line");
+     }
++    // Where the card's use comes from, against its budget: the attribution
++    // a decision to give memory back (or to keep a reader on the card) needs.
++    // The card's own group counts every allocation this process has on it;
++    // the PC's shared group counts the UPLOAD and system-memory heaps, which
++    // is where a shader's read crosses the bus.
++    {
++        let blocks = pool[0] << 20;
++        let empty = blocks.saturating_sub(crate::pool::texture_held());
++        let targets = crate::resource::targets_census()[1];
++        let copies_on_card = crate::shadow::card_copy_bytes();
++        let windows_on_card = crate::shadow::window_card_bytes();
++        let bvh = crate::shadow::vram_breakdown()[1];
++        let rest = card[1].saturating_sub(blocks + targets + copies_on_card + windows_on_card + bvh);
++        let buffer_copies = copies[1].saturating_sub(copies[3]);
++        let in_pc = buffer_copies.saturating_sub(copies_on_card);
++        tracing::info!(
++            "residency, the card as the system counts it: budget {:.0} MB, in use {:.0} MB ({} by {:.0} MB / {:.0} MB free); \
++             our blocks of textures {:.0} MB ({:.0} MB of them in no texture), host copies the host writes {:.0} MB, \
++             title buffer copies on the card {:.0} MB, windows on the card {:.0} MB, BVH arenas {:.0} MB, the rest \
++             (swap chain, pipelines, placed title memory) {:.0} MB; the PC's memory shared with the card: {:.0} MB \
++             in use of {:.0} MB; title buffer copies in the PC's memory, which shaders read over the bus: {:.0} MB of {:.0} MB alive",
++            mb(card[0]),
++            mb(card[1]),
++            if card[1] > card[0] { "over" } else { "under" },
++            mb(card[1].abs_diff(card[0])),
++            mb(card[0].saturating_sub(card[1])),
++            mb(blocks),
++            mb(empty),
++            mb(targets),
++            mb(copies_on_card),
++            mb(windows_on_card),
++            mb(bvh),
++            mb(rest),
++            mb(card[3]),
++            mb(card[2]),
++            mb(in_pc),
++            mb(buffer_copies),
++        );
++    }
+     // What else holds memory: the map, on a thread of its own, with every
+     // sixth line; and what the shader table and the pipeline library keep.
+     static LINES: AtomicU64 = AtomicU64::new(0);
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 26cc1f0..ce31fa9 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1134,6 +1134,10 @@ fn create() -> windows::core::Result<Host> {
+             );
+         }
+         tracing::info!("host D3D12 device ready");
++        // Said in every run's log, before anything asks: whether the card's
++        // memory can be mapped by the CPU at all on this PC (the resizable
++        // BAR's `D3D12_HEAP_TYPE_GPU_UPLOAD`).
++        let _ = mapped_card_supported(&device);
+         Ok(Host {
+             device,
+             queue,
+@@ -10812,6 +10816,31 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
+         .fold(state, |s, &(_, _, bits)| s & !bits)
+ }
+ 
++/// Whether buffers can lie in the card's memory and be mapped by the CPU
++/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
++/// that offer it); logged once, and asked at startup ([`create`]) so that
++/// every run's log says whether `VICTORY_WINDOWS_BAR_MB` (windows filled by
++/// the CPU in card memory) has a mechanism on this PC.
++fn mapped_card_supported(device: &ID3D12Device) -> bool {
++    static THERE: OnceLock<bool> = OnceLock::new();
++    *THERE.get_or_init(|| {
++        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
++        // SAFETY: writes `options` of the given size.
++        let ok = unsafe {
++            device
++                .CheckFeatureSupport(
++                    D3D12_FEATURE_D3D12_OPTIONS16,
++                    (&raw mut options).cast(),
++                    size_of_val(&options) as u32,
++                )
++                .is_ok()
++        };
++        let supported = ok && options.GPUUploadHeapSupported.as_bool();
++        tracing::info!(supported, "card memory the CPU maps");
++        supported
++    })
++}
++
+ impl Host {
+     /// The card's memory as the system accounts it to this process, in
+     /// bytes: the budget and the use of the card's own memory, then of the
+@@ -10959,25 +10988,11 @@ impl Host {
+ 
+     /// Whether buffers can lie in the card's memory and be mapped by the CPU
+     /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
+-    /// that offer it); logged once.
++    /// that offer it); logged once ([`mapped_card_supported`], asked at
++    /// startup too, so the log says whether `VICTORY_WINDOWS_BAR_MB` has a
++    /// mechanism here at all).
+     pub(crate) fn mapped_card_memory(&self) -> bool {
+-        static THERE: OnceLock<bool> = OnceLock::new();
+-        *THERE.get_or_init(|| {
+-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+-            // SAFETY: writes `options` of the given size.
+-            let ok = unsafe {
+-                self.device
+-                    .CheckFeatureSupport(
+-                        D3D12_FEATURE_D3D12_OPTIONS16,
+-                        (&raw mut options).cast(),
+-                        size_of_val(&options) as u32,
+-                    )
+-                    .is_ok()
+-            };
+-            let supported = ok && options.GPUUploadHeapSupported.as_bool();
+-            tracing::info!(supported, "card memory the CPU maps");
+-            supported
+-        })
++        mapped_card_supported(&self.device)
+     }
+ 
+     /// A buffer in the card's own memory that the CPU maps, shaders read and
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index bd0152f..e3b076f 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -373,6 +373,14 @@ pub(crate) fn memory() -> [u64; 2] {
+     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+ }
+ 
++/// The bytes of the texture blocks' pieces a texture holds now
++/// ([`HELD`]): what [`memory`]'s first number holds less than it reserves is
++/// block memory with no texel in it, and on a card over its budget that is
++/// what there is to give back.
++pub(crate) fn texture_held() -> u64 {
++    HELD.load(Ordering::Relaxed)
++}
++
+ /// Part of a block of mapped upload memory, back in the pool when dropped.
+ pub(crate) struct StagingPiece(Piece);
+ 
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index e2e3e8f..e64cb2a 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -269,6 +269,19 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ /// Bytes of title-memory-by-address (RT BVH) arenas placed in local VRAM.
+ static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+ 
++/// Bytes alive of title buffers' copies that lie in the card's own memory
++/// ([`CARD_BYTES`]'s first number): what of those copies shaders read
++/// without crossing the bus. The rest of them are in the PC's memory.
++pub(crate) fn card_copy_bytes() -> u64 {
++    CARD_BYTES[0].load(Ordering::Relaxed)
++}
++
++/// Bytes alive of windows outside buffers that lie in the card's own memory,
++/// plainly ([`window_card_most`]) or CPU-mapped ([`window_mapped_most`]).
++pub(crate) fn window_card_bytes() -> u64 {
++    WINDOW_CARD_BYTES.load(Ordering::Relaxed) + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
++}
++
+ /// Local-VRAM buffer breakdown for the HUD: `[card_buffers_and_windows, bvh_arenas]`.
+ pub(crate) fn vram_breakdown() -> [u64; 2] {
+     let bvh = BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed);
+-- 
+2.56.0.windows.2
+

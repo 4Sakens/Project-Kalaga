@@ -448,3 +448,90 @@ which merging records into windows would cut, once the culling passes have
 finished writing the arguments.
 
 
+
+## The card's memory: 1.3 GB over budget, and what sits in the PC's (2026-11-29)
+
+Item B of the backlog asked: does the card read, every frame, from the PC's
+memory (UPLOAD and emulated heaps, or resources the system demoted because
+the process is over its VRAM budget), and is that why a command costs 27 us?
+
+**Measured from a clean run** of the playing preset (`logs/victory-20261128-221513.log`,
+the 0100+0102-on half of the evening's A/B, Chapter I boat, 6.60 fps median of
+the last 25 frame lines with 1,000+ draws, 3,721 draws):
+
+| The card as the system counts it | MB |
+|---|---:|
+| budget (it was 7,365 at startup and the system lowered it during play) | **6,432** |
+| in use | **7,767** — **1,335 over** |
+| the PC's memory shared with the card, in use (of 15,575) | 6,546 |
+| our blocks of texture memory | 2,880 |
+| ... of which a texture holds a piece | 1,324 — **1,556 MB of block memory holds no texel** |
+| host copies the host renders to or writes | 2,952 |
+| title buffers' copies on the card (cap 512 MB) | 506 |
+| windows outside buffers, in the PC's memory | 1,577 (all of them) |
+| title-memory-by-address copies in the PC's memory | 0 of 3 |
+
+**What the per-command path reads is not in the PC's memory.**
+
+- Indirect arguments and counts of title buffers of 1 MiB and more have card
+  copies: 506 MB of a 512 MB cap; 10 buffers (38 MB) were turned down when the
+  cap filled (`no card copy for a title buffer ...`), so small argument and
+  count buffers still live in the PC's memory by design
+  (`VICTORY_CARD_BUFFERS_MIN_KB=1024`).
+- The clamp's own scratch is device-local by construction (`indirect.rs`'s
+  header), and each list's indirect-work budget is in the card's memory by
+  default (`VICTORY_INDIRECT_CARD_BUDGET`, on): the atomics the clamp charges
+  it with do not cross the bus.
+- BVH and structures read by address: 0 of 3 copies in the PC's memory
+  (`title memory by address: of the 3 copies, 0 in the PC's memory`).
+- Textures: `DEFAULT` heaps unless `VICTORY_TEXTURES_IN_PC` puts them elsewhere
+  (the preset turns that off).
+
+**What is in the PC's memory and read by shaders every frame is the windows
+outside buffers, 1,577 MB**: every vertex, index and constant fetch from the
+title's own allocator crosses the bus. Two switches put them on the card —
+`VICTORY_CARD_WINDOWS_MB` (a card copy) and `VICTORY_WINDOWS_BAR_MB` (the
+ReBAR path, `D3D12_HEAP_TYPE_GPU_UPLOAD`, the CPU fills it through the bus) —
+both 0 by default, and both refused while the process is over its budget:
+`window_room_for` and `card_room_for` want a fifth of the budget free.
+
+**Why it is over.** The preset's `VICTORY_TEXTURE_BUDGET_MB=4608` is a hard cap
+that never consults the WDDM budget: `resource::room` returns `filled < limit`
+before it looks at `used`. The render targets' host copies (2,952 MB) are under
+no texture cap at all. 4,608 + 2,952 + 506 already exceed the 6,432 MB the
+system allows the process, so the process runs over budget by design and the
+video memory manager is free to demote; nothing in the runtime asks it to.
+
+**What is not explained by this.** The 4,725 indirect executions at ~27 us do
+not read their arguments, counts, budget or scratch from the PC's memory. The
+windows are the only shader-read bytes left there (1,577 MB of their pages
+ever copied; 1,536 MB of them shown by descriptor slots and 1,532 MB held by
+lists), and moving them needs room that the card does not have today. So item B's hypothesis is half right: system memory is read
+every frame, but by vertices and constants, not by the indirect records.
+
+### What changed in the build (instrumentation only)
+
+- `copystat`: a `residency` line with the memory line (every ~5 s): budget,
+  use, over/under, texture blocks and how much of them holds no texel, render
+  targets' host copies, card buffer copies, windows on the card, BVH arenas,
+  the rest; the PC's shared memory in use; and title buffer copies in the PC's
+  memory (which shaders read over the bus) against all alive.
+- `host`: `mapped_card_supported` asked at startup, so every run's log says
+  whether `D3D12_HEAP_TYPE_GPU_UPLOAD` (a resizable BAR) exists here at all.
+  Before this, `card memory the CPU maps` was only asked when
+  `VICTORY_WINDOWS_BAR_MB` was already set.
+
+### Not taken, and the next two experiments
+
+- **Compaction of the texture pool** (1,556 MB of block memory with no texel in
+  it) is the one picture-neutral way to get under budget, and it is the largest
+  single number here. It is not a one-session change: a moved texture needs its
+  descriptor slots, placed addresses and pending lists rewritten.
+- **Card windows** (`VICTORY_CARD_WINDOWS_MB` with a texture budget that leaves
+  room) is the direct test of the per-vertex/constant bus reads. It trades
+  texture residency for window residency, so it must be A/B'd with screenshots.
+- **`VICTORY_CARD_BUFFERS_MIN_KB=64`** puts every small title buffer's copy on
+  the card (arguments, counts, constants): picture-neutral, +VRAM, needs the
+  same room.
+
+No fps number is claimed: the change adds a log line and changes no work.

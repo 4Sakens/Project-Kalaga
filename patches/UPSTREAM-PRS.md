@@ -981,3 +981,73 @@ translator code changed; the offline count stays **25,623 of 26,084 (98.23 %)**.
 
 `docs/shader-coverage.md`, "Do they matter on screen?", has the tables, the
 screenshots, and the format of the pipeline book for reproducing it.
+
+## Item B, first half: the card's memory attributed, nothing taken (2026-11-29)
+
+Backlog item B asked for the VRAM/PCIe account before any fix: the card's
+budget and use from `IDXGIAdapter3::QueryVideoMemoryInfo`, what the GPU reads
+from system-memory heaps each frame with bytes and users, then hot read-only
+data into `DEFAULT` heaps and the process kept under budget.
+
+**Measured** (clean run, `logs/victory-20261128-221513.log`, rdna 0100+0102 on,
+Chapter I boat, 6.60 fps median of the last 25 frame lines with 1,000+ draws,
+3,721 draws): the card's budget **6,432 MB**, in use **7,767 MB — 1,335 MB
+over**; the PC's memory shared with the card 6,546 MB in use of 15,575. The
+full table is in `docs/performance.md`, "The card's memory: 1.3 GB over budget".
+
+- **The per-command data is where it should be.** Title-buffer card copies
+  506 MB of a 512 MB cap (10 buffers, 38 MB, turned down when the cap filled);
+  by-address (BVH) copies 0 of 3 in the PC's memory; the clamp's scratch
+  device-local by construction; each list's indirect-work budget in card
+  memory (`VICTORY_INDIRECT_CARD_BUDGET`, on, so its atomics do not cross the
+  bus); textures in `DEFAULT` heaps.
+- **What the card does read from the PC's memory is the 1,577 MB of windows
+  outside buffers** — vertices, indices and constants fetched from the title's
+  own allocator. `VICTORY_CARD_WINDOWS_MB` and `VICTORY_WINDOWS_BAR_MB` (the
+  NVIDIA fork's, 578d459 and bd68f5e) put them on the card, and both want a
+  fifth of the budget free; there is none, because the process is over it.
+- **The overshoot's users:** blocks of texture memory 2,880 MB (1,556 MB of
+  them hold no texel), render targets' host copies 2,952 MB, card buffer copies
+  506 MB. The preset's `VICTORY_TEXTURE_BUDGET_MB=4608` never consults the WDDM
+  budget (`resource::room` returns on the cap before it reads `used`), and the
+  render targets are under no cap at all.
+
+**What was added, with no behaviour change:**
+
+- a `residency` line with the memory line (~5 s), attributing the card's use:
+  budget, use, over/under, texture blocks and how much of them holds no texel,
+  render targets' host copies, card buffer copies, windows on the card, BVH
+  arenas, the rest, the PC's shared memory, and title buffer copies in the PC's
+  memory (which shaders read over the bus) against all alive;
+- `mapped_card_supported` asked at startup, so every run's log says whether
+  `D3D12_HEAP_TYPE_GPU_UPLOAD` (a resizable BAR) exists on this PC at all.
+  Before, `card memory the CPU maps` was only asked when
+  `VICTORY_WINDOWS_BAR_MB` was already set, so no run on this PC said whether
+  that path could work;
+- `pool::texture_held`, `shadow::card_copy_bytes`, `shadow::window_card_bytes`
+  for that line.
+
+**Not taken:**
+
+- **Compacting the texture pool.** The 1,556 MB of block memory with no texel
+  in it is the largest picture-neutral way under budget, and it is not a small
+  change: a moved texture needs its descriptor slots, placed addresses and
+  pending lists rewritten. Doing it blind, without a quiet slot to measure,
+  risks a stale texture (rule 7).
+- **A texture budget that respects the WDDM budget.** It would refuse textures
+  the preset wants (they wait, `VICTORY_TEXTURES_IN_PC=0`), which is a picture
+  decision, and the preset's 4,608 MB was itself chosen for the picture.
+- **`VICTORY_CARD_BUFFERS_MIN_KB=64`** (every small title buffer's copy on the
+  card, arguments and counts included) and **`VICTORY_CARD_WINDOWS_MB`**: both
+  are picture-neutral in principle and both need the room the card does not
+  have today, so they follow the block slack, not precede it.
+
+**Prepared for the next quiet slot** (configs are copies, git-ignored):
+`logs/rdna-config.vram-base.toml`, `.vram-pooloff.toml`
+(`VICTORY_TEXTURE_POOL=0`, gives the block slack back) and `.vram-windows.toml`
+(that plus `VICTORY_CARD_WINDOWS_MB=1024`), for an A/B/A/B on this build.
+
+**Status: builds and its tests pass; never run on the card.** Every slot this
+evening went to the 0100+0102 A/B and then to two other agents' games (two
+`victory.exe` from 23:07), so not one frame of this build was played and no
+fps is claimed. The change adds a log line and changes no work.
