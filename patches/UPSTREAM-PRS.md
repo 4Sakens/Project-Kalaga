@@ -698,8 +698,8 @@ What is left is the page file: each GB added to it is a GB more of commit.
 
 ## The pad's prompts: no glyph page to redraw (2026-11-29)
 
-rdna 0101 (Kalaga's own, GPL-3.0 like the rest of the series) makes the series
-0001-0101. It adds the diagnostics that answered where the button art comes
+rdna 0103 (Kalaga's own, GPL-3.0 like the rest of the series) makes the series
+0001-0103 (0101 and 0102 are the other agents' passes of that evening). It adds the diagnostics that answered where the button art comes
 from, and the drawing and substitution a replacement needs. **It changes no
 prompt in game**: the art it would redraw is not in a texture that can be
 aimed at, and this section is the account of how that was established.
@@ -710,7 +710,7 @@ sticks, because the title is the console build and has no keyboard prompt set
 of its own. The plan was to redraw the discs as key caps as the textures are
 uploaded.
 
-What 0101 has:
+What 0103 has:
 
 - `crates/victory-gpu/src/pcglyphs.rs`: the pad control to key table (from
   `GTA_BUTTONS`), key caps and mouse icons drawn in the title's own style (a
@@ -777,7 +777,7 @@ label is in the panel font; a cap changes only the blocks its cells cover;
 rows; table lines parse. `cargo test -p victory-gpu --features diagnostics`
 504 passed, 1 failed — `timeline::report::tests::real_waits_are_recorded_with_
 who_ended_them`, which fails the same way on the bare base and is not ours.
-**In game:** the game runs to Chapter I in the boat with 0101 in the build and
+**In game:** the game runs to Chapter I in the boat with 0103 in the build and
 the account picker's legend was captured for before/after
 (`logs/glyphs-menu/frame-240..600.png`, `logs/legend-crop.png`); nothing in the
 picture changed, as expected — the switch draws nothing. **Not verified:** any
