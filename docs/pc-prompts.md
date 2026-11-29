@@ -211,13 +211,13 @@ yet; **no** only with the specific reason it cannot.
 | Screen | PC keys | Notes |
 | --- | --- | --- |
 | Boot and legal | pending | no prompts expected; captured as the run starts |
-| Account picker | yes | captured at 4K output (run 4, frames 150-500): `ACCOUNT PICKER [F] PLAYER [ENTER]` — the two discs are caps, the words untouched |
+| Account picker | partial | run 4 (frames 150-500) draws both discs as caps (`ACCOUNT PICKER [F] PLAYER [ENTER]`), but the wide `ENTER` cap reached back over `PLAYER`'s `R`; the right-growth fix is built but not captured yet (run 6) |
 | Start screen | pending | `PRESS Ⓐ` |
 | Setup wizard (brightness, HDR) | pending | |
-| Pause menu, every tab | partial | the bar's `PHOTO STUDIO [X] SELECT [ENTER] BACK [B]` are caps (frames 1867-4008); the tabs' own prompts were not captured yet |
+| Pause menu, every tab | partial | run 4 (frames 1867-4008) caps the bar's `SELECT [ENTER]`; its `X` and `B` discs were still the title's (their outlines were named after the run), and the tabs' own prompts were not captured |
 | Map | pending | legend and the controls list |
 | Settings, every page | pending | |
-| The Controls page | partial | `CHANGE CONTROL SCHEME?` with `YES [ENTER] NO [B]` captured (frame 4096); the page's rows (frames 3585-4008, prompts at NDC x 0.038 and 0.661) are logged but not captured yet |
+| The Controls page | partial | run 4's `CHANGE CONTROL SCHEME?` (frame 4096) caps `YES [ENTER]` and still shows the title's `Ⓑ` for `NO` (named after the run); the page's own rows (frames 3585-4008, prompts at NDC x 0.038 and 0.661) are logged but were not captured |
 | The phone | pending | |
 | Help and tips panels | pending | |
 | Loading-screen tips | pending | |
