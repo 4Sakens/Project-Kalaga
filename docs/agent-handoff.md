@@ -91,7 +91,7 @@ dna-config.geom.toml`; results in `docs\shader-coverage.md` |
 
 ## Upstream news (checked 2026-11-28 22:30, not yet ported)
 
-- **2026-11-29 16:40 (Claude): `kalaga-prs` now = the FULL series on main** (base c0d38c34 + all 108
+- **2026-11-29 16:40 (Claude): `kalaga-prs` now = the FULL series on main** (17:05 update: through 0130, commit f87c33f, play binary rebuilt with 0129 + 0130, victory-gpu 482 tests pass; earlier: base c0d38c34 + all 108
   patches through 0128, commit 52485d8; the old branch is tag `play-before-fullseries`). Built, all
   crate tests pass, one in-game check at the boat: 8.4 fps, no errors, picture correct. The play
   binary is this build. New worktrees from kalaga-prs start here; patches you export must apply
