@@ -1,0 +1,432 @@
+From cd7d9a4cc376a9c26e50ac0eaf09bb97acf3c7ef Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sat, 28 Nov 2026 20:50:04 -0500
+Subject: [PATCH] Ask the journal for the pages written since a copy's take,
+ not its history
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The GPU-free frame benchmark copies 118 MiB a frame. Most of the time is the
+asking: a 174 MB heap view is guarded in 64 KiB blocks and every refresh pushed
+the whole history of each guarded block again (2,664 notes a refresh for the
+heap alone), for the 4,400 copies of a frame's 30 submissions.
+
+A copy that took a whole range at asking R holds every page noted at or before
+R, so the journal only needs the pages written after R: watch::writes_above
+with a floor from Shadow::copied.ranged, under VICTORY_NOTE_FLOOR (on, 0 off).
+Pages at or below the floor cannot be stale for that copy, so the bytes copied
+are the same; the notes pushed for the heap fall to ~55 a refresh.
+
+The test-only counters the change was found and measured with are kept: a frame
+now prints its bytes, copy_stale's calls/pages/parts, and a submission's
+phases. frame_of_refreshes, release, 5 runs alternated: the frame's refreshes
+30.41 -> 29.36 ms, the asking inside them 9.12 -> 8.11 ms (all threads).
+
+Generated with Codebuff 🤖
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+ crates/victory-gpu/src/host.rs   | 105 ++++++++++++++++++++++++++++++-
+ crates/victory-gpu/src/shadow.rs |  73 ++++++++++++++++++++-
+ crates/victory-gpu/src/watch.rs  |  56 +++++++++++++++--
+ 3 files changed, 225 insertions(+), 9 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 3511262..6bc4d16 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -860,6 +860,12 @@ fn card_clock_line(frames: f64, ms: f64) {
+     );
+ }
+ 
++/// Benchmarks (`refresh_tests::frame_of_refreshes`): a submission's one
++/// asking, its planning of copies, its refreshes and the asking's end, in
++/// microseconds, and how many submissions.
++#[cfg(test)]
++pub(crate) static PHASES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
++
+ /// Of the preparing: title memory copies (microseconds, bytes) and texture
+ /// refreshes (microseconds, bytes hashed), since the last frame-rate line.
+ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
+@@ -11391,8 +11397,9 @@ mod spare {
+ 
+ #[cfg(test)]
+ mod refresh_tests {
+-    use super::Batch;
++    use super::{Batch, PREPARING, TOP_COPIES};
+     use crate::shadow::Shadow;
++    use std::sync::atomic::Ordering;
+     use std::sync::Arc;
+     use windows_sys::Win32::System::Memory::{
+         CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RESERVE, MapViewOfFile, PAGE_READWRITE,
+@@ -11491,15 +11498,24 @@ mod refresh_tests {
+         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
++        let started = std::time::Instant::now();
+         crate::watch::ask_once(&asked);
++        super::PHASES[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+         let mut batch = Batch::default();
+         for part in ranges.chunks(ranges.len().div_ceil(flushes).max(1)) {
++            let started = std::time::Instant::now();
+             for (shadow, at, len) in part {
+                 batch.add(shadow, *at, *len);
+             }
++            super::PHASES[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
++            let started = std::time::Instant::now();
+             batch.flush();
++            super::PHASES[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+         }
++        let started = std::time::Instant::now();
+         crate::watch::ask_once_end();
++        super::PHASES[3].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
++        super::PHASES[4].fetch_add(1, Ordering::Relaxed);
+     }
+ 
+     #[test]
+@@ -12002,8 +12018,18 @@ mod refresh_tests {
+         let lands = Shadow::unbacked(big as u64, memory(BIG), BIG as u64, true);
+         let (mut best, mut asking) = ([f64::MAX; 2], [0f64; 2]);
+         let (mut sum, mut landing) = (0.0, 0.0);
++        // The counters' totals where the timings start, for the line below.
++        let mut seen: Option<([u64; 2], [u64; 5], [u64; 9], [u64; 5], [u64; 6])> = None;
+         const FRAMES: usize = 12;
+         for frame in 0..FRAMES {
++            if frame == 2 {
++                let pre = [PREPARING[0].load(Ordering::Relaxed), PREPARING[1].load(Ordering::Relaxed)];
++                let stale = std::array::from_fn(|i| crate::shadow::STALE[i].load(Ordering::Relaxed));
++                let upd = std::array::from_fn(|i| crate::shadow::UPD[i].load(Ordering::Relaxed));
++                let phases = std::array::from_fn(|i| super::PHASES[i].load(Ordering::Relaxed));
++                let t2 = std::array::from_fn(|i| crate::shadow::T2[i].load(Ordering::Relaxed));
++                seen = Some((pre, stale, upd, phases, t2));
++            }
+             let mut took = [0f64; 2];
+             for i in 0..30 {
+                 // The title's writes, and the relay's beside the submission.
+@@ -12067,6 +12093,83 @@ mod refresh_tests {
+             best[1],
+             landing / (FRAMES - 2) as f64,
+         );
++        {
++            let (pre, stale, upd, phases, t2) = seen.unwrap();
++            let frames = (FRAMES - 2) as f64;
++            let now = [PREPARING[0].load(Ordering::Relaxed), PREPARING[1].load(Ordering::Relaxed)];
++            let stale: Vec<f64> = stale
++                .iter()
++                .enumerate()
++                .map(|(i, was)| (crate::shadow::STALE[i].load(Ordering::Relaxed) - was) as f64 / frames)
++                .collect();
++            println!(
++                "  copies of title memory: {:.1} MiB a frame, {:.2} ms a frame of all threads; copy_stale {:.0} calls, {:.0} pages walked, \
++                 {:.1} found written, {:.1} runs, {:.1} MiB taken",
++                (now[1] - pre[1]) as f64 / 1048576.0 / frames,
++                (now[0] - pre[0]) as f64 / 1000.0 / frames,
++                stale[0],
++                stale[1],
++                stale[2],
++                stale[3],
++                stale[4] / 1048576.0 / frames,
++            );
++            let subs = (super::PHASES[4].load(Ordering::Relaxed) - phases[4]) as f64 / frames;
++            let phases: Vec<f64> = phases
++                .iter()
++                .enumerate()
++                .map(|(i, was)| (super::PHASES[i].load(Ordering::Relaxed) - was) as f64 / 1000.0 / frames)
++                .collect();
++            println!(
++                "  a frame of {:.0} submissions: asking {:.2} ms, planning {:.2}, refreshing {:.2}, ending {:.3}",
++                subs, phases[0], phases[1], phases[2], phases[3],
++            );
++            let t2: Vec<f64> = t2
++                .iter()
++                .enumerate()
++                .map(|(i, was)| (crate::shadow::T2[i].load(Ordering::Relaxed) - was) as f64 / 1e6 / frames)
++                .collect();
++            println!(
++                "  a frame's refreshing (all threads): {:.2} ms; in it the asking {:.2}, the stale pages {:.2} \
++                 (walk {:.2}, parts {:.2}, the copies {:.2})",
++                t2[2], t2[1], t2[2] - t2[1], t2[3], t2[4], t2[5],
++            );
++            let upd: Vec<f64> = upd
++                .iter()
++                .enumerate()
++                .map(|(i, was)| (crate::shadow::UPD[i].load(Ordering::Relaxed) - was) as f64 / frames)
++                .collect();
++            println!(
++                "  update_free {:.0} calls, {:.0} write-watched ({:.1} MiB taken), {:.0} whole ({:.1} MiB); copy() {:.0} calls, {:.1} MiB",
++                upd[0],
++                upd[1],
++                upd[2] / 1048576.0,
++                upd[3],
++                upd[4] / 1048576.0,
++                upd[8],
++                upd[7] / 1048576.0,
++            );
++            if let Some(map) = TOP_COPIES.lock().unwrap_or_else(|e| e.into_inner()).take()
++                && !map.is_empty()
++            {
++                let mut rows: Vec<_> = map.into_iter().collect();
++                rows.sort_unstable_by_key(|(_, (b, _, _))| std::cmp::Reverse(*b));
++                let summary: Vec<String> = rows
++                    .iter()
++                    .take(6)
++                    .map(|((_, len, carded), (b, us, n))| {
++                        format!(
++                            "{:.1}MB,{}: {:.1}MiB/{:.1}ms/{:.1}x",
++                            *len as f64 / 1048576.0,
++                            if *carded { "vram" } else { "pc" },
++                            *b as f64 / 1048576.0 / frames,
++                            *us as f64 / 1000.0 / frames,
++                            *n as f64 / frames,
++                        )
++                    })
++                    .collect();
++                println!("  top copied buffers per frame (>=64KiB): {}", summary.join("; "));
++            }
++        }
+         #[cfg(feature = "diagnostics")]
+         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
+     }
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index bef8cde..7314d18 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -3294,6 +3294,22 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
+     out
+ }
+ 
++/// Benchmarks (`refresh_tests::frame_of_refreshes`): per `copy_stale`, pages
++/// of the range walked, of them found written since, the runs taken, and the
++/// bytes taken; the calls themselves first.
++pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
++
++/// Benchmarks: `copy` calls and the bytes they moved; `update_free` calls,
++/// of which the write-watched ones, the bytes they took, the whole-copy ones
++/// and their bytes; refreshes whose range a whole-range take covered; and
++/// `update` calls whose copy had ranges shaders may be writing.
++pub(crate) static UPD: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
++
++/// Benchmarks: nanoseconds of a refresh, all threads: `update_free` itself,
++/// the asking (`writes`), `copy_stale` itself, its walk of the pages, its
++/// parts looked at, and what it copied.
++pub(crate) static T2: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
++
+ #[cfg(test)]
+ mod landing_tests {
+     use super::{KERNEL_PAGE, Shadow};
+@@ -4546,12 +4562,36 @@ impl Shadow {
+     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
+     /// shader writes.
+     fn update_free(&self, from: usize, to: usize) -> usize {
++        if cfg!(test) {
++            UPD[0].fetch_add(1, Ordering::Relaxed);
++        }
+         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
++            // A copy that took the whole range at an asking holds every page
++            // noted at or before it: the journal is asked for the pages
++            // written after that one only.
++            let floor = if crate::watch::light() {
++                self.copied.read().unwrap_or_else(|e| e.into_inner()).ranged(from, to)
++            } else {
++                0
++            };
++            let asked = std::time::Instant::now();
++            let written = crate::watch::writes_above(from, to, true, floor);
++            if cfg!(test) {
++                T2[1].fetch_add(asked.elapsed().as_nanos() as u64, Ordering::Relaxed);
++            }
++            if let Some((now, written)) = written {
++                if cfg!(test) {
++                    UPD[1].fetch_add(1, Ordering::Relaxed);
++                }
++                let stale = std::time::Instant::now();
+                 // (A range whose blocks rest after a write has no guard now.)
+                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                 let copied = self.copy_stale(from, to, now, &written);
++                if cfg!(test) {
++                    T2[2].fetch_add(stale.elapsed().as_nanos() as u64, Ordering::Relaxed);
++                    UPD[2].fetch_add(copied as u64, Ordering::Relaxed);
++                }
+                 self.refresh_check(from, to);
+                 #[cfg(feature = "diagnostics")]
+                 {
+@@ -4567,6 +4607,10 @@ impl Shadow {
+         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
+         #[cfg(feature = "diagnostics")]
+         let started = std::time::Instant::now();
++        if cfg!(test) {
++            UPD[3].fetch_add(1, Ordering::Relaxed);
++            UPD[4].fetch_add((to - from) as u64, Ordering::Relaxed);
++        }
+         self.copy(from, to);
+         #[cfg(feature = "diagnostics")]
+         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+@@ -4636,7 +4680,6 @@ impl Shadow {
+     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+         let base = self.start as usize / PAGE;
+         let mut copied = self.copied.write().unwrap_or_else(|e| e.into_inner());
+-        let mut writes = written.iter().peekable();
+         // Pages the range holds in part are never noted in `copied`, and
+         // were copied again at every refresh of the range, written or not:
+         // of the heap's buffer views alone two ends for each of 4,400
+@@ -4647,6 +4690,12 @@ impl Shadow {
+         // Pages taken before and written since: in the order of their runs.
+         let mut again_at: Vec<(usize, u64)> = Vec::new();
+         let last = (to - 1) / PAGE;
++        if cfg!(test) {
++            STALE[0].fetch_add(1, Ordering::Relaxed);
++            STALE[1].fetch_add((last + 1 - from / PAGE) as u64, Ordering::Relaxed);
++        }
++        let walked = std::time::Instant::now();
++        let mut writes = written.iter().peekable();
+         for page in from / PAGE..=last {
+             let write = match writes.peek() {
+                 Some(&&(p, w)) if p == page => {
+@@ -4684,8 +4733,24 @@ impl Shadow {
+         if let Some((first, known)) = run {
+             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+         }
++        if cfg!(test) {
++            T2[3].fetch_add(walked.elapsed().as_nanos() as u64, Ordering::Relaxed);
++            STALE[2].fetch_add(again_at.len() as u64, Ordering::Relaxed);
++        }
++        let parts_at = std::time::Instant::now();
+         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
++        if cfg!(test) {
++            T2[4].fetch_add(parts_at.elapsed().as_nanos() as u64, Ordering::Relaxed);
++            STALE[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
++        }
++        let taking = std::time::Instant::now();
+         let bytes = self.take_all(runs);
++        if cfg!(test) {
++            T2[5].fetch_add(taking.elapsed().as_nanos() as u64, Ordering::Relaxed);
++        }
++        if cfg!(test) {
++            STALE[4].fetch_add(bytes as u64, Ordering::Relaxed);
++        }
+         if crate::watch::light() {
+             // All of the range is in the copy as of this asking.
+             copied.ranged[0] = (from, to, now);
+@@ -4873,6 +4938,10 @@ impl Shadow {
+         } else {
+             crate::host::copy_mapped(at, from as *const u8, to - from, false);
+         }
++        if cfg!(test) {
++            UPD[8].fetch_add(1, Ordering::Relaxed);
++            UPD[7].fetch_add(to.saturating_sub(from) as u64, Ordering::Relaxed);
++        }
+         // After the bytes are in: a snapshot taken meanwhile is not current.
+         self.changed(from - start, to - start);
+         self.card_changed(from - start, to - start);
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 0a6456f..257b66a 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -192,9 +192,28 @@ impl Notes {
+ 
+     /// The notes of pages `[first, last)` in page order. A part at a time.
+     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
++        self.range_above(first, last, 0)
++    }
++
++    /// [`Notes::range`], of the pages last written after the asking `above`:
++    /// a copy that took `[first, last)` whole at that asking holds every page
++    /// noted at or before it, and of a big copy (the world's 174 MB heap) the
++    /// notes of every page ever written in it are not made into a list at
++    /// every refresh (`VICTORY_NOTE_FLOOR=0`: as before).
++    fn range_above(&self, first: usize, last: usize, above: u64) -> Vec<(usize, u64)> {
++        if above == 0 {
++            let mut out = Vec::new();
++            self.each(first, last, |p, w| {
++                out.push((p, w));
++                true
++            });
++            return out;
++        }
+         let mut out = Vec::new();
+         self.each(first, last, |p, w| {
+-            out.push((p, w));
++            if w > above {
++                out.push((p, w));
++            }
+             true
+         });
+         out
+@@ -271,16 +290,23 @@ impl Held<'_> {
+ 
+     /// The notes of pages `[first, last)` in page order; their parts held.
+     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
++        self.range_above(first, last, 0)
++    }
++
++    /// [`Held::range`], of the pages last written after the asking `above`
++    /// ([`Notes::range_above`]).
++    fn range_above(&self, first: usize, last: usize, above: u64) -> Vec<(usize, u64)> {
++        let keep = |&(_, w): &(&usize, &u64)| *w > above;
+         match pieces(first, last) {
+             Some(pieces) => pieces
+                 .into_iter()
+-                .flat_map(|(from, to)| self.shard(from).written.range(from..to).map(|(&p, &w)| (p, w)))
++                .flat_map(|(from, to)| self.shard(from).written.range(from..to).filter(keep).map(|(&p, &w)| (p, w)))
+                 .collect(),
+             None => {
+                 let all = if self.write.is_empty() {
+-                    self.read.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
++                    self.read.iter().flat_map(|s| s.written.range(first..last)).filter(keep).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
+                 } else {
+-                    self.write.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
++                    self.write.iter().flat_map(|s| s.written.range(first..last)).filter(keep).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
+                 };
+                 let mut all = all;
+                 all.sort_unstable();
+@@ -1453,18 +1479,28 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
+ /// kernel just reported. `None` if the memory is not write-watched (nor,
+ /// with `guarded`, view memory, which is then guarded).
+ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
++    writes_above(start, end, guarded, 0)
++}
++
++/// [`writes`], of the pages last written after the asking `above`: a caller
++/// whose copy took the whole range at that asking knows that every page noted
++/// at or before it is in the copy, and of a range the notes of every page ever
++/// written in it are not made into a list (the world's 174 MB heap, at every
++/// submission: `VICTORY_NOTE_FLOOR=0` asks as before).
++pub(crate) fn writes_above(start: usize, end: usize, guarded: bool, above: u64) -> Option<(u64, Vec<(usize, u64)>)> {
++    let above = if note_floor() { above } else { 0 };
+     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+     // Asked ahead with the submission's other ranges: the journal has it.
+     // (The standing number changes only with the journal held alone, so its
+     // notes are all in: a part at a time will do.)
+-    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)));
++    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range_above(first, last, above)));
+     // A fresh number and the notes of the range, its parts held meanwhile
+     // (renderer port #7, switch or not: who notes shared takes its number
+     // holding the parts it notes in).
+     let fresh = || {
+         let j = journal();
+         let held = j.notes.hold(shards_of(first, last), false);
+-        (next_asking(), held.range(first, last))
++        (next_asking(), held.range_above(first, last, above))
+     };
+     if let Some(known) = ahead(&journal()) {
+         return Some(known);
+@@ -1642,6 +1678,14 @@ impl Tracked {
+ /// Guarded blocks of view memory.
+ const BLOCK: usize = PAGE;
+ 
++/// Whether a refresh asks the journal for the pages written after its copy
++/// took the range whole, and not for every page ever written in it
++/// (`VICTORY_NOTE_FLOOR=0`: as before).
++fn note_floor() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_NOTE_FLOOR").is_none_or(|v| v != "0"))
++}
++
+ /// Whether the refreshes of host copies go the light way
+ /// (`VICTORY_LIGHT_REFRESH=0`: as before): view memory nothing wrote since
+ /// it was last asked about is known by its bits ([`PUBLISHED`]), a copy
+-- 
+2.56.0.windows.2
+

@@ -233,6 +233,12 @@ _RDNA_FAST = {
     # submission's start, asleep right after (1 us). Longest frame 525 -> 145 ms
     # in foxhound's walk; longer values spin cores, bad on 6 of them.
     "VICTORY_PASSES_HOT": "1",
+    # Kalaga rdna 0102 (the runtime's default too): a copy that took a range
+    # whole asks the write journal for the pages written since, not for every
+    # page ever written in it. The world's 174 MB heap is declared whole a
+    # submission; GPU-free frame benchmark, 6-core 5600X: the asking 7.4 -> 6.2
+    # ms a frame of the submit thread's time. Same bytes copied.
+    "VICTORY_NOTE_FLOOR": "1",
 }
 # Renderer port 1 keeps indirect executions that read the title's memory in
 # place in order (each clamped right before it runs). VIctory-RDNA's own

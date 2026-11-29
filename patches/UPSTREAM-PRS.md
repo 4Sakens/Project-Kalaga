@@ -696,3 +696,147 @@ descriptor slot or a list holds cannot be freed under it (2.8 GB of the 4.1),
 and a render target's pixels only exist in its host copy (2.9 GB of the 4.3).
 What is left is the page file: each GB added to it is a GB more of commit.
 
+## The pad's prompts: no glyph page to redraw (2026-11-29)
+
+rdna 0101 (Kalaga's own, GPL-3.0 like the rest of the series) makes the series
+0001-0101. It adds the diagnostics that answered where the button art comes
+from, and the drawing and substitution a replacement needs. **It changes no
+prompt in game**: the art it would redraw is not in a texture that can be
+aimed at, and this section is the account of how that was established.
+
+What was wanted: with `VICTORY_KBM_GTA=1` the pad's controls are keys and the
+mouse (rdna 0018-0020, 0097), but every prompt still shows (A), (LT) and the
+sticks, because the title is the console build and has no keyboard prompt set
+of its own. The plan was to redraw the discs as key caps as the textures are
+uploaded.
+
+What 0101 has:
+
+- `crates/victory-gpu/src/pcglyphs.rs`: the pad control to key table (from
+  `GTA_BUTTONS`), key caps and mouse icons drawn in the title's own style (a
+  white shape with the label punched out, as its discs are), the substitution
+  (a texture's level 0 is decoded, the cells a table names redrawn, and only
+  the 4x4 blocks those cells cover re-encoded, so every other block keeps the
+  title's bytes), and its recognition by shape plus the digest of level 0.
+- `VICTORY_TEX_DUMP=<dir>`: the level 0 bytes of every texture the title
+  stages, once per content, named `tex-<w>x<h>-f<format>-m<mips>-<digest>.bin`,
+  with `index.txt` giving each one's address as the 9th field;
+  `VICTORY_TEX_DUMP_SIDE=<least>-<most>` picks the sides (0-1024 by default).
+- `VICTORY_PC_GLYPHS=0` and `VICTORY_PC_GLYPH_TABLE=<file>`: off, and the
+  cells to redraw (width, height, format, mips, digest, x, y, cell width, cell
+  height, control), so a sheet found in a later run needs no rebuild.
+
+The table, for the record (everything the prompts show):
+
+| pad | key | pad | key |
+|-----|-----|-----|-----|
+| A | Shift (L/R), Enter | B | R, Backspace |
+| X | Space, X | Y | F |
+| LB | Tab | RB | Q |
+| LT | Right mouse | RT | Left mouse |
+| L3 | Ctrl (L/R) | R3 | C, Caps Lock, H, middle mouse |
+| D-pad up | Up, M | D-pad down | Down, Z |
+| D-pad left | Left, G | D-pad right | E, Right |
+| View | V | Menu | Esc, P |
+| left stick | WASD | right stick | mouse look |
+
+**What the dumps say.** 3,891 textures were staged from the menus into Chapter
+I (the dump stops at 256 MB); 3,779 decoded and were looked at, in contact
+sheets and by filter: small white art, art that spans the whole page (a font
+atlas), a round blob that fills its box and has a hole in it (the discs' own
+shape), and the 1,158 64x64 BC7 map and emoji icons apart from the 53 64x64
+BC3 HUD icons. None holds a white disc with a letter punched out. The 64x64
+BC3 set is fuel, pills, O2, cars, locks, phones, chevrons and glow; the pages
+are map icons, emoticons, shells, foliage, the Rockstar card. A "keyboard"
+prompt set does not exist in the data either, and the title never asks for a
+keyboard input kind that could select one (`gameinput.rs` logs the ask:
+`kind=0x10` once at start, `0x40000` — the pad — otherwise).
+
+**How the prompts are drawn.** `VICTORY_CAPTURE_FRAMES` also writes the frame's
+draws to `frame-<n>-ops.txt`. The account picker's screen — `ACCOUNT PICKER
+(Y) PLAYER (A)`, the smallest screen with two prompts — is ten indexed draws
+and nothing else: one 60-index quad and nine batches of 1,719 to 4,596 indices,
+each binding a constant buffer (`Cbv s0+0`). No entry in that frame's trace
+names a texture with a size and a format; the one texture entry there is
+`Srv s0+0: Descriptor`, a descriptor the title copied into the heap, whose
+resource the trace does not name. The world HUD's text draws, for contrast, do
+name theirs (`64x64 f77`, `256x64 f24`, 64-entry `1D` buffers), and none of
+those is a disc.
+
+So the discs and the letters inside them are either geometry the title builds
+or a descriptor the trace cannot name, and in neither case is there a page to
+put a key cap into. A replacement now needs a different lever: draw the caps
+ourselves in screen space over the discs (they are a fixed size, white with a
+hole, and the letter inside says which control) — a compute pass can find them
+and a quad pass stamp the key, which is where the work goes next.
+
+**Verified:** the diagnostics build (`--features diagnostics`) builds, and the
+seven `pcglyphs` tests pass: the table names each control's key and every
+label is in the panel font; a cap changes only the blocks its cells cover;
+8-bit textures take caps too; blocks read back what was written; format block
+rows; table lines parse. `cargo test -p victory-gpu --features diagnostics`
+504 passed, 1 failed — `timeline::report::tests::real_waits_are_recorded_with_
+who_ended_them`, which fails the same way on the bare base and is not ours.
+**In game:** the game runs to Chapter I in the boat with 0101 in the build and
+the account picker's legend was captured for before/after
+(`logs/glyphs-menu/frame-240..600.png`, `logs/legend-crop.png`); nothing in the
+picture changed, as expected — the switch draws nothing. **Not verified:** any
+prompt showing a key, because this mechanism can no longer put one there; and
+the frame rate, which is untouched because nothing is drawn (no measurement was
+taken, and none is claimed).
+
+## Twenty-second pass: CPU time, a frame's refreshes phase by phase (2026-11-29)
+
+The target was the submit thread's CPU time, offline: Kalaga's bench branch
+replays a recorded frame's GPU-free work in VIctory-RDNA itself,
+`refresh_tests::frame_of_refreshes` (30 submissions of buffer refreshes, 4,400
+copies, the 174 MB heap declared whole once a submission). Worktree
+`D:\VIctory-RDNA-cpu`, branch `cpu-speed` off `kalaga-prs`, GNU toolchain,
+`--release`, the game never launched. Patch: **rdna 0102**.
+
+- **The benchmark now says what it costs, and where.** The patch's first half is
+  instrumentation only (counters behind `cfg!(test)`; no runtime code): a frame
+  prints the bytes it copies, its 1,813 `copy_stale` calls and the 90,374 pages
+  they walk, a submission's phases, and inside the refreshing the asking and
+  `copy_stale`'s own parts. A frame: **118 MiB copied, 26–31 ms of refreshes**,
+  the asking 8–9.5 ms of that and the copies 16–20 ms of all threads.
+- **What the 118 MiB is, and why the asking is dear.** The heap is a section
+  *view* guarded in 64 KiB blocks, and the journal notes writes per block. Each
+  of a submission's 55 landed pieces (4 KiB) costs its whole 64 KiB block's
+  copy. Worse, every refresh pushed the whole history of each guarded block
+  again — 2,664 notes a refresh for the heap alone, 1,813 refreshes a frame.
+- **rdna 0102: `VICTORY_NOTE_FLOOR` (on; `=0` off).** A copy that took a whole
+  range at asking R holds every page noted at or before R, so the journal needs
+  only the pages written *after* R: `watch::writes_above` with a floor from
+  `copied.ranged(from, to)` in `Shadow::update_free`. Pages at or below the
+  floor cannot be stale for that copy, so the bytes copied are the same.
+
+| a frame of 30 submissions | floor off | floor on |
+| --- | --- | --- |
+| the frame's refreshes (ms) | 30.41 | **29.36** |
+| the asking inside them, all threads (ms) | 9.12 | **8.11** |
+| bytes copied a frame (MiB) | 118.5 | 118.5 |
+| the copies, all threads (ms) | 20.25 | 20.45 |
+| notes pushed for the heap a refresh | 2,664 | **55** |
+
+Five runs of each, alternated in one session, medians. This PC has other agents'
+work running, so the absolute numbers drift ±10 % between sessions; the same
+change measured **27.37 → 25.71 ms** of refreshes and the asking **7.43 → 6.20**
+in a quieter session (5 pairs), and **33.05 → 31.90 / 9.62 → 8.47** in the
+busiest one (3 pairs, the committed code). The notes pushed for the heap fall
+from 2,664 to 55 a refresh — about 78,000 fewer a frame — and that is not noise.
+
+- **Not taken.** (1) Walking only the pages written *and* noted in `copy_stale`:
+  measured neutral (the journal returns the history either way) and dropped. (2)
+  `VICTORY_ASK_GAP_KB=1024` halves the asking here (8–9.5 → 3.2–4.6 ms) but is
+  already `rx7600-rdna-askgap` and set by `rx7600-rdna-quality`. (3) The ~105
+  MiB of 64 KiB blocks re-copied for the heap's 4 KiB landed pieces needs
+  per-piece write attribution the guards do not give; a wrong guess there is a
+  stale buffer, so it waits for a session that can run the game and look.
+
+**Status: builds and its tests pass, never run on the card.** `cargo test -p
+victory-gpu` 449 passed, `-p victory-shader` 332 passed. The patch changes only
+what the journal is asked for, and the benchmark's own accounting shows the
+copies are the same bytes; in-game fps still needs a measured run, since the
+game was not launched.
+
