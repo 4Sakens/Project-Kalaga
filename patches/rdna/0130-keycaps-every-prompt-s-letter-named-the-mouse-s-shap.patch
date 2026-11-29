@@ -1,0 +1,1150 @@
+From 5424ccc139d4ed235c64ebe7b8d81373c438e0bb Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sun, 29 Nov 2026 16:34:04 -0500
+Subject: [PATCH] keycaps: every prompt's letter named, the mouse's shapes, and
+ a cap that starts at its disc
+
+---
+ crates/victory-gpu/src/draw.rs              |   8 +-
+ crates/victory-gpu/src/keycaps.rs           | 720 +++++++++++++++++---
+ crates/victory-gpu/src/uidump.rs            |   9 +-
+ crates/victory-hle/src/modules/gameinput.rs |  30 +
+ 4 files changed, 665 insertions(+), 102 deletions(-)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 3f76898..26bd894 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -4580,6 +4580,9 @@ impl State {
+     fn prompt(&self) -> Option<crate::keycaps::Prompt> {
+         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+         if !p.stages.iter().any(|s| crate::keycaps::is_prompt(&s.shader.hash)) {
++            if let Some(stage) = p.stages.first() {
++                crate::keycaps::why(&format!("draw from shader {}", stage.shader.hash));
++            }
+             return None;
+         }
+         // The table's constant buffer holds the records the draw places its
+@@ -4628,7 +4631,10 @@ impl State {
+         if records.is_none() {
+             crate::keycaps::why("prompt draw with no constant buffer found");
+         }
+-        let vertex = self.vertex.iter().find(|v| v.size != 0)?;
++        let Some(vertex) = self.vertex.iter().find(|v| v.size != 0) else {
++            crate::keycaps::why("prompt draw with no vertex buffer");
++            return None;
++        };
+         Some(crate::keycaps::Prompt {
+             records: records?,
+             index: (self.index.address, self.index.size, self.index.format),
+diff --git a/crates/victory-gpu/src/keycaps.rs b/crates/victory-gpu/src/keycaps.rs
+index 2d5776b..e897fd6 100644
+--- a/crates/victory-gpu/src/keycaps.rs
++++ b/crates/victory-gpu/src/keycaps.rs
+@@ -161,9 +161,25 @@ struct Glyph {
+     round: bool,
+     /// `COLOR0` of its first vertex.
+     colour: [u8; 4],
++    /// `COLOR1.w` of its first vertex: the alpha the record's `add`/`mult`
++    /// are scaled by, which is how a prompt fades.
++    alpha: u8,
+     place: Placement,
+ }
+ 
++/// What a cap shows: the key's own label, or, for the mouse, the mouse's
++/// shape with the button or the direction that is being asked for filled.
++#[derive(Clone, Copy, PartialEq)]
++enum Icon {
++    Text,
++    Left,
++    Right,
++    Middle,
++    WheelUp,
++    WheelDown,
++    Move,
++}
++
+ /// One key cap: the disc it replaces, the letter's record, and the label.
+ pub(crate) struct Cap {
+     /// Centre x, y and half width, height in NDC.
+@@ -173,11 +189,14 @@ pub(crate) struct Cap {
+     /// cap comes out in exactly the colour the disc has this frame.
+     disc_record: u8,
+     disc_colour: [u8; 4],
++    disc_alpha: u8,
+     label_record: u8,
+     label_colour: [u8; 4],
++    label_alpha: u8,
+     disc: Placement,
+     letter: Placement,
+     label: [u8; 8],
++    icon: Icon,
+ }
+ 
+ /// What a prompt draw becomes: the index ranges to keep and the caps to draw
+@@ -207,6 +226,7 @@ static WIDENS: std::sync::Mutex<Vec<Widen>> = std::sync::Mutex::new(Vec::new());
+ pub(crate) struct Vertex {
+     colour: [u8; 4],
+     record: u8,
++    alpha: u8,
+     at: (f32, f32),
+ }
+ 
+@@ -215,7 +235,7 @@ impl Vertex {
+         let mut out = [0u8; 16];
+         out[0..4].copy_from_slice(&self.colour);
+         out[6] = self.record;
+-        out[7] = 255;
++        out[7] = self.alpha;
+         out[8..12].copy_from_slice(&self.at.0.to_le_bytes());
+         out[12..16].copy_from_slice(&self.at.1.to_le_bytes());
+         out
+@@ -224,22 +244,24 @@ impl Vertex {
+ 
+ 
+ /// Why a prompt draw was not decoded, for the log (`VICTORY_KEYCAPS_LOG=1`):
+-/// at most one line every two seconds, so a screen that is not a prompt does
+-/// not fill the log.
++/// each distinct reason once, so a screen that is not a prompt does not fill
++/// the log but every way of failing is reported.
+ #[cfg(feature = "diagnostics")]
+ pub(crate) fn why(reason: &str) {
+-    use std::sync::Mutex;
+-    use std::time::{Duration, Instant};
+-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
++    use std::sync::{Mutex, OnceLock};
++    static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+     if std::env::var_os("VICTORY_KEYCAPS_LOG").is_none() {
+         return;
+     }
+-    let Ok(mut last) = LAST.lock() else { return };
+-    let now = Instant::now();
+-    if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
++    let Ok(mut seen) = SEEN
++        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
++        .lock()
++    else {
++        return;
++    };
++    if !seen.insert(reason.to_string()) {
+         return;
+     }
+-    *last = Some(now);
+     tracing::info!(frame = crate::frame::current(), "keycaps: {reason}");
+ }
+ 
+@@ -465,29 +487,33 @@ fn plan_from(
+                 h > 1e-3 && (w - h).abs() < h * 0.14
+             },
+             colour: colour_of(values[(batch.start - first) as usize]).unwrap_or([255; 4]),
++            alpha: field(values[(batch.start - first) as usize], RECORD_BYTE + 1)
++                .map_or(255, |b| b[0]),
+             place,
+         });
+     }
+     // A disc is a circle the title draws twice (its fill and its ring), with
+     // the button's letter inside it. The cap takes the place of all three.
++    //
++    // What makes a circle a prompt is the small mesh inside it, in another
++    // colour: a few tenths of its own box (the letter `A` fills 0.17 of the
++    // disc's, the widest seen 0.44). A two-tone icon (a black outline and
++    // the white shape inside it) fills most of it, and is left alone. The
++    // title draws a disc's fill first, its ring after: the fill is the disc,
++    // and the ring is skipped with it.
++    let area = |j: usize| glyphs[j].half.0 * glyphs[j].half.1;
+     let mut caps = Vec::new();
++    // How far a cap grew past its disc, to move the text after it: (the
++    // line's y, where the text must start to clear it, by how much).
++    let mut grown: Vec<(f32, f32, f32)> = Vec::new();
+     let mut skip = vec![false; glyphs.len()];
+-    for (i, disc) in glyphs.iter().enumerate() {
++    for i in 0..glyphs.len() {
++        let disc = &glyphs[i];
+         if skip[i] || !disc.round || disc.half.0 < 2.0 / 960.0 || disc.half.0 > 0.2 {
+             continue;
+         }
+-        let twin = glyphs.iter().enumerate().any(|(j, g)| {
+-            j != i
+-                && g.round
+-                && (g.centre.0 - disc.centre.0).abs() < disc.half.0 * 0.06
+-                && (g.centre.1 - disc.centre.1).abs() < disc.half.1 * 0.06
+-                && (g.half.0 - disc.half.0).abs() < disc.half.0 * 0.12
+-                && (g.half.1 - disc.half.1).abs() < disc.half.1 * 0.12
+-        });
+-        if !twin {
+-            continue;
+-        }
+-        // Everything drawn inside the disc's own box is the prompt's.
++        // Everything drawn inside the disc's own box is the prompt's: the
++        // fill, the ring, and the button's letter.
+         let inside: Vec<usize> = glyphs
+             .iter()
+             .enumerate()
+@@ -501,30 +527,67 @@ fn plan_from(
+         let letter_index = inside
+             .iter()
+             .copied()
+-            .filter(|&j| !glyphs[j].round)
+-            .max_by(|&a, &b| {
+-            let area = |j: usize| glyphs[j].half.0 * glyphs[j].half.1;
+-                area(a).total_cmp(&area(b))
+-            });
++            .filter(|&j| area(j) < area(i) * 0.55)
++            .max_by(|&a, &b| area(a).total_cmp(&area(b)));
++        // A disc with the button's letter inside it is a prompt. The two
++        // batches the title draws a disc with (fill and ring) may share one
++        // record, so the letter, not the pair, is what makes it one.
+         let Some(letter_index) = letter_index else { continue };
+         let letter = &glyphs[letter_index];
+-        let Some(button) = lookup(letter.hash) else { continue };
++        let pieces: Vec<u64> = inside
++            .iter()
++            .copied()
++            .filter(|&j| area(j) < area(i) * 0.55)
++            .map(|j| glyphs[j].hash)
++            .collect();
++        let Some(button) = lookup(outline_hash(pieces)) else { continue };
+         let Some(key) = keymap::map().primary(button) else { continue };
+-        let label = key.label();
++        let icon = match key {
++            keymap::Key::MouseLeft => Icon::Left,
++            keymap::Key::MouseRight => Icon::Right,
++            keymap::Key::MouseMiddle => Icon::Middle,
++            keymap::Key::WheelUp => Icon::WheelUp,
++            keymap::Key::WheelDown => Icon::WheelDown,
++            keymap::Key::MouseMove => Icon::Move,
++            _ => Icon::Text,
++        };
++        let label = if icon == Icon::Text { key.label() } else { "" };
+         let height = disc.half.1 * 2.0;
+-        let (left, _) = room_around(&glyphs, disc);
+-        let natural = cap_width(label, height) * 0.5 * X_SCALE;
+-        let half = natural.max(disc.half.0).min(left.max(disc.half.0));
++        // The cap grows only to its right. Every screen measured draws a
++        // prompt after its word (`SELECT (A) BACK`), and that word is usually
++        // another draw, so its end is not known here: growing left would put
++        // the cap over it, as a cap centred on the disc did (`PLAYER (A)`).
++        // To the right the room is the draw's own next glyph or the edge of
++        // the screen, and the text there is moved along.
++        let room = room_right(&glyphs, disc);
++        // The mouse's shape is as wide as the prompt's disc; a key's label
++        // makes the cap as wide as the word needs.
++        let natural = if icon == Icon::Text {
++            cap_width(label, height) * 0.5 * X_SCALE
++        } else {
++            disc.half.0
++        };
++        let width = (natural.max(disc.half.0) * 2.0)
++            .min(disc.half.0 * 2.0 + room.max(0.0));
++        let half = width * 0.5;
++        let centre = disc.centre.0 - disc.half.0 + half;
+         caps.push(Cap {
+-            rect: [disc.centre.0, disc.centre.1, half, disc.half.1],
++            rect: [centre, disc.centre.1, half, disc.half.1],
+             disc_record: disc.record as u8,
+             disc_colour: disc.colour,
++            disc_alpha: disc.alpha,
+             label_record: letter.record as u8,
+             label_colour: letter.colour,
++            label_alpha: letter.alpha,
+             disc: disc.place,
+             letter: letter.place,
+             label: label_bytes(label),
++            icon,
+         });
++        let extra = width - disc.half.0 * 2.0;
++        if extra > 0.0 {
++            grown.push((disc.centre.1, disc.centre.0 + disc.half.0, extra));
++        }
+         skip[i] = true;
+         skip[letter_index] = true;
+         for j in inside {
+@@ -564,22 +627,12 @@ fn plan_from(
+     let mut shifts: Vec<(usize, f32)> = Vec::new();
+     if let Ok(mut widens) = WIDENS.lock() {
+         widens.retain(|w| w.frame == frame);
+-        for cap in &caps {
+-            let Some(disc) = glyphs
+-                .iter()
+-                .find(|g| (g.centre.0 - cap.rect[0]).abs() < 1e-6 && (g.centre.1 - cap.rect[1]).abs() < 1e-6)
+-            else {
+-                continue;
+-            };
+-            let extra = cap.rect[2] - disc.half.0;
+-            if extra <= 0.0 {
+-                continue;
+-            }
++        for (y, from, by) in &grown {
+             widens.push(Widen {
+                 frame,
+-                y: disc.centre.1,
+-                from: disc.centre.0 + disc.half.0,
+-                by: extra,
++                y: *y,
++                from: *from,
++                by: *by,
+             });
+         }
+         for (i, g) in glyphs.iter().enumerate() {
+@@ -625,6 +678,22 @@ fn plan_from(
+ }
+ 
+ 
++/// A hash of a prompt's letter: the hashes of every piece it is drawn as,
++/// sorted (a letter can be more than one ribbon, a word more than one letter).
++/// The same button drawn on another screen is the same mesh, so the same hash.
++fn outline_hash(mut pieces: Vec<u64>) -> u64 {
++    pieces.sort_unstable();
++    pieces.dedup();
++    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
++    for piece in pieces {
++        for byte in piece.to_le_bytes() {
++            hash ^= u64::from(byte);
++            hash = hash.wrapping_mul(0x100_0000_01b3);
++        }
++    }
++    hash
++}
++
+ /// A hash of a glyph's outline: its local box and its vertex count. The same
+ /// glyph drawn on another screen is the same mesh, so the same hash.
+ fn fingerprint(low: (f32, f32), high: (f32, f32), count: u32) -> u64 {
+@@ -706,42 +775,69 @@ fn button_of(hash: u64) -> Option<Pad> {
+ /// The gap between a disc and the text on either side of it: how far a cap may
+ /// grow before it touches a letter. Returns the room to the left and to the
+ /// right of the disc's centre.
+-fn room_around(glyphs: &[Glyph], disc: &Glyph) -> (f32, f32) {
+-    let on_line = glyphs
++fn room_right(glyphs: &[Glyph], disc: &Glyph) -> f32 {
++    let right = glyphs
+         .iter()
++        .filter(|g| g.start != disc.start)
+         .filter(|g| (g.centre.1 - disc.centre.1).abs() < disc.half.1 * 0.8)
+-        .filter(|g| g.start != disc.start);
+-    let right = on_line
+-        .clone()
+         .filter(|g| g.centre.0 - g.half.0 > disc.centre.0 + disc.half.0 * 0.5)
+         .map(|g| g.centre.0 - g.half.0)
+         .fold(f32::MAX, f32::min);
+-    let left = on_line
+-        .filter(|g| g.centre.0 + g.half.0 < disc.centre.0 - disc.half.0 * 0.5)
+-        .map(|g| g.centre.0 + g.half.0)
+-        .fold(f32::MIN, f32::max);
+     let air = disc.half.0 * 0.1;
+-    let right = if right == f32::MAX {
+-        disc.half.0 * 2.4
++    // No glyph after it in this draw: the room is the screen's own edge, which
++    // is where a prompt at the end of a line grows into.
++    if right == f32::MAX {
++        (1.0 - disc.centre.0 - air).max(0.0)
+     } else {
+         (right - disc.centre.0 - air).max(0.0)
+-    };
+-    let left = if left == f32::MIN {
+-        disc.half.0 * 2.4
++    }
++}
++
++/// How tall the label's letters are drawn against the cap's height.
++const LABEL: f32 = 0.60;
++
++/// Where each letter of a label goes, in ems: its pen x, the x scale that
++/// keeps its ink inside its own advance, and its advance. The letters of this
++/// font are wider than their advances would allow, so each one is condensed
++/// into its cell, as the title's own condensed face is.
++fn label_layout(label: &str) -> (Vec<(char, f32, f32)>, f32, f32) {
++    let mut pen = 0.0;
++    let mut out = Vec::new();
++    let (mut low, mut high) = (f32::MAX, f32::MIN);
++    for c in label.chars() {
++        let advance = f32::from(advance(c)) / 100.0;
++        let (mut ink_low, mut ink_high) = (f32::MAX, f32::MIN);
++        for &(x0, _, x1, _) in strokes(c) {
++            ink_low = ink_low.min(x0.min(x1));
++            ink_high = ink_high.max(x0.max(x1));
++        }
++        let ink = (ink_high - ink_low).max(1e-3);
++        let scale = (advance * 0.86 / ink).min(1.0);
++        let x = pen + (advance - ink * scale) * 0.5 - ink_low * scale;
++        out.push((c, x, scale));
++        low = low.min(x + ink_low * scale);
++        high = high.max(x + ink_high * scale);
++        pen += advance;
++    }
++    if low == f32::MAX {
++        (out, 0.0, 0.0)
+     } else {
+-        (disc.centre.0 - left - air).max(0.0)
+-    };
+-    (left, right)
++        (out, low, high)
++    }
+ }
+ 
+-/// A cap's width for a label at a cap height: the label's own advance at 0.62
+-/// of the height, and air at both ends.
++/// A label's ink box across, in ems.
++fn label_ink(label: &str) -> (f32, f32) {
++    let (_, low, high) = label_layout(label);
++    (low, high)
++}
++
++/// A cap's width for a label at a cap height: the label's ink at `LABEL` of
++/// the height, and air at both ends.
+ fn cap_width(label: &str, height: f32) -> f32 {
+-    let chars: f32 = label
+-        .chars()
+-        .map(|c| f32::from(advance(c)) / 100.0 * height * 0.62)
+-        .sum();
+-    (chars + height * 0.36).max(height * 1.0)
++    let (low, high) = label_ink(label);
++    let ink = (high - low) * height * LABEL;
++    (ink + height * 0.52).max(height * 1.0)
+ }
+ 
+ /// The letters' advance, in hundredths of the label's height.
+@@ -1020,10 +1116,18 @@ fn strokes(c: char) -> &'static [Stroke] {
+ 
+ impl Cap {
+     /// A cap point as a vertex of one of its records.
+-    fn at(&self, place: &Placement, point: (f32, f32), colour: &[u8; 4], record: u8) -> Vertex {
++    fn at(
++        &self,
++        place: &Placement,
++        point: (f32, f32),
++        colour: &[u8; 4],
++        record: u8,
++        alpha: u8,
++    ) -> Vertex {
+         Vertex {
+             colour: *colour,
+             record,
++            alpha,
+             at: place.local(point),
+         }
+     }
+@@ -1038,15 +1142,17 @@ impl Cap {
+     fn cap_triangles(&self, out: &mut Vec<Vertex>) {
+         let [_, _, hw, hh] = self.rect;
+         let hx = hw / X_SCALE;
+-        let r = (hh * 0.34).min(hx).max(hh * 0.06);
++        let r = hx.min(hh) * 0.28;
+         let right = hx - r;
+         let top = hh - r;
+         let mut outline = Vec::with_capacity(24);
++        // Clockwise round the rectangle, in the cap's own units (+y down):
++        // top right, bottom right, bottom left, top left.
+         for (x, y, from) in [
+             (right, -top, -std::f32::consts::FRAC_PI_2),
+-            (-right, -top, -std::f32::consts::PI),
+-            (-right, top, std::f32::consts::FRAC_PI_2),
+             (right, top, 0.0),
++            (-right, top, std::f32::consts::FRAC_PI_2),
++            (-right, -top, std::f32::consts::PI),
+         ] {
+             for i in 0..=3 {
+                 let a = from + std::f32::consts::FRAC_PI_2 * i as f32 / 3.0;
+@@ -1058,6 +1164,7 @@ impl Cap {
+             (self.rect[0], self.rect[1]),
+             &self.disc_colour,
+             self.disc_record,
++            self.disc_alpha,
+         );
+         for i in 0..outline.len() {
+             out.push(centre);
+@@ -1066,19 +1173,128 @@ impl Cap {
+                 self.at_cap(outline[i]),
+                 &self.disc_colour,
+                 self.disc_record,
++                self.disc_alpha,
+             ));
+             out.push(self.at(
+                 &self.disc,
+                 self.at_cap(outline[(i + 1) % outline.len()]),
+                 &self.disc_colour,
+                 self.disc_record,
++                self.disc_alpha,
+             ));
+         }
+     }
+ 
++    /// The mouse's own shape, in the letter's record space and colour: its
++    /// body, the split between its buttons, and the button or the direction
++    /// the prompt asks for filled in.
++    fn icon_triangles(&self, out: &mut Vec<Vertex>) {
++        let height = self.rect[3] * 2.0;
++        // The shape is drawn in NDC units like the label's (the cap's height is
++        // `height`): a mouse is a rounded rectangle a little taller than wide,
++        // split into its two buttons above a wheel.
++        let h = height * 0.72;
++        let w = h * 0.62;
++        let line = height * 0.055;
++        let (hw, hh) = (w * 0.5, h * 0.5);
++        let corner = w * 0.36;
++        let split = -hh + h * 0.32;
++        let mut solid = |out: &mut Vec<Vertex>, points: &[(f32, f32)]| {
++            let mut centre = (0.0f32, 0.0f32);
++            for &p in points {
++                centre = (centre.0 + p.0, centre.1 + p.1);
++            }
++            let n = points.len() as f32;
++            let centre = (centre.0 / n, centre.1 / n);
++            for i in 0..points.len() {
++                let a = points[i];
++                let b = points[(i + 1) % points.len()];
++                for point in [centre, a, b] {
++                    out.push(self.at(
++                        &self.letter,
++                        self.at_cap(point),
++                        &self.label_colour,
++                        self.label_record,
++                        self.label_alpha,
++                    ));
++                }
++            }
++        };
++        // The body, as a rounded rectangle's outline.
++        let mut outline: Vec<(f32, f32)> = Vec::new();
++        for (cx, cy, from) in [
++            (hw - corner, -hh + corner, -std::f32::consts::FRAC_PI_2),
++            (hw - corner, hh - corner, 0.0),
++            (-hw + corner, hh - corner, std::f32::consts::FRAC_PI_2),
++            (-hw + corner, -hh + corner, std::f32::consts::PI),
++        ] {
++            for i in 0..=3 {
++                let a = from + std::f32::consts::FRAC_PI_2 * i as f32 / 3.0;
++                outline.push((cx + a.cos() * corner, cy + a.sin() * corner));
++            }
++        }
++        for i in 0..outline.len() {
++            let a = outline[i];
++            let b = outline[(i + 1) % outline.len()];
++            self.stroke(out, a, b, line, 1.0);
++        }
++        // The split between the two buttons, and the wheel's line under them.
++        self.stroke(out, (0.0, -hh), (0.0, split), line, 1.0);
++        self.stroke(out, (-hw + line, split), (hw - line, split), line, 1.0);
++        // What is filled says which button or which way.
++        let gap = line * 0.9;
++        let (top, bottom) = (-hh + gap, split - gap);
++        match self.icon {
++            Icon::Text => {}
++            Icon::Left => {
++                let (x0, x1) = (-hw + gap, -gap);
++                solid(out, &[(x0, top), (x1, top), (x1, bottom), (x0, bottom)]);
++            }
++            Icon::Right => {
++                let (x0, x1) = (gap, hw - gap);
++                solid(out, &[(x0, top), (x1, top), (x1, bottom), (x0, bottom)]);
++            }
++            Icon::Middle => {
++                let (x0, x1) = (-h * 0.10, h * 0.10);
++                let (y0, y1) = (-hh + line * 1.2, split - gap);
++                solid(out, &[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
++            }
++            Icon::WheelUp | Icon::WheelDown => {
++                let up = self.icon == Icon::WheelUp;
++                let tip = split + h * if up { 0.08 } else { 0.34 };
++                let base = split + h * if up { 0.34 } else { 0.08 };
++                solid(out, &[(0.0, tip), (h * 0.15, base), (-h * 0.15, base)]);
++            }
++            Icon::Move => {
++                let y = split + h * 0.20;
++                let r = h * 0.075;
++                let dot: Vec<(f32, f32)> = (0..10)
++                    .map(|i| {
++                        let a = i as f32 / 10.0 * std::f32::consts::TAU;
++                        (a.cos() * r, a.sin() * r + y)
++                    })
++                    .collect();
++                solid(out, &dot);
++                for sign in [-1.0f32, 1.0] {
++                    self.stroke(
++                        out,
++                        (sign * (hw + line * 1.6), y),
++                        (sign * (r + line * 1.2), y),
++                        line * 0.8,
++                        1.0,
++                    );
++                }
++            }
++        }
++    }
++
+     /// The label's strokes, in the letter's record space and colour: the same
+     /// dark the title draws its letters with.
+     fn label_triangles(&self, out: &mut Vec<Vertex>) {
++        if self.icon != Icon::Text {
++            self.icon_triangles(out);
++            return;
++        }
+         let chars: Vec<char> = self
+             .label
+             .iter()
+@@ -1089,19 +1305,25 @@ impl Cap {
+             return;
+         }
+         let height = self.rect[3] * 2.0;
+-        let total: f32 = chars.iter().map(|&c| f32::from(advance(c)) / 100.0).sum();
+-        // The label is at most 0.56 of the cap's height, and shrinks to fit
+-        // between its ends.
+-        let room = (self.rect[2] / X_SCALE) * 2.0 - height * 0.24;
+-        let unit = (height * 0.56).min(room / total.max(0.01));
+-        let mut pen = -total * 0.5;
++        // The label is at most `LABEL` of the cap's height, and shrinks to fit
++        // between its ends; its ink box is what is centred.
++        let text: String = chars.iter().collect();
++        let (layout, low, high) = label_layout(&text);
++        let ink = (high - low).max(0.01);
++        let room = (self.rect[2] / X_SCALE) * 2.0 - height * 0.3;
++        let unit = (height * LABEL).min(room / ink);
++        let pen = -(low + high) * 0.5;
+         let width = 0.15;
+-        for c in chars {
+-            let centre = pen + f32::from(advance(c)) / 200.0;
++        for (c, x, scale) in layout {
+             for &(x0, y0, x1, y1) in strokes(c) {
+-                self.stroke(out, (centre + x0, y0), (centre + x1, y1), width, unit);
++                self.stroke(
++                    out,
++                    (pen + (x + x0 * scale), y0),
++                    (pen + (x + x1 * scale), y1),
++                    width,
++                    unit,
++                );
+             }
+-            pen += f32::from(advance(c)) / 100.0;
+         }
+     }
+ 
+@@ -1132,6 +1354,7 @@ impl Cap {
+                     self.at_cap(corners[i]),
+                     &self.label_colour,
+                     self.label_record,
++                    self.label_alpha,
+                 ));
+             }
+         }
+@@ -1147,6 +1370,7 @@ impl Cap {
+             self.at_cap(at),
+             &self.label_colour,
+             self.label_record,
++            self.label_alpha,
+         );
+         for i in 0..STEPS {
+             let a = i as f32 / STEPS as f32 * std::f32::consts::TAU;
+@@ -1157,12 +1381,14 @@ impl Cap {
+                 self.at_cap((at.0 + a.cos() * r, at.1 + a.sin() * r)),
+                 &self.label_colour,
+                 self.label_record,
++                self.label_alpha,
+             ));
+             out.push(self.at(
+                 &self.letter,
+                 self.at_cap((at.0 + b.cos() * r, at.1 + b.sin() * r)),
+                 &self.label_colour,
+                 self.label_record,
++                self.label_alpha,
+             ));
+         }
+     }
+@@ -1250,10 +1476,14 @@ mod tests {
+     const LINE: f32 = -0.92;
+ 
+     fn vertex(record: u8, x: f32, y: f32) -> [u8; 16] {
++        vertex_with(record, x, y, 255)
++    }
++
++    fn vertex_with(record: u8, x: f32, y: f32, alpha: u8) -> [u8; 16] {
+         let mut out = [0u8; 16];
+         out[0..4].copy_from_slice(&[255, 255, 255, 255]);
+         out[6] = record;
+-        out[7] = 255;
++        out[7] = alpha;
+         out[8..12].copy_from_slice(&x.to_le_bytes());
+         out[12..16].copy_from_slice(&y.to_le_bytes());
+         out
+@@ -1282,33 +1512,62 @@ mod tests {
+         data: Vec<u8>,
+         values: Vec<u32>,
+         letter: u64,
++        /// `COLOR1.w` of every vertex: the prompt's own fade.
++        alpha: u8,
++        /// Whether the disc is drawn once (one record for fill and ring).
++        once: bool,
+     }
+ 
+     impl Draw {
+         fn new() -> Draw {
++            Draw::faded(255)
++        }
++
++        /// The disc as one record's batch, as some screens draw it: one round
++        /// glyph with the letter inside.
++        fn merged() -> Draw {
++            Draw::with(255, true)
++        }
++
++        /// The prompt alone on its line, as the picker's legend draws it: its
++        /// words are other draws, so nothing on either side is measured.
++        fn alone() -> Draw {
++            let mut draw = Draw::with(255, false);
++            draw.data.truncate(70 * 16);
++            draw.values.truncate(198);
++            draw
++        }
++
++        fn faded(alpha: u8) -> Draw {
++            Draw::with(alpha, false)
++        }
++
++        fn with(alpha: u8, once: bool) -> Draw {
+             let mut draw = Draw {
+                 records: Vec::new(),
+                 data: Vec::new(),
+                 values: Vec::new(),
+                 letter: 0,
++                alpha,
++                once,
+             };
+             // The disc's fill and its ring: the same circle at one place.
+-            for colour in [1.0, 0.0] {
+-                let first = draw.add_record(record(DISC, 0.9, LINE, colour));
+-                let mut vertices = vec![vertex(first, 0.0, 0.0)];
++            for colour in if once { &[1.0][..] } else { &[1.0, 0.0][..] } {
++                let first = draw.add_record(record(DISC, 0.9, LINE, *colour));
++                let mut vertices = vec![vertex_with(first, 0.0, 0.0, draw.alpha)];
+                 for i in 0..32 {
+                     let a = i as f32 / 32.0 * std::f32::consts::TAU;
+-                    vertices.push(vertex(first, a.cos(), a.sin()));
++                    vertices.push(vertex_with(first, a.cos(), a.sin(), draw.alpha));
+                 }
+                 draw.add_batch(&vertices, &fan(32));
+             }
+             // The letter: a small shape of its own, in the disc's middle.
+             let letter_record = draw.add_record(record(DISC * 0.35, 0.9, LINE, 0.0));
+             let letter_vertices = [
+-                vertex(letter_record, 0.0, -0.5),
+-                vertex(letter_record, 0.3, 0.5),
+-                vertex(letter_record, -0.3, 0.5),
+-                vertex(letter_record, 0.0, 0.0),
++                vertex_with(letter_record, 0.0, -0.5, draw.alpha),
++                vertex_with(letter_record, 0.3, 0.5, draw.alpha),
++                vertex_with(letter_record, -0.3, 0.5, draw.alpha),
++                vertex_with(letter_record, 0.0, 0.0, draw.alpha),
+             ];
+             let hash = fingerprint((-0.3, -0.5), (0.3, 0.5), 6);
+             draw.add_batch(&letter_vertices, &[0, 1, 2, 0, 2, 3]);
+@@ -1342,7 +1601,7 @@ mod tests {
+         }
+ 
+         fn plan(&self, known: Option<Pad>) -> Option<Plan> {
+-            let letter = self.letter;
++            let letter = outline_hash(vec![self.letter]);
+             plan_from(
+                 &self.records,
+                 &self.values,
+@@ -1357,6 +1616,50 @@ mod tests {
+         }
+     }
+ 
++    /// A disc (its fill and its ring) with one square shape in the middle,
++    /// `half` of the disc's own box each way: a letter is a few tenths of it
++    /// (`A`'s is 0.17 of its area), an icon's inset most of it.
++    fn shaped(half: f32) -> Draw {
++        let mut draw = Draw {
++            records: Vec::new(),
++            data: Vec::new(),
++            values: Vec::new(),
++            letter: 0,
++            alpha: 255,
++            once: false,
++        };
++        for colour in [1.0, 0.0] {
++            let first = draw.add_record(record(DISC, 0.9, LINE, colour));
++            let mut vertices = vec![vertex_with(first, 0.0, 0.0, draw.alpha)];
++            for i in 0..32 {
++                let a = i as f32 / 32.0 * std::f32::consts::TAU;
++                vertices.push(vertex_with(first, a.cos(), a.sin(), draw.alpha));
++            }
++            draw.add_batch(&vertices, &fan(32));
++        }
++        let inside = draw.add_record(record(DISC * 2.0 * half, 0.9, LINE, 0.0));
++        draw.add_batch(
++            &[
++                vertex_with(inside, -0.5, -0.5, draw.alpha),
++                vertex_with(inside, 0.5, -0.5, draw.alpha),
++                vertex_with(inside, 0.5, 0.5, draw.alpha),
++                vertex_with(inside, -0.5, 0.5, draw.alpha),
++            ],
++            &[0, 1, 2, 0, 2, 3],
++        );
++        draw.letter = fingerprint((-0.5, -0.5), (0.5, 0.5), 6);
++        draw
++    }
++
++    /// A record that leaves NDC as it is (bar a y flip, as every prompt record
++    /// has): `place(local)` is the point the pipeline would draw.
++    fn unit_placement() -> Placement {
++        let mut values = [0.0f32; 16];
++        values[8] = 1.0;
++        values[13] = -1.0;
++        Placement::from(&values)
++    }
++
+     fn placement(scale: f32, x: f32, y: f32) -> Placement {
+         let mut values = [0.0f32; 16];
+         values[8] = scale;
+@@ -1374,13 +1677,34 @@ mod tests {
+         out
+     }
+ 
++    #[test]
++    fn a_square_letter_is_still_a_letter() {
++        // `A`'s box is square, and so is a circle's: only the size inside the
++        // disc tells them apart.
++        let draw = shaped(0.35);
++        let plan = draw.plan(Some(Pad::A)).expect("a square letter is a letter");
++        assert_eq!(plan.caps.len(), 1);
++        assert_eq!(&plan.caps[0].label[..5], b"ENTER");
++    }
++
++    #[test]
++    fn a_two_tone_icon_is_not_a_prompt() {
++        // An icon's inset fills most of its outline, and is not a letter.
++        let draw = shaped(0.9);
++        assert!(draw.plan(Some(Pad::A)).is_none());
++    }
++
+     #[test]
+     fn a_disc_and_its_letter_become_one_cap() {
+         let draw = Draw::new();
+         let plan = draw.plan(Some(Pad::A)).expect("a prompt is a cap");
+         assert_eq!(plan.caps.len(), 1);
+         let cap = &plan.caps[0];
+-        assert!((cap.rect[0] - 0.9).abs() < 1e-4, "centred on the disc");
++        // The cap's left edge is the disc's: it grows to its right only.
++        assert!(
++            (cap.rect[0] - cap.rect[2] - (0.9 - DISC)).abs() < 1e-4,
++            "the cap starts where the disc does"
++        );
+         assert!((cap.rect[1] - LINE).abs() < 1e-4);
+         // The disc's own height, and wide enough for "ENTER" (A's key).
+         assert!((cap.rect[3] - DISC * 16.0 / 9.0).abs() < 1e-4);
+@@ -1395,6 +1719,55 @@ mod tests {
+         assert_eq!(plan.keep, vec![(198, 6)]);
+     }
+ 
++    #[test]
++    fn a_prompt_alone_on_its_line_grows_right_not_left() {
++        // The picker's legend is ten draws: the word before the disc is not in
++        // the prompt's own, so its end is not known. The cap must not reach
++        // back over it; it grows into the room after the disc instead.
++        let draw = Draw::alone();
++        let plan = draw.plan(Some(Pad::A)).expect("a cap");
++        let cap = &plan.caps[0];
++        assert!(
++            (cap.rect[0] - cap.rect[2] - (0.9 - DISC)).abs() < 1e-4,
++            "the cap starts at the disc's left edge: {} is left of it",
++            cap.rect[0] - cap.rect[2]
++        );
++        assert!(
++            cap.rect[0] + cap.rect[2] <= 1.0 + 1e-6,
++            "the cap stays on the screen"
++        );
++        // The word still fits: its letters shrink to the cap.
++        let mut vertices = Vec::new();
++        cap.label_triangles(&mut vertices);
++        for v in &vertices {
++            let (x, _) = cap.letter.place(v.at);
++            assert!(
++                (x - cap.rect[0]).abs() <= cap.rect[2] + 1e-6,
++                "ENTER fits across the cap: {x} is off it"
++            );
++        }
++    }
++
++    #[test]
++    fn a_disc_drawn_once_is_still_a_prompt() {
++        let draw = Draw::merged();
++        let plan = draw.plan(Some(Pad::A)).expect("one round batch and its letter");
++        assert_eq!(plan.caps.len(), 1);
++        assert_eq!(&plan.caps[0].label[..5], b"ENTER");
++    }
++
++    #[test]
++    fn a_cap_keeps_the_alpha_its_disc_fades_with() {
++        let draw = Draw::faded(96);
++        let plan = draw.plan(Some(Pad::A)).expect("a cap");
++        let vertices = vertices(&plan);
++        assert!(!vertices.is_empty());
++        assert!(
++            vertices.iter().all(|v| v.bytes()[7] == 96),
++            "every vertex carries the disc's own alpha"
++        );
++    }
++
+     #[test]
+     fn an_unknown_letter_leaves_the_pad_alone() {
+         let draw = Draw::new();
+@@ -1432,17 +1805,21 @@ mod tests {
+     #[test]
+     fn every_label_stays_inside_its_cap() {
+         for label in ["I", "F", "ESC", "ENTER", "SHIFT", "SPACE", "BKSP", "<", "^"] {
+-            let hw = DISC * 2.0;
+             let hh = DISC * 16.0 / 9.0;
++            // The width `plan` would give this label at this height.
++            let hw = cap_width(label, hh * 2.0) * 0.5 * X_SCALE;
+             let cap = Cap {
+                 rect: [0.9, LINE, hw, hh],
+                 disc_record: 0,
+                 disc_colour: [255; 4],
++                disc_alpha: 255,
+                 label_record: 1,
+                 label_colour: [0, 0, 0, 255],
++                label_alpha: 255,
++                icon: Icon::Text,
+                 disc: placement(DISC, 0.9, LINE),
+                 letter: placement(DISC, 0.9, LINE),
+-                label: label_bytes(label),
++                label: label_bytes(&label),
+             };
+             let mut vertices = Vec::new();
+             cap.label_triangles(&mut vertices);
+@@ -1462,6 +1839,49 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn every_mouse_icon_stays_inside_its_cap() {
++        for icon in [
++            Icon::Left,
++            Icon::Right,
++            Icon::Middle,
++            Icon::WheelUp,
++            Icon::WheelDown,
++            Icon::Move,
++        ] {
++            let hh = DISC * 16.0 / 9.0;
++            let hw = DISC;
++            let cap = Cap {
++                rect: [0.9, LINE, hw, hh],
++                disc_record: 0,
++                disc_colour: [255; 4],
++                disc_alpha: 255,
++                label_record: 1,
++                label_colour: [0, 0, 0, 255],
++                label_alpha: 255,
++                icon,
++                disc: placement(DISC, 0.9, LINE),
++                letter: placement(DISC, 0.9, LINE),
++                label: label_bytes(""),
++            };
++            let mut vertices = Vec::new();
++            cap.label_triangles(&mut vertices);
++            assert!(vertices.len() > 30, "the mouse has a body");
++            for v in &vertices {
++                let (x, y) = cap.letter.place(v.at);
++                assert!(x.is_finite() && y.is_finite());
++                assert!(
++                    (x - 0.9).abs() <= hw + 1e-6,
++                    "the icon is inside the cap across: x {x}"
++                );
++                assert!(
++                    (y - LINE).abs() <= DISC * 16.0 / 9.0 + 1e-6,
++                    "the icon is inside the cap down: y {y}"
++                );
++            }
++        }
++    }
++
+     #[test]
+     fn the_glyph_table_reads_its_lines() {
+         assert_eq!(
+@@ -1473,6 +1893,108 @@ mod tests {
+         assert!(glyph_line("0123456789abcdef = Nope").is_err());
+     }
+ 
++    /// Write every cap the map can produce, as triangles in a 1920x1080
++    /// frame's pixels, for `logs/keycaps-sheet.py` to draw. Ignored: it is a
++    /// picture, not a check.
++    /// `cargo test -p victory-gpu write_a_sheet -- --ignored --nocapture`
++    #[test]
++    #[ignore]
++    fn write_a_sheet() {
++        let mut out = String::new();
++        // Every key the pad's inputs are bound to, once, then the mouse's own
++        // shapes.
++        let labels: Vec<(Pad, &str)> = Pad::ALL
++            .iter()
++            .filter_map(|&pad| {
++                let key = crate::keymap::map().primary(pad)?;
++                Some((pad, key.label()))
++            })
++            .collect();
++        let mut cells: Vec<(Icon, String)> = Vec::new();
++        let mut seen: Vec<&str> = Vec::new();
++        // `KEYCAPS_SHEET_WORDS=A,B,ENTER` draws just those, to look at the
++        // letters themselves.
++        if let Ok(words) = std::env::var("KEYCAPS_SHEET_WORDS") {
++            for word in words.split(',') {
++                cells.push((Icon::Text, word.to_string()));
++            }
++        }
++        for (_, label) in if cells.is_empty() { labels } else { Vec::new() } {
++            if seen.contains(&label) {
++                continue;
++            }
++            seen.push(label);
++            cells.push((Icon::Text, label.to_string()));
++        }
++        for icon in [
++            Icon::Left,
++            Icon::Right,
++            Icon::Middle,
++            Icon::WheelUp,
++            Icon::WheelDown,
++            Icon::Move,
++        ] {
++            cells.push((icon, String::new()));
++        }
++        let (mut x, mut y) = (0.0f32, 0.0f32);
++        let y_line = 2.0 * (34.0 + 14.0) / 1080.0;
++        for (icon, label) in cells {
++            let height = 54.0 / 540.0;
++            let half = if icon == Icon::Text {
++                cap_width(&label, height) * 0.5 * X_SCALE
++            } else {
++                height * 0.5 * X_SCALE
++            };
++            let cap = Cap {
++                rect: [-1.0 + x + half, 1.0 - y - height * 0.5, half, height * 0.5],
++                disc_record: 0,
++                disc_colour: [255; 4],
++                disc_alpha: 255,
++                label_record: 1,
++                label_colour: [0, 0, 0, 255],
++                label_alpha: 255,
++                icon,
++                disc: unit_placement(),
++                letter: unit_placement(),
++                label: label_bytes(&label),
++            };
++            let mut triangles = Vec::new();
++            cap.cap_triangles(&mut triangles);
++            let disc_len = triangles.len();
++            cap.label_triangles(&mut triangles);
++            let tag = match icon {
++                Icon::Text => format!("l{label}"),
++                Icon::Left => "ll".into(),
++                Icon::Right => "lr".into(),
++                Icon::Middle => "lm".into(),
++                Icon::WheelUp => "lu".into(),
++                Icon::WheelDown => "ld".into(),
++                Icon::Move => "lv".into(),
++            };
++            for (i, v) in triangles.iter().enumerate() {
++                let ndc = if i < disc_len {
++                    cap.disc.place(v.at)
++                } else {
++                    cap.letter.place(v.at)
++                };
++                let (px, py) = ((ndc.0 + 1.0) * 960.0, (1.0 - ndc.1) * 540.0);
++                out.push_str(&format!(
++                    "{} {:.2} {:.2}\r\n",
++                    if i < disc_len { format!("d{label}") } else { tag.clone() },
++                    px,
++                    py
++                ));
++            }
++            x += half * 2.0 + 14.0 / 960.0;
++            if x > 1.8 {
++                x = 0.0;
++                y += y_line;
++            }
++        }
++        let path = std::env::var("KEYCAPS_SHEET").unwrap_or_else(|_| "keycaps-sheet.txt".into());
++        std::fs::write(&path, out).unwrap();
++    }
++
+     #[test]
+     fn a_label_is_as_wide_as_its_word() {
+         let one = cap_width("F", 1.0);
+diff --git a/crates/victory-gpu/src/uidump.rs b/crates/victory-gpu/src/uidump.rs
+index 83ba625..c236f9c 100644
+--- a/crates/victory-gpu/src/uidump.rs
++++ b/crates/victory-gpu/src/uidump.rs
+@@ -58,7 +58,8 @@ pub(crate) fn wants<'a>(hashes: impl Iterator<Item = &'a str>) -> bool {
+ 
+ /// Whether frame `frame` is dumped: `VICTORY_UI_FROM=<n>` dumps every frame
+ /// from `n` on (the first [`FRAMES`] of them), for screens whose numbers
+-/// cannot be named ahead (the world's HUD).
++/// cannot be named ahead (the world's HUD), and `VICTORY_CAPTURE_FRAMES`
++/// names single frames to dump, wherever they fall in a run.
+ pub(crate) fn now(frame: u64) -> bool {
+     if folder().is_none() {
+         return false;
+@@ -70,7 +71,11 @@ pub(crate) fn now(frame: u64) -> bool {
+             .and_then(|v| v.trim().parse().ok())
+             .unwrap_or(u64::MAX)
+     });
+-    frame >= from
++    // The frames named in `VICTORY_CAPTURE_FRAMES` too: a title's later
++    // screens are reached by keys at times no frame number can be named
++    // ahead of, so the same list that asks for their pictures asks for
++    // their draws.
++    frame >= from || crate::capture::listed(frame)
+ }
+ 
+ /// The frame the file is for, how many blocks it holds, and how many frames
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+index ccc374e..434c4bc 100644
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -1534,6 +1534,13 @@ mod host {
+             {
+                 victory_gpu::keymap::saw_pad();
+             }
++            // `VICTORY_SAW_PAD=<from>-<to>,...` (seconds): a pad being used,
++            // for a run that switches the prompts between devices without one
++            // plugged in.
++            #[cfg(feature = "diagnostics")]
++            if slot == 0 && scripted_pad() {
++                victory_gpu::keymap::saw_pad();
++            }
+             Some(pad)
+         }
+ 
+@@ -1778,6 +1785,29 @@ mod host {
+             .collect()
+     }
+ 
++    /// Debugging aid: `VICTORY_SAW_PAD=<from>-<to>,...` (seconds after input
++    /// starts) is a pad in use for those stretches, so a run can show the
++    /// prompts switching between the pad's and the PC's without one plugged
++    /// in.
++    #[cfg(feature = "diagnostics")]
++    fn scripted_pad() -> bool {
++        static WINDOWS: LazyLock<(Instant, Vec<(Duration, Duration)>)> = LazyLock::new(|| {
++            let list = std::env::var("VICTORY_SAW_PAD").unwrap_or_default();
++            let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
++            let windows = list
++                .split(',')
++                .filter_map(|entry| {
++                    let (from, to) = entry.trim().split_once('-')?;
++                    Some((time(from)?, time(to)?))
++                })
++                .collect();
++            (Instant::now(), windows)
++        });
++        let (start, windows) = &*WINDOWS;
++        let now = start.elapsed();
++        windows.iter().any(|&(from, to)| (from..to).contains(&now))
++    }
++
+     /// The foreground window if it belongs to our process.
+     fn foreground_window() -> Option<HWND> {
+         let mut process = 0;
+-- 
+2.56.0.windows.2
+
