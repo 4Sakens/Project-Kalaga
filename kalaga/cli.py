@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import candidates, config, doctor, gamefs, launch, plan, presets, session, tune, upstream, util
+from . import candidates, config, doctor, gamefs, gameslot, launch, plan, presets, session, tune, upstream, util
 
 EXIT_OK = 0
 EXIT_INVALID_GAME = 2
@@ -299,11 +299,38 @@ def cmd_launch(args) -> int:
     if args.dry_run:
         print("dry run: not starting the title")
         return EXIT_OK
+    started = False
+
+    def _spawned(_pid: int) -> None:
+        nonlocal started
+        started = True
+
     try:
-        code = launch.execute(launch_plan, timeout=args.timeout or cfg.launch.timeout)
+        if args.slot:
+            print(f"slot    : {args.slot} (expected {args.slot_minutes:g} min; "
+                  "waiting for the shared game slot)")
+            with gameslot.Queue().hold(
+                args.slot,
+                args.slot_minutes,
+                command=launch_plan.display(),
+                on_wait=gameslot.announce_wait,
+            ):
+                code = launch.execute(launch_plan, timeout=args.timeout or cfg.launch.timeout,
+                                      on_spawn=_spawned)
+        else:
+            code = launch.execute(launch_plan, timeout=args.timeout or cfg.launch.timeout)
     except KeyboardInterrupt:
-        print("\nstopped (Ctrl+C); the title was ended")
+        if args.slot and not started:
+            print("\nstopped (Ctrl+C); left the game slot queue")
+        else:
+            print("\nstopped (Ctrl+C); the title was ended")
         code = 130
+    except TimeoutError as exc:
+        print(f"\ngame slot: {exc}", file=sys.stderr)
+        return EXIT_NOT_READY
+    except ValueError as exc:
+        print(f"\ngame slot: {exc}", file=sys.stderr)
+        return EXIT_USAGE
     except OSError as exc:
         print(f"could not start {launch_plan.argv[0]}: {exc}", file=sys.stderr)
         return EXIT_RUNTIME_FAILED
@@ -1073,6 +1100,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=int, default=0, help="stop the title after N seconds")
     p.add_argument("--dry-run", action="store_true", help="print the command without starting it")
     p.add_argument("--preset", choices=sorted(presets.PRESETS), help="named console + switch set")
+    p.add_argument("--slot", metavar="NAME",
+                   help="hold the shared game slot while the title runs "
+                        "(the queue of scripts/gameslot.py)")
+    p.add_argument("--slot-minutes", type=float, default=60.0,
+                   help="expected minutes in the slot with --slot (default 60)")
     p.set_defaults(func=cmd_launch)
 
     p = sub.add_parser("prepare", parents=[common],

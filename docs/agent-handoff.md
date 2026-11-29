@@ -20,9 +20,9 @@ checked, and each says which.
 
 ## Rules for every agent
 
-1. **One game process at a time.** `kalaga launch` closes any running
-   `victory.exe`. Before launching, check whether one is running. If it is,
-   another agent may be testing: wait, don't kill it.
+1. **Use the game-slot queue:** `python scripts\gameslot.py run --name ... --minutes N
+   -- <launch command>` (or `kalaga launch --slot`).
+   `python scripts\gameslot.py status` shows who is testing and who is next.
 2. **Building `D:\VIctory-RDNA` fails while its `victory.exe` runs**, and
    replaces the binary everyone launches. Agents that don't need the game
    work in their own worktree, for example
@@ -43,6 +43,11 @@ checked, and each says which.
    desktop shortcut) or leave uncommitted edits in `D:\VIctory-RDNA`. Copy the
    config (for example `logs\rdna-config.<topic>.toml`) and point the copy at
    your worktree. Scripted keys, dumps and captures belong only in copies.
+
+**Other scripts: switch to the queue.** `logs\measure-*.sh` and
+`scripts\run-mem.sh` still poll for a quiet PC; wrap them with
+`python scripts\gameslot.py run --name ... -- bash <script>` so two agents
+cannot launch at the same time.
 
 ## Facts that are easy to get wrong (checked)
 
@@ -73,6 +78,7 @@ dna-config.geom.toml`; results in `docs\shader-coverage.md` |
 | Freebuff (upstream port) | Upstream XaviFortes GPU commits onto `kalaga-prs` (a55664e7, 3474ae51, 25889ccb, 068a9ee3, 3fcc41e9 + deps), one at a time, measured | starting: worktree `D:\VIctory-RDNA-upstream` (branch `upstream`); **this chat owns the a55664e7 barrier/indirect port and the 3474ae51 / 25889ccb / 068a9ee3 / 3fcc41e9 codegen ports - do not port those separately**; waits for the game | 2026-11-29 | 2026-11-29 | Config copy `logs\rdna-config.upstream.toml`; results in `patches/UPSTREAM-PRS.md` twenty-third pass; patches exported as the next free numbers |
 | Freebuff (VRAM) | VRAM / PCIe placement: what the card reads from system memory, and keeping our own use under the WDDM budget | first half done: the account measured — the card **7,767 MB in use of a 6,432 MB budget**, 1,577 MB of windows read from the PC's memory every frame, the per-command data all on the card; instrumentation patch 0113 built and tests pass, **never run in game** (every slot went to other agents); no fix taken, no fps claimed | 2026-11-29 04:05 | 2026-11-29 04:40 | `docs/performance.md` "The card's memory: 1.3 GB over budget"; `patches/UPSTREAM-PRS.md`; worktree `D:\VIctory-RDNA-vram` (branch `vram`); config copies `logs/rdna-config.vram-{base,pooloff,windows}.toml`; runner `logs/measure-vram.sh` |
 | Freebuff (keycaps) | PC keys on the pad's button prompts: where the discs are drawn, and a cap drawn over them | done, no prompt shows a key: the placements are found — the picker's legend is ten draws of one shader pair over a 1,536-byte constant buffer, and its placement records carry each glyph's (x, y) in NDC, matching the picture's letters and the two discs to under a pixel at 4K; what is not decoded is which button a prompt's record is, which is what a cap needs | 2026-11-28 22:10 | 2026-11-28 23:30 | 0104 is this row's (committed 23:55, before the uncommitted `0104-refactor-…` nine-patch series appeared on disk: that one needs 0105 onward). Patch `patches/rdna/0104`; `patches/UPSTREAM-PRS.md` "The pad's prompts: where they are drawn"; worktree `D:\VIctory-RDNA-keycaps` (branch `keycaps`, commit `1899bdb`); dumps `logs\keycaps-run1\ui` (`ui-400.txt` beside `frame-400.png`); reader `logs\uidig.py` |
+| Freebuff (game slot) | Fair, crash-safe game-slot queue for the shared PC | done: `scripts\gameslot.py run/status`, `kalaga launch --slot`, 16 new tests (90 total pass); pid probes checked against the live `victory.exe` | 2026-11-29 | 2026-11-29 | State in `logs\gameslot\` (git-ignored); usage in `docs\launcher.md` "Game slot"; `tests\test_gameslot.py` |
 
 ## Upstream news (checked 2026-11-28 22:30, not yet ported)
 

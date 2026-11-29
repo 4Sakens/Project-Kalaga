@@ -129,13 +129,47 @@ Measured on the development machine: steady 30.0 fps in the title's first-boot
 screen, 21 draws/frame, 0 dropped pipelines, audio APU/DSP connected — see
 [status.md](status.md).
 
+### Game slot (several agents, one PC)
+
+Only one `victory.exe` may run at a time: the card and memory are shared, and
+fps measured beside another run is worthless. `scripts\gameslot.py` is a fair,
+crash-safe FIFO queue for that slot (stdlib only; state in `logs\gameslot\`,
+git-ignored).
+
+```powershell
+# Join the queue, wait for your turn, run your launch. The slot is released
+# when the command ends, on Ctrl+C or on a crash, and its exit code is passed
+# through.
+python scripts\gameslot.py run --name narrow-barriers --minutes 40 -- python -m kalaga launch --preset rx7600-rdna-quality --config logs\rdna-config.narrow.toml
+
+# The same queue built into the launcher. --slot is optional: without it,
+# `kalaga launch` behaves exactly as before.
+python -m kalaga launch --slot narrow-barriers --slot-minutes 40
+
+# Who holds the slot, who is next, and whether a game outside the queue runs.
+python scripts\gameslot.py status
+```
+
+A holder or waiting entry whose process is gone is removed automatically. A
+holder past twice its expected time is shown in `status` but never killed. If
+an unqueued `victory.exe` is running (an older script that still polls for a
+quiet PC), the queue waits for it to end before starting. Set
+`KALAGA_GAMESLOT_DIR` to share a queue from another checkout (default
+`logs\gameslot`); `--dir` does the same for `gameslot.py`.
+
+Use one form or the other, not both: `gameslot.py run -- kalaga launch` (no
+`--slot`) or `kalaga launch --slot`. Existing scripts can be wrapped without
+editing them, from Git Bash:
+`python scripts\gameslot.py run --name cull --minutes 90 -- bash logs/measure-cull.sh`.
+
 ## Tests
 
 `python -m unittest discover -s tests` covers identity parsing (including the
 UTF-8 BOM in `MicrosoftGame.Config`), archive magic and truncation detection,
 manifest comparison, config layering, planner decisions (missing linker,
 missing DXC, unbuilt runtime, invalid dump), target-triple layout, command
-composition, DXC staging and CLI exit codes.
+composition, DXC staging, CLI exit codes, and the game-slot queue (FIFO order,
+stale holders, release on exceptions, two processes racing for the lock).
 
 Set `KALAGA_REAL_GAME` to a real dump to add the integration check:
 
