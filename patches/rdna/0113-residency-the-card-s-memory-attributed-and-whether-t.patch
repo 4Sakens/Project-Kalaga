@@ -1,4 +1,4 @@
-From 55decb9eb4198514946fc3e8e7fef02bc69d87ed Mon Sep 17 00:00:00 2001
+From ceed5f430372dddd590260990be363248820e5b6 Mon Sep 17 00:00:00 2001
 From: 4Sakens <4Sakens@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 23:37:30 -0500
 Subject: [PATCH] residency: the card's memory attributed, and whether the CPU
@@ -27,9 +27,9 @@ who_ended_them, the same failure on the bare base).
 ---
  crates/victory-gpu/src/copystat.rs | 39 +++++++++++++++++++++++
  crates/victory-gpu/src/host.rs     | 51 +++++++++++++++++++-----------
- crates/victory-gpu/src/pool.rs     |  8 +++++
- crates/victory-gpu/src/shadow.rs   | 13 ++++++++
- 4 files changed, 93 insertions(+), 18 deletions(-)
+ crates/victory-gpu/src/pool.rs     |  9 ++++++
+ crates/victory-gpu/src/shadow.rs   | 17 ++++++++++
+ 4 files changed, 98 insertions(+), 18 deletions(-)
 
 diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
 index 2a3dc38..31bcbfd 100644
@@ -159,17 +159,18 @@ index 26cc1f0..ce31fa9 100644
  
      /// A buffer in the card's own memory that the CPU maps, shaders read and
 diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
-index bd0152f..e3b076f 100644
+index bd0152f..ef63b77 100644
 --- a/crates/victory-gpu/src/pool.rs
 +++ b/crates/victory-gpu/src/pool.rs
-@@ -373,6 +373,14 @@ pub(crate) fn memory() -> [u64; 2] {
+@@ -373,6 +373,15 @@ pub(crate) fn memory() -> [u64; 2] {
      [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
  }
  
 +/// The bytes of the texture blocks' pieces a texture holds now
 +/// ([`HELD`]): what [`memory`]'s first number holds less than it reserves is
 +/// block memory with no texel in it, and on a card over its budget that is
-+/// what there is to give back.
++/// what there is to give back. (The memory line is a diagnostics build's.)
++#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 +pub(crate) fn texture_held() -> u64 {
 +    HELD.load(Ordering::Relaxed)
 +}
@@ -178,22 +179,26 @@ index bd0152f..e3b076f 100644
  pub(crate) struct StagingPiece(Piece);
  
 diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
-index e2e3e8f..e64cb2a 100644
+index e2e3e8f..a93823f 100644
 --- a/crates/victory-gpu/src/shadow.rs
 +++ b/crates/victory-gpu/src/shadow.rs
-@@ -269,6 +269,19 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+@@ -269,6 +269,23 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
  /// Bytes of title-memory-by-address (RT BVH) arenas placed in local VRAM.
  static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
  
 +/// Bytes alive of title buffers' copies that lie in the card's own memory
 +/// ([`CARD_BYTES`]'s first number): what of those copies shaders read
 +/// without crossing the bus. The rest of them are in the PC's memory.
++/// (The memory line is a diagnostics build's.)
++#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 +pub(crate) fn card_copy_bytes() -> u64 {
 +    CARD_BYTES[0].load(Ordering::Relaxed)
 +}
 +
 +/// Bytes alive of windows outside buffers that lie in the card's own memory,
 +/// plainly ([`window_card_most`]) or CPU-mapped ([`window_mapped_most`]).
++/// (The memory line is a diagnostics build's.)
++#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 +pub(crate) fn window_card_bytes() -> u64 {
 +    WINDOW_CARD_BYTES.load(Ordering::Relaxed) + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 +}
