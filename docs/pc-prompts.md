@@ -87,8 +87,9 @@ Each prompt draw is decoded in `crates/victory-gpu/src/keycaps.rs`:
 
 1. group the draw's indices into runs of one record slot;
 2. a **round** batch (a circle in pixels: its NDC width over `9/16` equals its
-   height) that has a **twin** at the same place (the disc drawn twice) is a
-   disc;
+   height) with the button's letter inside it is a **disc** — the title draws
+   the disc's fill and its ring as two batches (sometimes as one record's
+   batch), so the letter, not the pair, is what makes a prompt;
 3. everything drawn inside the disc's own box (its ring, the letter, any extra
    piece of it) belongs to the prompt; the biggest non-round piece is the
    letter, and its outline hash names the button;
@@ -112,9 +113,16 @@ Each prompt draw is decoded in `crates/victory-gpu/src/keycaps.rs`:
 
 The label is our own font (a condensed geometric sans drawn as strokes, in
 `keycaps.rs`, `A–Z 0–9` and `< ^ > v`): no game font art is used. Labels are
-the key's name (`Enter`, `Esc`, `Bksp`, `Shift`, `Ctrl`, `Space`, `Tab`, `LMB`,
-`RMB`, `MMB`, `WheelUp`, `WheelDn`, `MouseMove`), the F-keys, or a single
-letter.
+the key's name (`Enter`, `Esc`, `Bksp`, `Shift`, `Ctrl`, `Space`, `Tab`), the
+F-keys, or a single letter. A prompt bound to the **mouse** draws the mouse
+instead: its body and the split between its buttons, with the left, the right
+or the middle button filled in, or an arrow for the wheel, or the motion mark
+for the look — the same shapes the caps use elsewhere, at 27 px in a 1080p
+frame and 54 px at 4K.
+
+A cap's vertices carry the `COLOR1.w` of the glyph they replace, so a prompt's
+fade-out is the title's own: the cap dims exactly as the disc did, on the same
+frame's records.
 
 `VICTORY_GLYPHS=<file>` adds to the glyph table from a file, `hash = PAD` per
 line (`hash` in hex as `VICTORY_KEYCAPS_LOG=1` prints it), so a capture can
@@ -138,11 +146,36 @@ caps off entirely (the pad's prompts, as on the console); it defaults on when
   input layer cannot disagree.
 - `crates/victory-gpu/src/keycaps.rs`: a synthetic prompt draw (a disc drawn
   twice, its letter, the text after it) becomes one cap in the disc's own
-  rectangle, with the right label; an unknown letter leaves the pad alone; a
-  wide cap moves the text and only the text; a cap is square in pixels; every
-  label of the map stays inside its cap; the glyph file's lines parse.
+  rectangle, with the right label; a disc drawn once (fill and ring in one
+  record) is a prompt too; a cap keeps the alpha its disc fades with; an
+  unknown letter leaves the pad alone; a wide cap moves the text and only the
+text; a cap is square in pixels; every label of the map stays inside its cap;
+  every mouse shape stays inside its cap; the glyph file's lines parse.
 
 ## The screens
 
-Not yet captured: the checklist and its results are filled in as the screens
-are captured (see the handoff row).
+The checklist and where each one stands. A screen is **yes** when every prompt
+on it shows the PC's key or mouse; **pending** when it has not been captured
+yet; **no** only with the specific reason it cannot.
+
+| Screen | PC keys | Notes |
+| --- | --- | --- |
+| Boot and legal | pending | no prompts expected; captured as the run starts |
+| Account picker | pending | `ACCOUNT PICKER Ⓨ PLAYER Ⓐ` — the first screen with prompts |
+| Start screen | pending | `PRESS Ⓐ` |
+| Setup wizard (brightness, HDR) | pending | |
+| Pause menu, every tab | pending | |
+| Map | pending | legend and the controls list |
+| Settings, every page | pending | |
+| The Controls page | pending | M5: the pad diagram, replaced by the key map's list |
+| The phone | pending | |
+| Help and tips panels | pending | |
+| Loading-screen tips | pending | |
+| Text with prompts inline | pending | a line like `Press Ⓐ to continue` |
+| Chapter I (the boat) tutorials | pending | |
+| On-foot interaction prompts | pending | |
+| Vehicle prompts | pending | |
+| Weapon and radio wheel | pending | |
+
+Captures and their A/B are in `logs/keycaps-final/` (git-ignored), described
+in the handoff row.
