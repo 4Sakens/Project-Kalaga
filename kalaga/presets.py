@@ -312,7 +312,10 @@ PRESETS: dict[str, Preset] = {
             # _WINDOW_SHAPE: the memory the crash report points at (4 GB of
             # windows, 2.6 GB of it whole cells nobody read).
             env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K, **_EIGHT_GB_SERIES_X, **_SIX_CORES,
-                 **_SMALL_CULL, **_WINDOW_SHAPE, "VICTORY_ASK_GAP_KB": "1024"},
+            # VICTORY_PC_KEYCAPS: the prompts show the keyboard's and the
+            # mouse's own keys while the keyboard layer is on (docs/pc-prompts.md).
+                 **_SMALL_CULL, **_WINDOW_SHAPE, "VICTORY_ASK_GAP_KB": "1024",
+                 "VICTORY_PC_KEYCAPS": "1"},
         ),
         Preset(
             name="rx7600-rdna-balanced",
