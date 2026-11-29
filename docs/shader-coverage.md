@@ -179,9 +179,9 @@ program that validated before still does.
 - **The 71 mesh programs** need #397 (or an equivalent linked packing) ported
   and then exercised in the title; until then they draw on this driver but are
   not "translated and validated" by the batch.
-- **The 195 geometry programs** need the #400 stack, which is the largest
-  remaining shader work in the tree and is not required for the picture to show
-  (no geometry pipeline is created in the reachable scenes so far).
+- **The 195 geometry programs** need the #400 stack, the largest remaining
+  shader work in the tree; it pairs the halves at pipeline creation, so the
+  batch cannot measure it at all.
 
 ## Reproduce
 
