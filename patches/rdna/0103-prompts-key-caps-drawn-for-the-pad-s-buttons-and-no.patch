@@ -1,4 +1,4 @@
-From a72fdf73be5be6c60eebb86fdac97058fcb40558 Mon Sep 17 00:00:00 2001
+From 1301d14799f974d1204de4c0464493f8e4a1b644 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Sat, 28 Nov 2026 20:54:09 -0500
 Subject: [PATCH] prompts: key caps drawn for the pad's buttons, and no page to
@@ -29,10 +29,10 @@ drawing the caps over the discs in screen space.
  crates/victory-gpu/src/host.rs       |    2 +-
  crates/victory-gpu/src/host/panel.rs |    5 +-
  crates/victory-gpu/src/lib.rs        |    2 +
- crates/victory-gpu/src/pcglyphs.rs   | 1270 ++++++++++++++++++++++++++
+ crates/victory-gpu/src/pcglyphs.rs   | 1265 ++++++++++++++++++++++++++
  crates/victory-gpu/src/texture.rs    |   15 +
  docs/README-fxceless.md              |    3 +
- 6 files changed, 1294 insertions(+), 3 deletions(-)
+ 6 files changed, 1289 insertions(+), 3 deletions(-)
  create mode 100644 crates/victory-gpu/src/pcglyphs.rs
 
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
@@ -80,10 +80,10 @@ index d2c8fa6..ebe8672 100644
  mod capture;
 diff --git a/crates/victory-gpu/src/pcglyphs.rs b/crates/victory-gpu/src/pcglyphs.rs
 new file mode 100644
-index 0000000..82acbd8
+index 0000000..b0b5a2b
 --- /dev/null
 +++ b/crates/victory-gpu/src/pcglyphs.rs
-@@ -0,0 +1,1270 @@
+@@ -0,0 +1,1265 @@
 +//! The pad's button prompts, as the PC key or mouse button that does the same
 +//! thing (`VICTORY_PC_GLYPHS`).
 +//!
@@ -157,8 +157,6 @@ index 0000000..82acbd8
 +    MouseLeft,
 +    /// The mouse with its right button lit.
 +    MouseRight,
-+    /// The mouse with its wheel lit.
-+    MouseMiddle,
 +    /// A mouse with look arrows on either side (the right stick).
 +    MouseLook,
 +    /// W A S D around a dot (the left stick).
@@ -480,7 +478,6 @@ index 0000000..82acbd8
 +        Label::Key(text) => key_cap(image, cell, text),
 +        Label::MouseLeft => mouse(image, cell, Some(Mouse::Left), false),
 +        Label::MouseRight => mouse(image, cell, Some(Mouse::Right), false),
-+        Label::MouseMiddle => mouse(image, cell, Some(Mouse::Middle), false),
 +        Label::MouseLook => {
 +            mouse(image, cell, None, false);
 +            look_arrows(image, cell);
@@ -555,7 +552,6 @@ index 0000000..82acbd8
 +enum Mouse {
 +    Left,
 +    Right,
-+    Middle,
 +}
 +
 +/// A mouse seen from above, `lit` filled in; the rest is its outline.
@@ -574,7 +570,6 @@ index 0000000..82acbd8
 +            let lit_here = match lit {
 +                Some(Mouse::Left) => yy < body_h / 2 && xx < body_w / 2,
 +                Some(Mouse::Right) => yy < body_h / 2 && xx >= body_w / 2,
-+                Some(Mouse::Middle) => (xx - body_w / 2).abs() <= 1 && (1..body_h / 3).contains(&yy),
 +                None => false,
 +            };
 +            let px = if where_ == Rounded::Edge || lit_here { INK } else { CLEAR };
