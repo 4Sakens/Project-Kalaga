@@ -1,0 +1,36 @@
+From 17cf34a3dde5653fa7841529e98c7cfadbc919d5 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sun, 29 Nov 2026 10:44:41 -0500
+Subject: [PATCH 109/109] Shaders: 64-bit dword compares read float inline
+ constants as doubles too
+
+src64_dwords (rdna 0087's dword compares) fell through to the f32 reading
+for codes 240-248, so v_cmp_*_u64 against 1.0 compared the f32 bits.
+DexNom/VIctory#206's test caught it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/lower.rs | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 452af8a..2c5f357 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -10034,6 +10034,13 @@ impl<'a> Lower<'a> {
+                 let hi = if (x as i32) < 0 { u32::MAX } else { 0 };
+                 Ok((self.s.m.i32(x), self.s.m.i32(hi)))
+             }
++            // Float inline constants are doubles in a 64-bit operand
++            // (DexNom/VIctory#206; this reader came with rdna 0087's
++            // dword compares and needs the same case as `src64`).
++            Operand::Const(code @ 240..=248) => {
++                let bits = inline_f64(code);
++                Ok((self.s.m.i32(bits as u32), self.s.m.i32((bits >> 32) as u32)))
++            }
+             Operand::Literal(x) if inst.name().ends_with("_i64") => {
+                 let hi = if (x as i32) < 0 { u32::MAX } else { 0 };
+                 Ok((self.s.m.i32(x), self.s.m.i32(hi)))
+-- 
+2.55.0.windows.5
+

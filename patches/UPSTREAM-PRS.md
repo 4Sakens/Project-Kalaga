@@ -1091,3 +1091,36 @@ work".
   queue needs dependency tracking across two streams and a deferred readback,
   which is a change of the submission model for ≤ 4.6 %. Not started.
 
+
+## The 29 Nov upstream check: five small ports (rdna 0105-0109, 2026-11-29)
+
+From the scheduled upstream report. Built on kalaga-prs in branch `upchk`
+(worktree `D:\VIctory-RDNA-upchk`); crate tests pass (victory-shader 333,
+victory-gpu 456, victory-hle 177); the whole series 0001-0122 applies in
+order with these at 0105-0109. **Not run in game yet.**
+
+- **0105, DexNom/VIctory#206.** Float inline constants (codes 240-248) in a
+  64-bit operand are doubles, not f32 bits sign-extended: 64-bit compares and
+  maths against 0.5, 1.0, 2.0, 4.0 (and the negatives, 1/2pi) were wrong.
+  Shader cache key `kalaga-inline-f64-1`.
+- **0106, TaynanGT/Vice-Tay#409.** XMem recycles freed physical page numbers
+  before the title's 21-bit limit; allocation failed after ~124 GiB of total
+  allocations in one long session.
+- **0107, DexNom/VIctory#202.** Save migration publishes no snapshot when it
+  can't read every blob; old saves are kept and the migration retried.
+- **0108, after foxhound v0.8 (readmet3xt-lab/foxhound 4349ab5).**
+  `VICTORY_ROOM_REAL=1`: no room for new textures while the card's memory in
+  use is within 256 MB of its budget, also under a fixed
+  `VICTORY_TEXTURE_BUDGET_MB` (which until now returned before the budget was
+  looked at - the preset's 4608 cap is why the card ran 1.3 GB over, 0113).
+  **Off by default here**; logged at the first such asking either way. For the
+  VRAM chat to measure (blurrier textures are the risk).
+- **0109.** Our own fix found by #206's test: `src64_dwords` (0087's dword
+  compares) read codes 240-248 as f32 too.
+
+Not taken: fxceless#1507 (same fix as DexNom#205, in branch up12); foxhound's
+cutscene-stutter changes (`VICTORY_FAULT_ASK`, `VICTORY_PLANE_PIN`: this tree's
+write-fault handler has no shared opening state and no plane upload path);
+foxhound#23 / DexNom#182 XAsync race (conflicts in xasync.rs; rare); foxhound#36
+(1,600 lines, CPU side, different tree); Marvisak#2549 (alias writes dropped
+on remap; conflicts in watch.rs - worth a dedicated port).

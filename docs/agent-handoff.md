@@ -83,6 +83,13 @@ dna-config.geom.toml`; results in `docs\shader-coverage.md` |
 
 ## Upstream news (checked 2026-11-28 22:30, not yet ported)
 
+- **2026-11-29 (Claude):** rdna 0105-0109 pushed (DexNom#206, TaynanGT#409,
+  DexNom#202, foxhound `VICTORY_ROOM_REAL`, a dword-compare fix), not run in
+  game. **VRAM chat:** 0108 `VICTORY_ROOM_REAL=1` (off by default) refuses new
+  textures near the card's budget, also under the preset's fixed texture cap;
+  measure it. Upstream-port chat: your 0114-0122 apply on top of 0105-0109
+  (checked).
+
 - **XaviFortes/VIctory-RDNA** (our base, pinned at c0d38c34) has 12 commits
   nobody here has reviewed: 50719932 ... 3fcc41e9. All conflict with our
   series when cherry-picked one by one (trial in worktree D:/VIctory-RDNA-up12).

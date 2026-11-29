@@ -1,0 +1,88 @@
+From 26c956cfe803f3a424fc40543003b246e9a37ced Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sun, 29 Nov 2026 10:31:22 -0500
+Subject: [PATCH 108/109] Textures: VICTORY_ROOM_REAL=1, no room while the card
+ is at its budget
+
+No room for new textures while the card's memory in use is within 256 MB of
+its budget, whatever lies free in texture blocks - and also under a fixed
+VICTORY_TEXTURE_BUDGET_MB limit, which until now returned before the budget
+was looked at. At the boat this card stood 1.3 GB over its budget (rdna 0113).
+Off by default here (=1 to try); logged at the first such asking either way.
+After foxhound v0.8 (readmet3xt-lab/foxhound 4349ab5, on by default there).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/resource.rs | 49 ++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 9b537fc..ac536b7 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1845,6 +1845,45 @@ fn promote_room(memory: Option<[u64; 4]>) -> u64 {
+     }
+ }
+ 
++/// How near its budget the card's memory in use may come before
++/// `VICTORY_ROOM_REAL=1` says there is no room ([`room`]).
++#[cfg(windows)]
++const REAL_MARGIN: u64 = 256 << 20;
++
++/// Since the start: askings of [`room`] made with the card's memory in use
++/// within [`REAL_MARGIN`] of its budget.
++#[cfg(windows)]
++static ROOM_REAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// Whether `VICTORY_ROOM_REAL=1` is set and the card's memory in use is
++/// within [`REAL_MARGIN`] of its budget. Logged on the first such asking and
++/// every 20,000th after it, with or without the switch, so a log says how
++/// often the queue asks for room with the card at its budget.
++#[cfg(windows)]
++fn room_real_full(memory: Option<[u64; 4]>) -> bool {
++    use std::sync::atomic::Ordering::Relaxed;
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_ROOM_REAL").is_some_and(|v| v == "1"));
++    let Some([budget, used, ..]) = memory else {
++        return false;
++    };
++    if used + REAL_MARGIN <= budget {
++        return false;
++    }
++    let n = ROOM_REAL.fetch_add(1, Relaxed) + 1;
++    if n == 1 || n.is_multiple_of(20_000) {
++        tracing::info!(
++            times = n,
++            in_use_mb = used >> 20,
++            budget_mb = budget >> 20,
++            free_in_blocks_mb = crate::pool::texture_room() >> 20,
++            refused = on,
++            "room for textures asked with the card's memory in use at its budget (VICTORY_ROOM_REAL=1 says no room then)"
++        );
++    }
++    on
++}
++
+ #[cfg(windows)]
+ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+     use std::sync::atomic::Ordering::Relaxed;
+@@ -1853,6 +1892,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+     // (With the tiles of the copies made level by level, whose own bytes
+     // count as none: `crate::tiles`.)
+     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
++    // `VICTORY_ROOM_REAL=1` (off by default here; foxhound v0.8, on there):
++    // no room for new textures while the card's memory in use, as the system
++    // counts it, is within 256 MB of its budget - whatever lies free inside
++    // texture blocks, and also under a fixed `VICTORY_TEXTURE_BUDGET_MB`
++    // limit, which otherwise never looks at the budget. Past its budget the
++    // system moves the card's memory into the PC's (foxhound #27, #29: hangs
++    // and "out of VRAM" at 99-100 % of the budget with room still said).
++    if room_real_full(memory) {
++        return false;
++    }
+     if let Some(limit) = limit {
+         return filled < limit;
+     }
+-- 
+2.55.0.windows.5
+

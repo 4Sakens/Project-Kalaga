@@ -1,0 +1,242 @@
+From 7f44dab978a96ecfd43d48c8de0ccca2440c08fb Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sun, 29 Nov 2026 10:29:32 -0500
+Subject: [PATCH 106/109] XMem: recycle freed physical page numbers before the
+ title's 21-bit limit
+
+Allocation failed after about 124 GiB of total physical allocations in one
+long session. Port of TaynanGT/Vice-Tay#409.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-hle/src/modules/xmem.rs | 195 ++++++++++++++++++++++++-
+ 1 file changed, 191 insertions(+), 4 deletions(-)
+
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index e2a2c53..4792031 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -537,6 +537,54 @@ struct Pages {
+     pages: HashMap<usize, Slice>,
+ }
+ 
++/// The first page number given out; 0 stays unused.
++const FIRST_PAGE: usize = 0x10_0000;
++/// Numbers from here on do not survive the title's 21-bit `number >> 4`
++/// ([`FRAMES`]).
++const PAGE_LIMIT: usize = 1 << 25;
++
++impl Pages {
++    /// The first of `n` numbers, [`FRAMES`] apart, for new pages: after the
++    /// last given while they fit the title's 21 bits (as before), then the
++    /// lowest run of `n` freed ones. `None` if there is no such run, with
++    /// nothing changed.
++    ///
++    /// No live number is at or past `next_page`, so a freed run may reach
++    /// into the numbers never given; `next_page` then moves past it.
++    fn take(&mut self, n: usize) -> Option<usize> {
++        let len = n.checked_mul(FRAMES)?;
++        let end = self.next_page.checked_add(len);
++        if let Some(end) = end.filter(|&end| end <= PAGE_LIMIT) {
++            let first = self.next_page;
++            self.next_page = end;
++            return Some(first);
++        }
++        static REUSING: std::sync::Once = std::sync::Once::new();
++        REUSING.call_once(|| {
++            tracing::info!("page numbers reach the title's 21 bits: freed ones given again");
++        });
++        let mut used: Vec<usize> = self.pages.keys().copied().collect();
++        used.sort_unstable();
++        let first = free_run(used, len)?;
++        self.next_page = self.next_page.max(first + len);
++        Some(first)
++    }
++}
++
++/// The lowest `start` from [`FIRST_PAGE`] where `len` (a multiple of
++/// [`FRAMES`]) numbers up to [`PAGE_LIMIT`] are all outside `used`
++/// (sorted).
++fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
++    let mut start = FIRST_PAGE;
++    for at in used.into_iter().chain([PAGE_LIMIT]) {
++        if at.checked_sub(start).is_some_and(|gap| gap >= len) {
++            return Some(start);
++        }
++        start = start.max(at.checked_add(FRAMES)?);
++    }
++    None
++}
++
+ /// Where the title sees its pages: [`Physical::views`] the other way.
+ /// Locked apart from them, and only for a moment ([`PAGES`]).
+ #[derive(Default)]
+@@ -623,8 +671,8 @@ fn physical() -> MutexGuard<'static, Physical> {
+ /// where both are.
+ static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
+     RwLock::new(Pages {
+-        // Page numbers are opaque to titles; 0 stays unused.
+-        next_page: 0x10_0000,
++        // Page numbers are opaque to titles.
++        next_page: FIRST_PAGE,
+         pages: HashMap::new(),
+     })
+ });
+@@ -691,8 +739,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
+         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+     });
+     let mut table = page_table_mut();
+-    let first = table.next_page;
+-    table.next_page += n * FRAMES;
++    let Some(first) = table.take(n) else {
++        drop(table);
++        // The title keeps 21 bits of a number (`FRAMES`).
++        tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
++        // SAFETY: checked non-null. The section goes with `section`.
++        unsafe { count.write(0) };
++        return 0;
++    };
+     for index in 0..n {
+         let slice = Slice {
+             section: section.clone(),
+@@ -2687,4 +2741,137 @@ mod tests {
+         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
+         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+     }
++
++    #[test]
++    fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
++        let mut table = Pages {
++            next_page: PAGE_LIMIT - 2 * FRAMES,
++            pages: HashMap::new(),
++        };
++        // The last numbers that fit, as before.
++        assert_eq!(table.take(2), Some(PAGE_LIMIT - 2 * FRAMES));
++        assert_eq!(table.next_page, PAGE_LIMIT);
++        // Then the lowest free run, still packed into 21 bits.
++        assert_eq!(table.take(3), Some(FIRST_PAGE));
++        assert_eq!(table.take(usize::MAX), None);
++        let f = |k: usize| FIRST_PAGE + k * FRAMES;
++        assert_eq!(free_run([f(0), f(1), f(3)], FRAMES), Some(f(2)));
++        assert_eq!(free_run([f(0), f(1), f(3)], 2 * FRAMES), Some(f(4)));
++        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE), Some(FIRST_PAGE));
++        assert_eq!(free_run([f(0)], PAGE_LIMIT - FIRST_PAGE), None);
++        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
++        let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
++        assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
++    }
++
++    /// A page of a new allocation of its own, to stand for live pages in a
++    /// [`Pages`] of a test's own; freed with [`XMemFreePhysicalPages`].
++    fn live_slice() -> (usize, Slice) {
++        let number = allocate(1)[0];
++        let slice = page_table().pages[&number].clone();
++        (number, slice)
++    }
++
++    /// Numbers for `n` new pages of `slice`'s section, put in `table` the
++    /// way [`XMemAllocatePhysicalPages`] does: none may be live already,
++    /// and each survives the title's 21 bits.
++    fn give(table: &mut Pages, n: usize, slice: &Slice) -> Option<usize> {
++        let first = table.take(n)?;
++        for index in 0..n {
++            let number = first + index * FRAMES;
++            assert_eq!((number >> 4 & 0x1f_ffff) << 4, number, "{number:#x}");
++            let slice = Slice {
++                section: slice.section.clone(),
++                index,
++            };
++            assert!(
++                table.pages.insert(number, slice).is_none(),
++                "{number:#x} was given while still live"
++            );
++        }
++        Some(first)
++    }
++
++    /// `live` numbers that still show `slice`, untouched.
++    fn still_live(table: &Pages, live: &[usize], slice: &Slice) -> bool {
++        live.iter().all(|number| {
++            table
++                .pages
++                .get(number)
++                .is_some_and(|s| Arc::ptr_eq(&s.section, &slice.section) && s.index == slice.index)
++        })
++    }
++
++    #[test]
++    fn page_numbers_given_again_take_the_lowest_fit_around_live_pages() {
++        let (a, old) = live_slice();
++        let (b, new) = live_slice();
++        let f = |k: usize| FIRST_PAGE + k * FRAMES;
++        // Free: f(2), f(4)..f(7), f(9) on.
++        let live = [f(0), f(1), f(3), f(7), f(8)];
++        let mut table = Pages {
++            next_page: PAGE_LIMIT,
++            pages: live.iter().map(|&n| (n, old.clone())).collect(),
++        };
++        assert_eq!(give(&mut table, 2, &new), Some(f(4)));
++        assert_eq!(give(&mut table, 1, &new), Some(f(2)));
++        assert_eq!(give(&mut table, 2, &new), Some(f(9)));
++        assert_eq!(give(&mut table, 1, &new), Some(f(6)));
++        assert!(still_live(&table, &live, &old));
++        assert_eq!(table.pages.len(), live.len() + 6);
++        assert_eq!(table.next_page, PAGE_LIMIT);
++        drop(table);
++        assert_eq!(XMemFreePhysicalPages(1, &a), 1);
++        assert_eq!(XMemFreePhysicalPages(1, &b), 1);
++    }
++
++    #[test]
++    fn page_numbers_that_would_cross_the_title_s_21_bits_are_refused() {
++        let (a, old) = live_slice();
++        let (b, new) = live_slice();
++        // Live pages 1,000 numbers apart up to the last two before the
++        // limit, which were never given: no run of 1,024 fits below it.
++        let tail = PAGE_LIMIT - 2 * FRAMES;
++        let mut live: Vec<usize> = (FIRST_PAGE..tail).step_by(1000 * FRAMES).collect();
++        live.push(tail - FRAMES);
++        let mut table = Pages {
++            next_page: tail,
++            pages: live.iter().map(|&n| (n, old.clone())).collect(),
++        };
++        assert_eq!(give(&mut table, 1024, &new), None);
++        assert_eq!(table.next_page, tail);
++        assert_eq!(table.pages.len(), live.len());
++        assert!(still_live(&table, &live, &old));
++        // The two left are still given as before.
++        assert_eq!(give(&mut table, 2, &new), Some(tail));
++        assert_eq!(table.next_page, PAGE_LIMIT);
++        drop(table);
++        assert_eq!(XMemFreePhysicalPages(1, &a), 1);
++        assert_eq!(XMemFreePhysicalPages(1, &b), 1);
++    }
++
++    #[test]
++    fn page_numbers_given_again_from_the_unused_tail_are_not_given_twice() {
++        let (a, old) = live_slice();
++        let (b, new) = live_slice();
++        // 512 numbers never given before the limit, 599 freed just below
++        // them, and no other run of 1,024.
++        let tail = PAGE_LIMIT - 512 * FRAMES;
++        let mut live: Vec<usize> = (FIRST_PAGE..tail - 600 * FRAMES)
++            .step_by(1000 * FRAMES)
++            .collect();
++        live.push(tail - 600 * FRAMES);
++        let mut table = Pages {
++            next_page: tail,
++            pages: live.iter().map(|&n| (n, old.clone())).collect(),
++        };
++        // Only the freed run and the tail together hold 1,024.
++        assert_eq!(give(&mut table, 1024, &new), Some(tail - 599 * FRAMES));
++        // What is left of the tail, not its start again.
++        assert_eq!(give(&mut table, 1, &new), Some(tail + 425 * FRAMES));
++        assert!(still_live(&table, &live, &old));
++        drop(table);
++        assert_eq!(XMemFreePhysicalPages(1, &a), 1);
++        assert_eq!(XMemFreePhysicalPages(1, &b), 1);
++    }
+ }
+-- 
+2.55.0.windows.5
+
