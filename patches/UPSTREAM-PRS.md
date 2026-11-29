@@ -854,7 +854,9 @@ beside them, e.g. `frame-400.png` from `VICTORY_CAPTURE_FRAMES=400`); the table
 above is read from `ui-400.txt` and `frame-400.png`. **Not verified:** any
 prompt showing a key, because nothing is drawn; and the frame rate, which is
 untouched because nothing is drawn (no measurement was taken, and none is
-claimed). No preset changed: the dump is off unless asked for.
+claimed). The hook is compiled only into the diagnostics build
+(`#[cfg(feature = "diagnostics")]`), so the build players run carries no
+code from it and no switch. No preset changed.
 
 ## Twenty-second pass: CPU time, a frame's refreshes phase by phase (2026-11-29)
 
