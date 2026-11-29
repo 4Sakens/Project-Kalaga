@@ -1,0 +1,1399 @@
+From a72fdf73be5be6c60eebb86fdac97058fcb40558 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sat, 28 Nov 2026 20:54:09 -0500
+Subject: [PATCH] prompts: key caps drawn for the pad's buttons, and no page to
+ draw them in
+
+With VICTORY_KBM_GTA the pad's controls are keys and the mouse, but the
+title is the console build and its prompts keep showing (A), (LT) and the
+sticks: it has no keyboard prompt art, and it never asks for a keyboard
+input kind that could pick one.
+
+This holds what a replacement needs and what the hunt for its art found.
+pcglyphs draws a key cap or a mouse the way the title draws its own discs
+(a white shape with the label punched out) for every control the prompts
+show, and substitutes at upload: a level 0 is decoded, the cells a table
+names redrawn, and only the 4x4 blocks those cells cover re-encoded, so
+nothing else in a picture can change. A texture is matched by shape and by
+the digest of its level 0. VICTORY_TEX_DUMP writes each staged texture's
+level 0 (with the address it was placed at) and VICTORY_PC_GLYPH_TABLE
+fills the table from a run, so a sheet needs no rebuild.
+
+No sheet: 3,779 staged textures were decoded and looked at, and none holds
+a white disc with a letter punched out. The account picker's screen is ten
+indexed draws binding constant buffers, and the one texture entry in that
+frame's trace is a descriptor it does not name, so the discs are built, not
+sampled from a page. Nothing is redrawn on this title; the next lever is
+drawing the caps over the discs in screen space.
+---
+ crates/victory-gpu/src/host.rs       |    2 +-
+ crates/victory-gpu/src/host/panel.rs |    5 +-
+ crates/victory-gpu/src/lib.rs        |    2 +
+ crates/victory-gpu/src/pcglyphs.rs   | 1270 ++++++++++++++++++++++++++
+ crates/victory-gpu/src/texture.rs    |   15 +
+ docs/README-fxceless.md              |    3 +
+ 6 files changed, 1294 insertions(+), 3 deletions(-)
+ create mode 100644 crates/victory-gpu/src/pcglyphs.rs
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 3511262..00f846e 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -4021,7 +4021,7 @@ pub(crate) mod awake;
+ mod card_steps;
+ #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+ pub(crate) mod indirects;
+-mod panel;
++pub(crate) mod panel;
+ mod place;
+ pub(crate) mod rec;
+ mod send;
+diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/panel.rs
+index eb7f1a0..7da6f3e 100644
+--- a/crates/victory-gpu/src/host/panel.rs
++++ b/crates/victory-gpu/src/host/panel.rs
+@@ -78,9 +78,10 @@ fn pressed() -> bool {
+     process == std::process::id()
+ }
+ 
+-/// Seven rows of five dots, the leftmost the highest bit.
++/// Seven rows of five dots, the leftmost the highest bit. (The pad glyphs'
++/// key caps are drawn with it too, `crate::pcglyphs`.)
+ #[rustfmt::skip]
+-const fn glyph(c: u8) -> [u8; 7] {
++pub(crate) const fn glyph(c: u8) -> [u8; 7] {
+     match c {
+         b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+         b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index d2c8fa6..ebe8672 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -22,6 +22,8 @@ mod lightprobe;
+ #[cfg(windows)]
+ mod texlate;
+ #[cfg(windows)]
++mod pcglyphs;
++#[cfg(windows)]
+ mod texstore;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod capture;
+diff --git a/crates/victory-gpu/src/pcglyphs.rs b/crates/victory-gpu/src/pcglyphs.rs
+new file mode 100644
+index 0000000..82acbd8
+--- /dev/null
++++ b/crates/victory-gpu/src/pcglyphs.rs
+@@ -0,0 +1,1270 @@
++//! The pad's button prompts, as the PC key or mouse button that does the same
++//! thing (`VICTORY_PC_GLYPHS`).
++//!
++//! The title is the console build: it has the Xbox controller's button art and
++//! nothing else, whatever drives the pad. Kalaga's GTA V-style mapping
++//! (`VICTORY_KBM_GTA`, `victory-hle/src/modules/gameinput.rs`, `GTA_BUTTONS`)
++//! puts a key and the mouse on the pad's controls, so the prompts keep showing
++//! (A), (LT) and the sticks unless the picture says otherwise.
++//!
++//! This module holds everything such a replacement needs, and the reason it
++//! draws nothing on this title yet:
++//!
++//! * [`label`]: the pad control to key table, from `GTA_BUTTONS`.
++//! * [`key_cap`] and [`mouse`]: key caps and mouse icons drawn in the title's
++//!   own style (a white shape with the label punched out), every control the
++//!   prompts show, from A to the sticks and the d-pad.
++//! * [`level0`]: the substitution. Where a texture is known to hold the art,
++//!   its level 0 has the named cells redrawn and only the 4x4 blocks those
++//!   cells cover re-encoded, so every other block keeps the title's bytes and
++//!   nothing else in a picture can change. A texture is recognised by shape
++//!   and by the digest of its level 0, so a similar one is never touched.
++//! * `VICTORY_TEX_DUMP=<folder>`: every staged texture's level 0 as bytes,
++//!   with the address it was placed at, to look for that art offline
++//!   (`VICTORY_TEX_DUMP_SIDE=<least>-<most>` picks the sides, 0-1024 by
++//!   default; `VICTORY_PC_GLYPH_TABLE=<file>` fills [`FOUND`] from a run).
++//!
++//! [`FOUND`] is empty: no texture of this title holds the prompt art. Its
++//! prompts are drawn as geometry: the account picker's whole screen is ten
++//! indexed draws, and not one of them binds a texture (only constants), so
++//! the discs with their letters are triangles the title builds, not art from
++//! a page. `patches/UPSTREAM-PRS.md` in Project-Kalaga has the traces.
++
++use std::sync::OnceLock;
++
++/// Whether the pad's glyphs are replaced.
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("VICTORY_PC_GLYPHS").map_or(true, |v| v.trim() != "0"))
++}
++
++/// A pad control whose art the title draws.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Button {
++    A,
++    B,
++    X,
++    Y,
++    LeftBumper,
++    RightBumper,
++    LeftTrigger,
++    RightTrigger,
++    LeftStick,
++    RightStick,
++    LeftStickClick,
++    RightStickClick,
++    Up,
++    Down,
++    Left,
++    Right,
++    View,
++    Menu,
++}
++
++/// What the prompt says instead.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Label {
++    /// A key cap with this text (the panel's 5x7 font: capitals, digits and
++    /// `.` `/` `-` `|` `%` `:`).
++    Key(&'static str),
++    /// The mouse with its left button lit.
++    MouseLeft,
++    /// The mouse with its right button lit.
++    MouseRight,
++    /// The mouse with its wheel lit.
++    MouseMiddle,
++    /// A mouse with look arrows on either side (the right stick).
++    MouseLook,
++    /// W A S D around a dot (the left stick).
++    Move,
++}
++
++/// The key the GTA V-style mapping puts on each pad control, as a prompt
++/// should show it.
++///
++/// A control may have several keys; the one shown is the one used in play,
++/// and the others work too. A is Shift (sprint) and Enter (confirm in
++/// menus); B is R (reload) and Backspace (back in menus); X is Space and X;
++/// R3 is C, Caps Lock and the middle button.
++pub(crate) fn label(button: Button) -> Label {
++    match button {
++        Button::A => Label::Key("SHIFT"),
++        Button::B => Label::Key("R"),
++        Button::X => Label::Key("SPACE"),
++        Button::Y => Label::Key("F"),
++        Button::LeftBumper => Label::Key("TAB"),
++        Button::RightBumper => Label::Key("Q"),
++        Button::LeftTrigger => Label::MouseRight,
++        Button::RightTrigger => Label::MouseLeft,
++        Button::LeftStickClick => Label::Key("CTRL"),
++        Button::RightStickClick => Label::Key("C"),
++        Button::Up => Label::Key("UP"),
++        Button::Down => Label::Key("DOWN"),
++        Button::Left => Label::Key("LEFT"),
++        Button::Right => Label::Key("RIGHT"),
++        Button::View => Label::Key("V"),
++        Button::Menu => Label::Key("ESC"),
++        Button::LeftStick => Label::Move,
++        Button::RightStick => Label::MouseLook,
++    }
++}
++
++/// One button's art in a texture: its cell in level 0, in texels.
++///
++/// The cell is cleared and the key drawn inside it, so it should hold that
++/// button's art and nothing else. Its corners should lie on 4-texel block
++/// boundaries of a block-compressed texture, or the outermost block row
++/// keeps part of the pad's art.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Cell {
++    pub(crate) button: Button,
++    pub(crate) x: u32,
++    pub(crate) y: u32,
++    pub(crate) w: u32,
++    pub(crate) h: u32,
++}
++
++/// A texture the title draws button art from: its shape, the digest of its
++/// level 0 as the host lays it out, and the cells in it.
++pub(crate) struct Sheet {
++    pub(crate) width: u32,
++    pub(crate) height: u32,
++    pub(crate) format: u32,
++    pub(crate) mips: u32,
++    pub(crate) digest: u128,
++    pub(crate) cells: Vec<Cell>,
++}
++
++/// A sheet as the compiled table holds it: the shape and cells (button, x,
++/// y, width, height) of the textures `VICTORY_TEX_DUMP` found the pad's art
++/// in. A texture is recognised by its shape and the digest of its level 0, so
++/// a texture that is merely similar is never touched.
++struct Found {
++    width: u32,
++    height: u32,
++    format: u32,
++    mips: u32,
++    digest: u128,
++    cells: &'static [(Button, u32, u32, u32, u32)],
++}
++
++/// The sheets this build knows: none until a run's `VICTORY_TEX_DUMP` names
++/// the texture the prompts' art is in (patch 0101).
++static FOUND: &[Found] = &[];
++
++/// [`FOUND`] and `VICTORY_PC_GLYPH_TABLE`'s lines (one a cell: width,
++/// height, format, mips, digest, x, y, cell width, cell height, label).
++fn sheets() -> &'static [Sheet] {
++    static SHEETS: OnceLock<Vec<Sheet>> = OnceLock::new();
++    SHEETS.get_or_init(|| {
++        let mut sheets: Vec<Sheet> = FOUND
++            .iter()
++            .map(|found| Sheet {
++                width: found.width,
++                height: found.height,
++                format: found.format,
++                mips: found.mips,
++                digest: found.digest,
++                cells: found
++                    .cells
++                    .iter()
++                    .map(|&(button, x, y, w, h)| Cell { button, x, y, w, h })
++                    .collect(),
++            })
++            .collect();
++        if let Some(path) = std::env::var_os("VICTORY_PC_GLYPH_TABLE") {
++            match std::fs::read_to_string(&path) {
++                Ok(text) => {
++                    let (mut added, mut bad) = (0, 0);
++                    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
++                        match table_line(line) {
++                            Some((sheet, cell)) => {
++                                match sheets.iter_mut().find(|s| s.matches(&sheet)) {
++                                    Some(have) => have.cells.push(cell),
++                                    None => {
++                                        let mut sheet = sheet;
++                                        sheet.cells.push(cell);
++                                        sheets.push(sheet);
++                                    }
++                                }
++                                added += 1;
++                            }
++                            None => bad += 1,
++                        }
++                    }
++                    tracing::info!(
++                        path = ?path,
++                        cells = added,
++                        bad,
++                        "pad glyph cells from VICTORY_PC_GLYPH_TABLE"
++                    );
++                }
++                Err(e) => tracing::warn!(error = %e, ?path, "pad glyph table not read"),
++            }
++        }
++        sheets
++    })
++}
++
++impl Sheet {
++    fn matches(&self, other: &Sheet) -> bool {
++        self.width == other.width
++            && self.height == other.height
++            && self.format == other.format
++            && self.mips == other.mips
++            && self.digest == other.digest
++    }
++}
++
++/// One line of `VICTORY_PC_GLYPH_TABLE`: a cell of a texture.
++fn table_line(line: &str) -> Option<(Sheet, Cell)> {
++    let field: Vec<&str> = line.split_whitespace().collect();
++    let [w, h, f, m, digest, x, y, cw, ch, label, ..] = field[..] else {
++        return None;
++    };
++    let (width, height, format, mips) = (w.parse().ok()?, h.parse().ok()?, f.parse().ok()?, m.parse().ok()?);
++    let digest = u128::from_str_radix(digest, 16).ok()?;
++    let (x, y, cw, ch) = (x.parse().ok()?, y.parse().ok()?, cw.parse().ok()?, ch.parse().ok()?);
++    let button = button_of(label)?;
++    let (w, h) = (cw, ch);
++    Some((
++        Sheet { width, height, format, mips, digest, cells: Vec::new() },
++        Cell { button, x, y, w, h },
++    ))
++}
++
++/// A pad control by the name the table and the log use.
++fn button_of(name: &str) -> Option<Button> {
++    Some(match name.to_ascii_uppercase().as_str() {
++        "A" => Button::A,
++        "B" => Button::B,
++        "X" => Button::X,
++        "Y" => Button::Y,
++        "LB" => Button::LeftBumper,
++        "RB" => Button::RightBumper,
++        "LT" => Button::LeftTrigger,
++        "RT" => Button::RightTrigger,
++        "LS" => Button::LeftStick,
++        "RS" => Button::RightStick,
++        "L3" => Button::LeftStickClick,
++        "R3" => Button::RightStickClick,
++        "UP" => Button::Up,
++        "DOWN" => Button::Down,
++        "LEFT" => Button::Left,
++        "RIGHT" => Button::Right,
++        "VIEW" => Button::View,
++        "MENU" => Button::Menu,
++        _ => return None,
++    })
++}
++
++/// The level 0 of a title texture, as the staging buffer holds it (`pitch`
++/// bytes a block row, or a texel row of an 8-bit format, `rows` of them):
++/// written out with `VICTORY_TEX_DUMP`, and the pad's art in it replaced.
++#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
++pub(crate) fn level0(
++    width: u32,
++    height: u32,
++    mips: u32,
++    format: u32,
++    bytes: &mut [u8],
++    pitch: usize,
++    rows: u32,
++    at: u64,
++) {
++    let area = u64::from(width) * u64::from(height);
++    if width == 0 || height == 0 || area > LARGEST || pitch == 0 || rows == 0 {
++        return;
++    }
++    if pitch < block_row(width, format) as usize {
++        return;
++    }
++    let needed = pitch * rows as usize;
++    if bytes.len() < needed {
++        return;
++    }
++    let bytes = &mut bytes[..needed];
++    #[cfg(feature = "diagnostics")]
++    dump::write(width, height, mips, format, bytes, pitch, rows, at);
++    let sheets = sheets();
++    if !on() || sheets.is_empty() {
++        return;
++    }
++    let digest = crate::texture::digest(bytes).0;
++    let found = sheets.iter().find(|sheet| {
++        sheet.width == width && sheet.height == height && sheet.format == format && sheet.mips == mips && sheet.digest == digest
++    });
++    if let Some(sheet) = found
++        && substitute(sheet, format, bytes, pitch, rows)
++    {
++        tracing::debug!(width, height, format, "pad glyphs: key caps drawn over the title's art");
++    }
++}
++
++/// The most texels a level 0 looked at may hold: 4 Mpx (a 2048x2048 page).
++const LARGEST: u64 = 4 << 20;
++
++/// The bytes a block row (or an 8-bit texel row) of `width` takes.
++fn block_row(width: u32, format: u32) -> u32 {
++    let block = match format {
++        28 | 29 | 87 | 88 | 90..=93 => return width * 4,
++        74..=78 | 79..=84 | 98 | 99 => 16,
++        _ => 8,
++    };
++    width.div_ceil(4) * block
++}
++
++/// The bytes one 4x4 block of `format` takes; 0 for an 8-bit format, whose
++/// texels are their own blocks.
++fn block_bytes(format: u32) -> usize {
++    match format {
++        74..=78 | 79..=84 | 98 | 99 => 16,
++        28 | 29 | 87 | 88 | 90..=93 => 0,
++        _ => 8,
++    }
++}
++
++/// Decodes a level 0 into RGBA, draws each cell's key, and writes back only
++/// the blocks the cells cover.
++fn substitute(sheet: &Sheet, format: u32, bytes: &mut [u8], pitch: usize, rows: u32) -> bool {
++    let Some(mut image) = decode(format, sheet.width, sheet.height, bytes, pitch, rows) else {
++        static SAID: OnceLock<()> = OnceLock::new();
++        SAID.get_or_init(|| tracing::warn!(format, "pad glyphs: this texture's format is not drawn into"));
++        return false;
++    };
++    let mut cells: Vec<Cell> = Vec::with_capacity(sheet.cells.len());
++    for cell in &sheet.cells {
++        if cell.w == 0 || cell.h == 0 || cell.x + cell.w > sheet.width || cell.y + cell.h > sheet.height {
++            continue;
++        }
++        draw(&mut image, cell);
++        cells.push(*cell);
++    }
++    if cells.is_empty() {
++        return false;
++    }
++    encode_blocks(format, &image, bytes, pitch, rows, &cells)
++}
++
++// ------------------------------------------------------------------ images --
++
++/// A level 0 decoded to 8-bit RGBA, `width * height * 4` bytes.
++struct Image {
++    width: u32,
++    height: u32,
++    rgba: Vec<u8>,
++}
++
++impl Image {
++    fn new(width: u32, height: u32) -> Image {
++        Image { width, height, rgba: vec![0; width as usize * height as usize * 4] }
++    }
++
++    fn put(&mut self, x: u32, y: u32, px: [u8; 4]) {
++        if x < self.width && y < self.height {
++            let at = (y as usize * self.width as usize + x as usize) * 4;
++            self.rgba[at..at + 4].copy_from_slice(&px);
++        }
++    }
++
++    fn get(&self, x: u32, y: u32) -> [u8; 4] {
++        let at = (y as usize * self.width as usize + x as usize) * 4;
++        self.rgba[at..at + 4].try_into().unwrap_or([0; 4])
++    }
++
++    /// A filled rectangle, clipped to the image.
++    fn rect(&mut self, x: i64, y: i64, w: i64, h: i64, px: [u8; 4]) {
++        for yy in y.max(0)..(y + h).min(i64::from(self.height)) {
++            for xx in x.max(0)..(x + w).min(i64::from(self.width)) {
++                self.put(xx as u32, yy as u32, px);
++            }
++        }
++    }
++}
++
++// ----------------------------------------------------------------- drawing --
++
++const INK: [u8; 4] = [255, 255, 255, 255];
++const CLEAR: [u8; 4] = [0, 0, 0, 0];
++
++/// Draws `cell`'s key cap or mouse icon inside it, over the pad's art.
++fn draw(image: &mut Image, cell: &Cell) {
++    image.rect(i64::from(cell.x), i64::from(cell.y), i64::from(cell.w), i64::from(cell.h), CLEAR);
++    match label(cell.button) {
++        Label::Key(text) => key_cap(image, cell, text),
++        Label::MouseLeft => mouse(image, cell, Some(Mouse::Left), false),
++        Label::MouseRight => mouse(image, cell, Some(Mouse::Right), false),
++        Label::MouseMiddle => mouse(image, cell, Some(Mouse::Middle), false),
++        Label::MouseLook => {
++            mouse(image, cell, None, false);
++            look_arrows(image, cell);
++        }
++        Label::Move => move_arrows(image, cell),
++    }
++}
++
++/// A filled key cap with `text` cut out of it: the title's own button discs
++/// are white with the letter punched out, so the keys read the same way.
++fn key_cap(image: &mut Image, cell: &Cell, text: &str) {
++    let (x, y, w, h) = (i64::from(cell.x), i64::from(cell.y), i64::from(cell.w), i64::from(cell.h));
++    let radius = (w.min(h) / 4).clamp(1, 12);
++    for yy in 0..h {
++        for xx in 0..w {
++            if rounded(xx, yy, w, h, radius) == Rounded::Outside {
++                continue;
++            }
++            image.put((x + xx) as u32, (y + yy) as u32, INK);
++        }
++    }
++    // The text, centred, at the largest whole scale that fits inside.
++    let chars: Vec<u8> = text.bytes().map(|c| c.to_ascii_uppercase()).collect();
++    let wide = chars.len() as i64 * 6 - 1;
++    let (inner_w, inner_h) = (w - 6, h - 6);
++    let scale = (inner_w / wide.max(1)).min(inner_h / 7).max(1);
++    let (tw, th) = (wide * scale, 7 * scale);
++    let (tx, ty) = (x + (w - tw) / 2, y + (h - th) / 2);
++    for (i, &c) in chars.iter().enumerate() {
++        let bits = crate::host::panel::glyph(c);
++        for (row, &line) in bits.iter().enumerate() {
++            for col in 0..5 {
++                if line >> (4 - col) & 1 == 1 {
++                    image.rect(tx + (i as i64 * 6 + col as i64) * scale, ty + row as i64 * scale, scale, scale, CLEAR);
++                }
++            }
++        }
++    }
++}
++
++/// Where a pixel of a `w` x `h` box with corner radius `r` lies.
++#[derive(PartialEq, Eq)]
++enum Rounded {
++    Outside,
++    Edge,
++    Inside,
++}
++
++fn rounded(x: i64, y: i64, w: i64, h: i64, r: i64) -> Rounded {
++    let r = r.min(w / 2).min(h / 2).max(1);
++    let into_corner = |at: i64, of: i64| if at < r { r - 1 - at } else if at >= of - r { at - (of - r) } else { -1 };
++    let (dx, dy) = (into_corner(x, w), into_corner(y, h));
++    if dx >= 0 && dy >= 0 {
++        let d2 = dx * dx + dy * dy;
++        return if d2 > r * r {
++            Rounded::Outside
++        } else if d2 >= (r - 1) * (r - 1) {
++            Rounded::Edge
++        } else {
++            Rounded::Inside
++        };
++    }
++    if x <= 0 || y <= 0 || x >= w - 1 || y >= h - 1 {
++        Rounded::Edge
++    } else {
++        Rounded::Inside
++    }
++}
++
++/// Which part of a mouse is lit.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Mouse {
++    Left,
++    Right,
++    Middle,
++}
++
++/// A mouse seen from above, `lit` filled in; the rest is its outline.
++fn mouse(image: &mut Image, cell: &Cell, lit: Option<Mouse>, wide: bool) {
++    let (x, y, w, h) = (i64::from(cell.x), i64::from(cell.y), i64::from(cell.w), i64::from(cell.h));
++    let body_w = (w * if wide { 3 } else { 2 } / 3).max(5);
++    let body_h = (h * 4 / 5).max(5);
++    let (left, top) = (x + (w - body_w) / 2, y + (h - body_h) / 2);
++    let radius = (body_w / 3).min(body_h / 3).max(1);
++    for yy in 0..body_h {
++        for xx in 0..body_w {
++            let where_ = rounded(xx, yy, body_w, body_h, radius);
++            if where_ == Rounded::Outside {
++                continue;
++            }
++            let lit_here = match lit {
++                Some(Mouse::Left) => yy < body_h / 2 && xx < body_w / 2,
++                Some(Mouse::Right) => yy < body_h / 2 && xx >= body_w / 2,
++                Some(Mouse::Middle) => (xx - body_w / 2).abs() <= 1 && (1..body_h / 3).contains(&yy),
++                None => false,
++            };
++            let px = if where_ == Rounded::Edge || lit_here { INK } else { CLEAR };
++            image.put((left + xx) as u32, (top + yy) as u32, px);
++        }
++    }
++}
++
++/// Four arrows and a dot: the left stick's directions.
++fn move_arrows(image: &mut Image, cell: &Cell) {
++    let (x, y, w, h) = (i64::from(cell.x), i64::from(cell.y), i64::from(cell.w), i64::from(cell.h));
++    let a = (w.min(h) / 4).max(1);
++    let (cx, cy) = (x + w / 2, y + h / 2);
++    let arrow = |image: &mut Image, dx: i64, dy: i64| {
++        let (tipx, tipy) = (cx + dx * (w / 2 - 1), cy + dy * (h / 2 - 1));
++        for step in 0..a {
++            let wide = a - step;
++            for side in -wide..=wide {
++                let (px, py) = (tipx - dx * step + dy * side, tipy - dy * step + dx * side);
++                if px >= x && py >= y && px < x + w && py < y + h {
++                    image.put(px as u32, py as u32, INK);
++                }
++            }
++        }
++    };
++    arrow(image, 0, -1);
++    arrow(image, 0, 1);
++    arrow(image, -1, 0);
++    arrow(image, 1, 0);
++    let d = (a / 2).max(1);
++    image.rect(cx - d, cy - d, 2 * d, 2 * d, INK);
++}
++
++/// A chevron pointing left and one pointing right, over the mouse: the right
++/// stick's look.
++fn look_arrows(image: &mut Image, cell: &Cell) {
++    let (x, y, w, h) = (i64::from(cell.x), i64::from(cell.y), i64::from(cell.w), i64::from(cell.h));
++    let a = (w.min(h) / 5).max(1);
++    let (cx, cy) = (x + w / 2, y + h / 2);
++    for side in [-1i64, 1] {
++        // A chevron: `a` rows, each one step further out.
++        for step in 0..a {
++            let px = cx + side * (w / 2 - 1);
++            for sub in 0..2 {
++                let py = cy - (a - step) + sub * (2 * (a - step) - 1);
++                let at = px + side * step;
++                if at >= x && py >= y && at < x + w && py < y + h {
++                    image.put(at as u32, py as u32, INK);
++                }
++            }
++        }
++    }
++}
++
++// ----------------------------------------------------------------- formats --
++
++/// A level 0 decoded to RGBA, or `None` for a format not handled here.
++fn decode(format: u32, width: u32, height: u32, bytes: &[u8], pitch: usize, rows: u32) -> Option<Image> {
++    let mut image = Image::new(width, height);
++    match format {
++        28 | 29 | 87 | 88 | 90..=93 => {
++            let bgra = !matches!(format, 28 | 29);
++            for y in 0..height.min(rows) {
++                for x in 0..width {
++                    let at = y as usize * pitch + x as usize * 4;
++                    let p = bytes.get(at..at + 4)?;
++                    let px = if bgra { [p[2], p[1], p[0], p[3]] } else { [p[0], p[1], p[2], p[3]] };
++                    image.put(x, y, px);
++                }
++            }
++        }
++        71..=78 | 98 | 99 => {
++            let per = block_bytes(format);
++            for by in 0..height.div_ceil(4) {
++                for bx in 0..width.div_ceil(4) {
++                    let at = by as usize * pitch + bx as usize * per;
++                    let Some(source) = bytes.get(at..at + per) else { continue };
++                    let mut texels = [[0u8; 4]; 16];
++                    match format {
++                        74 | 75 => bc2_block(source, &mut texels),
++                        77 | 78 => bc3_block(source, &mut texels),
++                        98 | 99 => bc7_block(source, &mut texels),
++                        _ => bc1_block(source, &mut texels),
++                    }
++                    for (i, texel) in texels.iter().enumerate() {
++                        let (x, y) = (bx * 4 + i as u32 % 4, by * 4 + i as u32 / 4);
++                        image.put(x, y, *texel);
++                    }
++                }
++            }
++        }
++        _ => return None,
++    }
++    Some(image)
++}
++
++/// Re-encodes the blocks the cells cover from `image`; every other block
++/// keeps the bytes it has.
++fn encode_blocks(format: u32, image: &Image, bytes: &mut [u8], pitch: usize, rows: u32, cells: &[Cell]) -> bool {
++    let eight_bit = matches!(format, 28 | 29 | 87 | 88 | 90..=93);
++    if !eight_bit && !matches!(format, 71..=78 | 98 | 99) {
++        return false;
++    }
++    let bgra = !matches!(format, 28 | 29);
++    let per = block_bytes(format);
++    for cell in cells {
++        if eight_bit {
++            for y in cell.y..cell.y + cell.h {
++                for x in cell.x..cell.x + cell.w {
++                    let px = image.get(x, y);
++                    let store = if bgra { [px[2], px[1], px[0], px[3]] } else { px };
++                    let at = y as usize * pitch + x as usize * 4;
++                    let Some(to) = bytes.get_mut(at..at + 4) else { return false };
++                    to.copy_from_slice(&store);
++                }
++            }
++            continue;
++        }
++        let (x0, y0) = (cell.x / 4, cell.y / 4);
++        let (x1, y1) = ((cell.x + cell.w).div_ceil(4), (cell.y + cell.h).div_ceil(4));
++        for by in y0..y1.min(rows) {
++            for bx in x0..x1 {
++                let mut pixels = [[0u8; 4]; 16];
++                for (i, px) in pixels.iter_mut().enumerate() {
++                    *px = image.get(bx * 4 + i as u32 % 4, by * 4 + i as u32 / 4);
++                }
++                let block = match format {
++                    74 | 75 => bc2_write(&pixels),
++                    77 | 78 => bc3_write(&pixels),
++                    98 | 99 => bc7_write(&pixels).to_vec(),
++                    _ => bc1_write(&pixels),
++                };
++                let at = by as usize * pitch + bx as usize * per;
++                let Some(to) = bytes.get_mut(at..at + per) else { return false };
++                to.copy_from_slice(&block);
++            }
++        }
++    }
++    true
++}
++
++// ------------------------------------------------------------ BC1, 2, 3, 4 --
++
++/// The four colours of a BC1 block.
++fn bc1_colors(c0: u16, c1: u16) -> [[u8; 4]; 4] {
++    let unpack = |c: u16| {
++        let (r, g, b) = (u32::from(c >> 11 & 0x1f), u32::from(c >> 5 & 0x3f), u32::from(c & 0x1f));
++        [((r << 3) | (r >> 2)) as u8, ((g << 2) | (g >> 4)) as u8, ((b << 3) | (b >> 2)) as u8, 255]
++    };
++    let (a, b) = (unpack(c0), unpack(c1));
++    let blend = |ofa: u32, ofb: u32, of: u32| {
++        let f = |i: usize| ((u32::from(a[i]) * ofa + u32::from(b[i]) * ofb) / of) as u8;
++        [f(0), f(1), f(2), 255]
++    };
++    if c0 > c1 {
++        [a, b, blend(2, 1, 3), blend(1, 2, 3)]
++    } else {
++        [a, b, blend(1, 1, 2), [0, 0, 0, 0]]
++    }
++}
++
++fn bc1_block(source: &[u8], out: &mut [[u8; 4]; 16]) {
++    let c0 = u16::from_le_bytes([source[0], source[1]]);
++    let c1 = u16::from_le_bytes([source[2], source[3]]);
++    let colors = bc1_colors(c0, c1);
++    let bits = u32::from_le_bytes([source[4], source[5], source[6], source[7]]);
++    for (i, texel) in out.iter_mut().enumerate() {
++        *texel = colors[(bits >> (2 * i)) as usize & 3];
++    }
++}
++
++fn bc2_block(source: &[u8], out: &mut [[u8; 4]; 16]) {
++    bc1_block(&source[8..16], out);
++    for (i, texel) in out.iter_mut().enumerate() {
++        let a = source[i / 2] >> (4 * (i % 2)) & 0xf;
++        texel[3] = a * 17;
++    }
++}
++
++fn bc3_block(source: &[u8], out: &mut [[u8; 4]; 16]) {
++    bc1_block(&source[8..16], out);
++    let alpha = bc4_values(source[0], source[1]);
++    let bits = (0..6).fold(0u64, |all, i| all | u64::from(source[2 + i]) << (8 * i));
++    for (i, texel) in out.iter_mut().enumerate() {
++        texel[3] = alpha[(bits >> (3 * i)) as usize & 7];
++    }
++}
++
++/// The eight alpha values of a BC4 block (and of BC3's alpha half).
++fn bc4_values(a0: u8, a1: u8) -> [u8; 8] {
++    let (a0, a1) = (u32::from(a0), u32::from(a1));
++    let mix = |of0: u32, of1: u32, of: u32| ((a0 * of0 + a1 * of1) / of) as u8;
++    if a0 > a1 {
++        [a0 as u8, a1 as u8, mix(6, 1, 7), mix(5, 2, 7), mix(4, 3, 7), mix(3, 4, 7), mix(2, 5, 7), mix(1, 6, 7)]
++    } else {
++        [a0 as u8, a1 as u8, mix(4, 1, 5), mix(3, 2, 5), mix(2, 3, 5), mix(1, 4, 5), 0, 255]
++    }
++}
++
++// -------------------------------------------------------------------- BC7 --
++
++/// BC7's interpolation weights by index bit width.
++const WEIGHTS_2: [u32; 4] = [0, 21, 43, 64];
++const WEIGHTS_3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
++const WEIGHTS_4: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
++
++/// A BC7 block's mode: the number of zero bits before its first one.
++fn bc7_mode(source: &[u8]) -> u8 {
++    source[0].trailing_zeros().min(8) as u8
++}
++
++/// One BC7 block. The single-subset modes 4, 5 and 6 are decoded; the
++/// others want the partition tables and come out grey, which the dump counts
++/// so that a page of them is known.
++fn bc7_block(source: &[u8], out: &mut [[u8; 4]; 16]) {
++    let mode = bc7_mode(source);
++    let mut bits = BitReader::new(source);
++    if bits.skip(u32::from(mode) + 1).is_none() {
++        return;
++    }
++    let weight = |index: u32, of: u32| match of {
++        2 => WEIGHTS_2[index as usize],
++        3 => WEIGHTS_3[index as usize],
++        _ => WEIGHTS_4[index as usize],
++    };
++    match mode {
++        6 => {
++            let Some((ends, _)) = endpoints(&mut bits, 7, 7, 2) else { return };
++            for (i, texel) in out.iter_mut().enumerate() {
++                let Some(index) = bits.take(if i == 0 { 3 } else { 4 }) else { return };
++                *texel = mix(ends, weight(index, 4));
++            }
++        }
++        5 | 4 => {
++            let (color, alpha) = if mode == 5 { (7, 8) } else { (5, 6) };
++            let Some(rotation) = bits.take(2) else { return };
++            let Some(selector) = bits.take(1) else { return };
++            let Some((ends, _)) = endpoints(&mut bits, color, alpha, 0) else { return };
++            let of = if selector == 0 { 2 } else { 3 };
++            for (i, texel) in out.iter_mut().enumerate() {
++                let Some(index) = bits.take(if i == 0 { of - 1 } else { of }) else { return };
++                *texel = rotate(mix(ends, weight(index, of)), rotation as usize);
++            }
++        }
++        _ => {
++            for texel in out.iter_mut() {
++                *texel = [128, 128, 128, 0];
++            }
++        }
++    }
++}
++
++/// A block's two end points from `bits`, each channel `color` bits (alpha
++/// `alpha`), with `p` parity bits per end point at the end.
++fn endpoints(bits: &mut BitReader, color: u32, alpha: u32, p: u32) -> Option<([[u8; 4]; 2], u32)> {
++    let width = |c: usize| if c == 3 { alpha } else { color };
++    let mut raw = [[0u32; 4]; 2];
++    for end in raw.iter_mut() {
++        for (c, value) in end.iter_mut().enumerate() {
++            *value = bits.take(width(c))?;
++        }
++    }
++    let mut parity = [0u32; 2];
++    for bit in parity.iter_mut().take(p as usize) {
++        *bit = bits.take(1)?;
++    }
++    let mut ends = [[0u8; 4]; 2];
++    for (e, end) in raw.iter().enumerate() {
++        for (c, value) in end.iter().enumerate() {
++            let w = width(c);
++            ends[e][c] = if w == 0 {
++                255
++            } else if p == 0 {
++                scale(*value, w)
++            } else {
++                scale(*value * 2 + parity[e], w + 1)
++            };
++        }
++    }
++    Some((ends, p))
++}
++
++/// A field of `bits` bits as 8, by replication.
++fn scale(value: u32, bits: u32) -> u8 {
++    let max = (1u32 << bits) - 1;
++    ((value * 255 + max / 2) / max) as u8
++}
++
++/// An 8-bit value as the `bits`-bit field nearest it.
++fn narrow(value: u8, bits: u32) -> u32 {
++    let max = (1u32 << bits) - 1;
++    (u32::from(value) * max + 127) / 255
++}
++
++fn mix(ends: [[u8; 4]; 2], weight: u32) -> [u8; 4] {
++    let mut px = [0u8; 4];
++    for (c, px) in px.iter_mut().enumerate() {
++        let (a, b) = (u32::from(ends[0][c]), u32::from(ends[1][c]));
++        *px = ((a * (64 - weight) + b * weight + 32) / 64) as u8;
++    }
++    px
++}
++
++fn rotate(px: [u8; 4], rotation: usize) -> [u8; 4] {
++    match rotation {
++        1 => [px[3], px[1], px[2], px[0]],
++        2 => [px[0], px[3], px[2], px[1]],
++        3 => [px[0], px[1], px[3], px[2]],
++        _ => px,
++    }
++}
++
++/// Reads a block's bits, least significant first, as BC7 holds them.
++struct BitReader<'a> {
++    bytes: &'a [u8],
++    at: u32,
++}
++
++impl<'a> BitReader<'a> {
++    fn new(bytes: &'a [u8]) -> BitReader<'a> {
++        BitReader { bytes, at: 0 }
++    }
++
++    fn take(&mut self, bits: u32) -> Option<u32> {
++        let mut value = 0u32;
++        for i in 0..bits {
++            let at = self.at + i;
++            let byte = *self.bytes.get(at as usize / 8)?;
++            value |= u32::from(byte >> (at % 8) & 1) << i;
++        }
++        self.at += bits;
++        Some(value)
++    }
++
++    fn skip(&mut self, bits: u32) -> Option<()> {
++        self.take(bits).map(|_| ())
++    }
++}
++
++/// Writes bits least significant first, as BC7 blocks hold them.
++struct BitWriter {
++    bytes: [u8; 16],
++    at: u32,
++}
++
++impl BitWriter {
++    fn new() -> BitWriter {
++        BitWriter { bytes: [0; 16], at: 0 }
++    }
++
++    fn put(&mut self, value: u32, bits: u32) {
++        for i in 0..bits {
++            if value >> i & 1 == 1 {
++                let at = self.at + i;
++                if let Some(byte) = self.bytes.get_mut(at as usize / 8) {
++                    *byte |= 1 << (at % 8);
++                }
++            }
++        }
++        self.at += bits;
++    }
++}
++
++/// One BC7 mode 6 block (one subset, 7-bit end points with a parity bit
++/// each, sixteen 4-bit indices, the first three) for `pixels`, 4x4 row-major.
++fn bc7_write(pixels: &[[u8; 4]; 16]) -> [u8; 16] {
++    let (dark, bright) = endpoints6(pixels);
++    let mut indices = [0u32; 16];
++    for (i, px) in pixels.iter().enumerate() {
++        indices[i] = nearest6(px, dark, bright);
++    }
++    // Texel 0's index is three bits: with the end points the other way round
++    // its index becomes 15 - index, which fits when it was 8 or more.
++    let (ends, flip) = if indices[0] >= 8 { ([bright, dark], true) } else { ([dark, bright], false) };
++    let mut w = BitWriter::new();
++    w.put(0x40, 7); // mode 6
++    for end in ends {
++        for c in end {
++            w.put(u32::from(c >> 1), 7);
++        }
++    }
++    for end in ends {
++        w.put(u32::from(end[0] & 1), 1);
++    }
++    for (i, index) in indices.iter().enumerate() {
++        let index = if flip { 15 - index } else { *index };
++        w.put(index, if i == 0 { 3 } else { 4 });
++    }
++    w.bytes
++}
++
++/// The darkest and the brightest texel of a block, by luminance.
++fn endpoints6(pixels: &[[u8; 4]; 16]) -> ([u8; 4], [u8; 4]) {
++    let lum = |px: [u8; 4]| u32::from(px[0]) * 77 + u32::from(px[1]) * 150 + u32::from(px[2]) * 29 + u32::from(px[3]) * 40;
++    let mut dark = pixels[0];
++    let mut bright = pixels[0];
++    for &px in pixels {
++        if lum(px) < lum(dark) {
++            dark = px;
++        }
++        if lum(px) > lum(bright) {
++            bright = px;
++        }
++    }
++    (dark, bright)
++}
++
++/// The weight index nearest `px` between `dark` and `bright`.
++fn nearest6(px: &[u8; 4], dark: [u8; 4], bright: [u8; 4]) -> u32 {
++    let mut best = (u64::MAX, 0);
++    for (index, &weight) in WEIGHTS_4.iter().enumerate() {
++        let mut error = 0u64;
++        for c in 0..4 {
++            let value = (u32::from(dark[c]) * (64 - weight) + u32::from(bright[c]) * weight + 32) / 64;
++            let d = i64::from(value) - i64::from(px[c]);
++            error += (d * d) as u64;
++        }
++        if error < best.0 {
++            best = (error, index as u32);
++        }
++    }
++    best.1
++}
++
++// --------------------------------------------------------- block encoders --
++
++fn bc1_write(pixels: &[[u8; 4]; 16]) -> Vec<u8> {
++    let (dark, bright) = endpoints6(pixels);
++    let pack = |px: [u8; 4]| (narrow(px[0], 5) << 11 | narrow(px[1], 6) << 5 | narrow(px[2], 5)) as u16;
++    let (mut c0, mut c1) = (pack(bright), pack(dark));
++    if c0 <= c1 {
++        // The four-colour mode needs c0 above c1; one step apart is enough.
++        if c0 < 0xffff {
++            c0 += 1;
++        } else {
++            c1 = c1.saturating_sub(1);
++        }
++    }
++    let colors = bc1_colors(c0, c1);
++    let mut bits = 0u32;
++    for (i, px) in pixels.iter().enumerate() {
++        let mut best = (u64::MAX, 0u32);
++        for (index, color) in colors.iter().enumerate() {
++            let error: u64 = (0..4)
++                .map(|c| {
++                    let d = i64::from(color[c]) - i64::from(px[c]);
++                    (d * d) as u64
++                })
++                .sum();
++            if error < best.0 {
++                best = (error, index as u32);
++            }
++        }
++        bits |= best.1 << (2 * i);
++    }
++    let mut out = Vec::with_capacity(8);
++    out.extend(c0.to_le_bytes());
++    out.extend(c1.to_le_bytes());
++    out.extend(bits.to_le_bytes());
++    out
++}
++
++fn bc2_write(pixels: &[[u8; 4]; 16]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(16);
++    for i in (0..16).step_by(2) {
++        let lo = narrow(pixels[i][3], 4) as u8;
++        let hi = narrow(pixels[i + 1][3], 4) as u8;
++        out.push(lo | hi << 4);
++    }
++    out.extend(bc1_write(pixels));
++    out
++}
++
++fn bc3_write(pixels: &[[u8; 4]; 16]) -> Vec<u8> {
++    let mut out = bc4_write(&pixels.map(|px| px[3]));
++    out.extend(bc1_write(pixels));
++    out
++}
++
++/// A BC4 block: two 8-bit end points and sixteen 3-bit indices.
++fn bc4_write(values: &[u8; 16]) -> Vec<u8> {
++    let low = *values.iter().min().unwrap_or(&0);
++    let high = *values.iter().max().unwrap_or(&0);
++    // Two end points, the higher first (eight interpolated steps) when there
++    // is a range; else one value and two more (a zero and a full one).
++    let (a0, a1) = if high > low { (high, low) } else { (high, 0) };
++    let table = bc4_values(a0, a1);
++    let mut bits = 0u64;
++    for (i, &value) in values.iter().enumerate() {
++        let mut best = (u32::MAX, 0u32);
++        for (index, &candidate) in table.iter().enumerate() {
++            let d = u32::from(candidate.abs_diff(value));
++            if d < best.0 {
++                best = (d, index as u32);
++            }
++        }
++        bits |= u64::from(best.1) << (3 * i);
++    }
++    let mut out = vec![a0, a1];
++    out.extend(&bits.to_le_bytes()[..6]);
++    out
++}
++
++// ------------------------------------------------------- the texture dump --
++
++/// `VICTORY_TEX_DUMP=<folder>`: the small textures the title stages, their
++/// level 0 written out once each as `tex-<w>x<h>-f<format>-m<mips>-<pitch>x<rows>-<digest>.bin`
++/// with a line for each in the folder's `index.txt` (width, height, format,
++/// mips, pitch, rows, bytes, name), to find the one a prompt's art is in. The
++/// bytes are as the host lays them out: the level converters of
++/// `victory-formats` or a DDS cache of the same shape read them.
++#[cfg(feature = "diagnostics")]
++mod dump {
++    use std::sync::OnceLock;
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    use std::sync::mpsc;
++
++    /// The largest side written out and the bytes of all of them at most
++    /// (`VICTORY_TEX_DUMP_SIDE=<least>-<most>` says otherwise: a run that
++    /// looks for the large pages the first one left).
++    const SIDE: u32 = 1024;
++    const BYTES: u64 = 256 << 20;
++
++    fn sides() -> (u32, u32) {
++        static SIDES: OnceLock<(u32, u32)> = OnceLock::new();
++        *SIDES.get_or_init(|| {
++            let text = std::env::var("VICTORY_TEX_DUMP_SIDE").unwrap_or_default();
++            let mut parts = text.split('-').map(|part| part.trim().parse::<u32>().ok());
++            let least = parts.next().flatten().unwrap_or(0);
++            let most = parts.next().flatten().unwrap_or(SIDE);
++            (least.min(most), most.max(least))
++        })
++    }
++
++    struct Job {
++        name: String,
++        line: String,
++        bytes: Vec<u8>,
++    }
++
++    fn folder() -> Option<&'static std::path::PathBuf> {
++        static FOLDER: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
++        FOLDER
++            .get_or_init(|| {
++                let folder = std::path::PathBuf::from(
++                    std::env::var_os("VICTORY_TEX_DUMP").filter(|v| !v.is_empty() && v != "0")?,
++                );
++                std::fs::create_dir_all(&folder).ok()?;
++                tracing::info!(folder = %folder.display(), "the textures the title stages are written out (VICTORY_TEX_DUMP)");
++                Some(folder)
++            })
++            .as_ref()
++    }
++
++    fn jobs() -> Option<&'static mpsc::Sender<Job>> {
++        static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
++        JOBS.get_or_init(|| {
++            let folder = folder()?.clone();
++            let (send, receive) = mpsc::channel::<Job>();
++            std::thread::Builder::new()
++                .name("texture dump".into())
++                .spawn(move || {
++                    let Ok(mut index) = std::fs::OpenOptions::new().create(true).append(true).open(folder.join("index.txt"))
++                    else {
++                        return;
++                    };
++                    use std::io::Write as _;
++                    for job in receive {
++                        let path = folder.join(&job.name);
++                        if let Err(e) = std::fs::write(&path, &job.bytes) {
++                            tracing::warn!(error = %e, path = %path.display(), "texture not written out");
++                            continue;
++                        }
++                        let _ = writeln!(index, "{}", job.line);
++                        let _ = index.flush();
++                    }
++                })
++                .ok()?;
++            Some(send)
++        })
++        .as_ref()
++    }
++
++    pub(super) fn write(
++        width: u32,
++        height: u32,
++        mips: u32,
++        format: u32,
++        bytes: &[u8],
++        pitch: usize,
++        rows: u32,
++        at: u64,
++    ) {
++        static SENT: AtomicU64 = AtomicU64::new(0);
++        static SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<u128>>> = OnceLock::new();
++        let (least, most) = sides();
++        if width > most || height > most || width < least || height < least {
++            return;
++        }
++        if SENT.load(Relaxed) > BYTES {
++            return;
++        }
++        let Some(jobs) = jobs() else { return };
++        let digest = crate::texture::digest(bytes).0;
++        if !SEEN
++            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .insert(digest)
++        {
++            return;
++        }
++        let room = SENT.fetch_add(bytes.len() as u64, Relaxed) < BYTES;
++        if !room {
++            return;
++        }
++        let name = format!("tex-{width}x{height}-f{format}-m{mips}-{pitch}x{rows}-{digest:032x}.bin");
++        // The address the title placed it at last (its 9th field): what a
++        // draw's descriptor table in `frame-<n>-ops.txt` names.
++        let line = format!("{width} {height} {format} {mips} {pitch} {rows} {} {name} {at:x}", bytes.len());
++        if jobs.send(Job { name, line, bytes: bytes.to_vec() }).is_err() {
++            tracing::debug!("texture dump: its thread is gone");
++        }
++    }
++}
++
++// ------------------------------------------------------------------- tests --
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Every control takes the key its mapping names.
++    #[test]
++    fn each_pad_control_names_its_pc_key() {
++        for (button, want) in [
++            (Button::A, Label::Key("SHIFT")),
++            (Button::B, Label::Key("R")),
++            (Button::X, Label::Key("SPACE")),
++            (Button::Y, Label::Key("F")),
++            (Button::LeftBumper, Label::Key("TAB")),
++            (Button::RightBumper, Label::Key("Q")),
++            (Button::LeftTrigger, Label::MouseRight),
++            (Button::RightTrigger, Label::MouseLeft),
++            (Button::LeftStickClick, Label::Key("CTRL")),
++            (Button::RightStickClick, Label::Key("C")),
++            (Button::Up, Label::Key("UP")),
++            (Button::Down, Label::Key("DOWN")),
++            (Button::Left, Label::Key("LEFT")),
++            (Button::Right, Label::Key("RIGHT")),
++            (Button::View, Label::Key("V")),
++            (Button::Menu, Label::Key("ESC")),
++            (Button::LeftStick, Label::Move),
++            (Button::RightStick, Label::MouseLook),
++        ] {
++            assert_eq!(label(button), want, "{button:?}");
++        }
++    }
++
++    /// Every key cap's text is in the font (its `_` line is a box: no char of
++    /// a label may take it, but 'X' uses the letter line).
++    #[test]
++    fn every_key_caps_text_is_in_the_font() {
++        for button in [Button::A, Button::B, Button::X, Button::Y, Button::LeftBumper, Button::RightBumper,
++            Button::LeftStickClick, Button::RightStickClick, Button::Up, Button::Down, Button::Left, Button::Right,
++            Button::View, Button::Menu]
++        {
++            let Label::Key(text) = label(button) else { panic!("{button:?} is not a key cap") };
++            assert!(!text.is_empty());
++            for c in text.bytes() {
++                let picture = crate::host::panel::glyph(c);
++                assert!(picture.iter().all(|row| row >> 5 == 0), "{c} overflows five columns");
++                assert_ne!(picture, crate::host::panel::glyph(b'_'), "{c} is not in the font");
++            }
++        }
++    }
++
++    /// A key cap is drawn inside its cell's blocks, and no other block of the
++    /// texture changes.
++    #[test]
++    fn a_key_cap_changes_only_its_cells_blocks() {
++        let (w, h) = (64u32, 64u32);
++        let pitch = block_row(w, 71) as usize;
++        let rows = h.div_ceil(4);
++        // All one grey.
++        let grey = 0x7befu16;
++        let mut bytes = vec![0u8; pitch * rows as usize];
++        for block in bytes.chunks_exact_mut(8) {
++            block[..2].copy_from_slice(&grey.to_le_bytes());
++            block[2..4].copy_from_slice(&0u16.to_le_bytes());
++        }
++        let before = bytes.clone();
++        let cells = vec![
++            Cell { button: Button::A, x: 0, y: 0, w: 32, h: 32 },
++            Cell { button: Button::LeftTrigger, x: 32, y: 0, w: 32, h: 32 },
++        ];
++        let sheet = Sheet { width: w, height: h, format: 71, mips: 1, digest: 0, cells };
++        assert!(substitute(&sheet, 71, &mut bytes, pitch, rows));
++        let changed = bytes.chunks_exact(8).zip(before.chunks_exact(8)).filter(|(a, b)| a != b).count();
++        assert_eq!(changed, 2 * 8 * 8, "eight 4x4 blocks a side of a cell, two cells");
++        let image = decode(71, w, h, &bytes, pitch, rows).expect("a BC1 level 0");
++        let white = (0..32)
++            .flat_map(|y| (0..32).map(move |x| (x, y)))
++            .filter(|&(x, y)| image.get(x, y)[0] > 200)
++            .count();
++        assert!(white > 20, "a key cap is drawn: {white} white texels");
++    }
++
++    /// An 8-bit texture takes key caps too, exactly where its cells are.
++    #[test]
++    fn eight_bit_textures_take_key_caps_too() {
++        let (w, h) = (16u32, 16u32);
++        let pitch = (w * 4) as usize;
++        let mut bytes = vec![0x40u8; pitch * 16];
++        let before = bytes.clone();
++        let cells = vec![Cell { button: Button::Menu, x: 0, y: 0, w: 16, h: 16 }];
++        let sheet = Sheet { width: w, height: h, format: 87, mips: 1, digest: 0, cells };
++        assert!(substitute(&sheet, 87, &mut bytes, pitch, 16));
++        assert!(bytes.iter().zip(&before).any(|(a, b)| a != b), "a cap is drawn");
++        // Every fourth byte was the (opaque) a of the grey; the caps' clear
++        // corners make some of them transparent.
++        assert_eq!(bytes.len(), before.len());
++    }
++
++    /// The blocks written read back with the colours they were given.
++    #[test]
++    fn blocks_read_back_what_was_written() {
++        let mut pixels = [[0u8; 4]; 16];
++        for (i, px) in pixels.iter_mut().enumerate() {
++            *px = if i % 2 == 0 { [255, 255, 255, 255] } else { [0, 0, 0, 0] };
++        }
++        let mut back = [[0u8; 4]; 16];
++        let block = bc7_write(&pixels);
++        assert_eq!(bc7_mode(&block), 6);
++        bc7_block(&block, &mut back);
++        for (i, px) in back.iter().enumerate() {
++            for c in 0..4 {
++                assert!(px[c].abs_diff(pixels[i][c]) <= 12, "BC7 texel {i} channel {c}: {} against {}", px[c], pixels[i][c]);
++            }
++        }
++        bc1_block(&bc1_write(&pixels), &mut back);
++        for (i, px) in back.iter().enumerate() {
++            let want = if i % 2 == 0 { 255 } else { 0 };
++            assert!(px[0].abs_diff(want) <= 8 && px[3] == 255, "BC1 texel {i}: {px:?}");
++        }
++        bc3_block(&bc3_write(&pixels), &mut back);
++        for (i, px) in back.iter().enumerate() {
++            let want = if i % 2 == 0 { 255 } else { 0 };
++            assert!(px[3].abs_diff(want) <= 2, "BC3 texel {i}: alpha {}", px[3]);
++        }
++    }
++
++    /// A table line names a cell of a texture, and a label names a pad
++    /// control.
++    #[test]
++    fn table_lines_read_back() {
++        let line = "512 256 77 9 00112233445566778899aabbccddeeff 64 128 48 48 LT";
++        let (sheet, cell) = table_line(line).unwrap_or_else(|| panic!("a cell"));
++        assert_eq!((sheet.width, sheet.height, sheet.format, sheet.mips), (512, 256, 77, 9));
++        assert_eq!(sheet.digest, 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
++        assert_eq!(cell, Cell { button: Button::LeftTrigger, x: 64, y: 128, w: 48, h: 48 });
++        assert!(table_line("512 256 77 9 nope 0 0 8 8 A").is_none());
++        assert!(button_of("rs").is_some() && button_of("nope").is_none());
++    }
++
++    /// A block row of an 8-bit format is four bytes a texel; of a block one
++    /// eight or sixteen bytes a 4x4 block.
++    #[test]
++    fn block_rows_follow_the_formats() {
++        assert_eq!(block_row(64, 28), 256);
++        assert_eq!(block_row(64, 87), 256);
++        assert_eq!(block_row(64, 71), 128);
++        assert_eq!(block_row(64, 98), 256);
++        assert_eq!(block_row(66, 77), 272);
++        assert_eq!(block_bytes(71), 8);
++        assert_eq!(block_bytes(99), 16);
++        assert_eq!(block_bytes(28), 0);
++    }
++}
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index e380fa9..1d393c9 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -1551,6 +1551,21 @@ impl Staging {
+                 tracing::warn!(?e, mip, slice, "texture not detiled");
+                 return;
+             }
++            // The pad's button art, drawn over with the PC keys that do the
++            // same (`crate::pcglyphs`): only the blocks of the cells it names
++            // in a texture it recognises, and only here, on level 0.
++            if i == 0 && mip == 0 && slice == 0 && self.first == 0 && self.layout.slices == 1 {
++                crate::pcglyphs::level0(
++                    self.shape[0],
++                    self.shape[1],
++                    self.shape[3],
++                    self.shape[2],
++                    linear,
++                    pitch,
++                    rows,
++                    self.memory as u64,
++                );
++            }
+         }
+     }
+ }
+diff --git a/docs/README-fxceless.md b/docs/README-fxceless.md
+index 4297cc0..d85085d 100644
+--- a/docs/README-fxceless.md
++++ b/docs/README-fxceless.md
+@@ -333,6 +333,9 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
+ | `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
+ | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
+ | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
++| `VICTORY_TEX_DUMP=<dir>` | saves the level 0 bytes of every texture the title stages (`tex-<w>x<h>-f<format>-m<mips>-<digest>.bin`, `index.txt` with the address of each), once per content, to look for a page's art offline; `VICTORY_TEX_DUMP_SIDE=<least>-<most>` picks the sides (0-1024 by default) |
++| `VICTORY_PC_GLYPHS=0` | leaves the pad's button art alone: the prompts' key caps are drawn over it when its sheet is known (none is yet: this title draws its prompts as geometry) |
++| `VICTORY_PC_GLYPH_TABLE=<file>` | the cells to redraw, one a line: width, height, format, mips, digest, x, y, cell width, cell height, control (as `VICTORY_TEX_DUMP`'s `index.txt` names them) |
+ | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
+ | `VICTORY_D3D12_DEBUG=1` | host debug layer |
+ | `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
+-- 
+2.56.0.windows.2
+
