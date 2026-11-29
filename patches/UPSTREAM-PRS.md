@@ -699,7 +699,7 @@ What is left is the page file: each GB added to it is a GB more of commit.
 ## The pad's prompts: no glyph page to redraw (2026-11-29)
 
 rdna 0103 (Kalaga's own, GPL-3.0 like the rest of the series) makes the series
-0001-0103 (0101 and 0102 are the other agents' passes of that evening). It adds the diagnostics that answered where the button art comes
+0001-0103 (0102 is the other agent's pass, committed an hour before this one). It adds the diagnostics that answered where the button art comes
 from, and the drawing and substitution a replacement needs. **It changes no
 prompt in game**: the art it would redraw is not in a texture that can be
 aimed at, and this section is the account of how that was established.
