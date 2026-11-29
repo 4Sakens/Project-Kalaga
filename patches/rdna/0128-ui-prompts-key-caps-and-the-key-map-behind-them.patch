@@ -1,0 +1,2678 @@
+From be17afb33e4dd7f74febd52a2b9dac6bd30708a3 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sun, 29 Nov 2026 11:47:44 -0500
+Subject: [PATCH] The pad's prompts: a key cap in place of each disc, and one
+ key map behind it
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The UI's button prompts are tessellated discs with the button's letter in them,
+one draw per line, placed by a 64-byte record per glyph. `keycaps` decodes a
+prompt draw from its own buffers — the button is named by the outline hash of
+the letter inside the disc — hides the disc, its ring and that letter, and
+draws a rounded key cap in the disc's own record and colour with the key's
+label in the letter's, so the cap fades, pulses and shades exactly as the disc
+does at any output size. A cap wider than the disc pushes the text after it
+right (the draw's vertices re-uploaded) so nothing overlaps.
+
+`keymap` is the one table of pad input to key, used by the HLE's stand-in pad
+and by the caps, so a prompt cannot name a key the input layer does not press;
+`VICTORY_KEYMAP` rebinds both. `VICTORY_PC_KEYCAPS=0` shows the pad's own
+prompts, `VICTORY_GLYPHS` names new outlines from a capture, and the last input
+device decides whether caps or the pad's prompts are drawn.
+
+Generation with Codebuff 🤖
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+ crates/victory-gpu/src/draw.rs              |  160 +-
+ crates/victory-gpu/src/keycaps.rs           | 1483 +++++++++++++++++++
+ crates/victory-gpu/src/keymap.rs            |  656 ++++++++
+ crates/victory-gpu/src/lib.rs               |    3 +
+ crates/victory-gpu/src/uidump.rs            |   12 +-
+ crates/victory-hle/src/modules/gameinput.rs |  174 ++-
+ 6 files changed, 2440 insertions(+), 48 deletions(-)
+ create mode 100644 crates/victory-gpu/src/keycaps.rs
+ create mode 100644 crates/victory-gpu/src/keymap.rs
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 6c37920..3f76898 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -3704,6 +3704,14 @@ impl State {
+                 crate::uidump::words(&mut text, &label, address, size as usize, true);
+             }
+         }
++        // `VICTORY_UI_FULL=1`: what the draw is given besides its buffers'
++        // words — the input layout that says which vertex channel is which,
++        // the vertex and index buffers' own views, the root arguments, and
++        // the constant buffers a shader picks from the view heap by
++        // descriptor index (the prompt glyphs' records are one of those).
++        if crate::uidump::full() {
++            text.push_str(&self.ui_state_text(p));
++        }
+         // The indices this draw runs: the vertices they name are the draw's
+         // own shape (a glyph's outline, if the art is a vector font).
+         let index = &self.index;
+@@ -3744,10 +3752,11 @@ impl State {
+             }
+         }
+         if let Some(v) = self.vertex.iter().find(|v| v.size != 0) {
++            let most = if crate::uidump::full() { 8192 } else { 48 };
+             let count = if first_vertex != u32::MAX {
+-                (last_vertex.saturating_sub(first_vertex) + 1).min(48)
++                (last_vertex.saturating_sub(first_vertex) + 1).min(most)
+             } else {
+-                48
++                most
+             };
+             let at = if first_vertex != u32::MAX { v.address + u64::from(first_vertex) * u64::from(v.stride) } else { v.address };
+             crate::uidump::vertices(&mut text, "  vb0", at, count, v.stride);
+@@ -3755,6 +3764,74 @@ impl State {
+         crate::uidump::write(crate::frame::current(), text);
+     }
+ 
++    /// [`crate::uidump::full`]: the state around a draw that its buffers'
++    /// words do not carry.
++    #[cfg(feature = "diagnostics")]
++    fn ui_state_text(&self, p: &crate::pipeline::host::HostPipeline) -> String {
++        use std::fmt::Write;
++        let mut text = String::new();
++        for (i, e) in p.inputs.iter().enumerate() {
++            let _ = writeln!(
++                text,
++                "  input {i} slot {} offset {} format {} instance {}",
++                e.slot, e.offset, e.format, e.per_instance
++            );
++        }
++        for (slot, v) in self.vertex.iter().enumerate() {
++            if v.size != 0 {
++                let _ = writeln!(text, "  vb {slot} at {:#x} size {} stride {}", v.address, v.size, v.stride);
++            }
++        }
++        let i = &self.index;
++        let _ = writeln!(text, "  ib at {:#x} size {} format {}", i.address, i.size, i.format);
++        for (slot, root) in self.roots_ref(false).iter().enumerate() {
++            match root {
++                Root::Constants(c) => {
++                    let _ = write!(text, "  root {slot} constants");
++                    for w in c {
++                        let _ = write!(text, " {w:08x}");
++                    }
++                    text.push('\n');
++                }
++                Root::Table(h) => { let _ = writeln!(text, "  root {slot} table {h:#x}"); }
++                Root::View(a) => { let _ = writeln!(text, "  root {slot} view {a:#x}"); }
++                Root::None => {}
++            }
++        }
++        // A shader that reads a descriptor by index: the dword is a slot of
++        // the view heap (in 32-byte units), and a constant buffer there is
++        // the records table the prompts are placed from.
++        let Some(heap) = self
++            .heaps
++            .iter()
++            .filter(|&&h| h != 0)
++            .map(|&h| crate::descriptor::heap(h as This))
++            .find(|h| !h.samplers())
++        else {
++            return text;
++        };
++        let mut seen: Vec<u32> = Vec::new();
++        for stage in &p.stages {
++            for u in &stage.translated().host.user_data {
++                if u.root != RootType::Constants {
++                    continue;
++                }
++                let word = self.user_value(false, u.slot, RootType::Constants, u.dword);
++                let index = word / 32;
++                let _ = writeln!(text, "  heap index {index} (root {} dword {})", u.slot, u.dword);
++                if seen.contains(&index) {
++                    continue;
++                }
++                seen.push(index);
++                let Some(handle) = heap.handle(index) else { continue };
++                if let Some(View::Constant(address, size)) = crate::descriptor::view(handle) {
++                    crate::uidump::words(&mut text, &format!("  heap cbv {index}"), address, size as usize, false);
++                }
++            }
++        }
++        text
++    }
++
+     /// For the frame listing, after a draw whose shader `VICTORY_LIST_SLOTS`
+     /// names: the heap slots it will pick textures from by index, and what
+     /// the title and the host hold there (one `~slot` line each), with the
+@@ -4495,6 +4572,70 @@ impl State {
+         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+     }
+ 
++    /// The buffers one of the title's prompt draws works from, if this draw is
++    /// one (`crate::keycaps`). Its record table is the constant buffer its
++    /// vertex shader picks from the view heap by index, else the one its
++    /// tables bind.
++    #[cfg(windows)]
++    fn prompt(&self) -> Option<crate::keycaps::Prompt> {
++        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
++        if !p.stages.iter().any(|s| crate::keycaps::is_prompt(&s.shader.hash)) {
++            return None;
++        }
++        // The table's constant buffer holds the records the draw places its
++        // glyphs with (0104 matched them to the picture); the view heap's
++        // copy is the same buffer, so it is only a second try.
++        let mut records = None;
++        for stage in &p.stages {
++            for u in &stage.translated().used {
++                if u.root != RootType::Table || u.kind != ResourceType::Cbv {
++                    continue;
++                }
++                let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
++                    continue;
++                };
++                if let Some(View::Constant(address, size)) =
++                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
++                {
++                    records = Some((address, size as usize));
++                }
++            }
++        }
++        if records.is_none() {
++            let heap = self
++                .heaps
++                .iter()
++                .filter(|&&h| h != 0)
++                .map(|&h| crate::descriptor::heap(h as This))
++                .find(|h| !h.samplers());
++            if let Some(heap) = heap {
++                for stage in &p.stages {
++                    for u in &stage.translated().host.user_data {
++                        if u.root != RootType::Constants {
++                            continue;
++                        }
++                        let word = self.user_value(false, u.slot, RootType::Constants, u.dword);
++                        if let Some(handle) = heap.handle(word / 32)
++                            && let Some(View::Constant(address, size)) =
++                                crate::descriptor::view(handle)
++                        {
++                            records = Some((address, size as usize));
++                        }
++                    }
++                }
++            }
++        }
++        if records.is_none() {
++            crate::keycaps::why("prompt draw with no constant buffer found");
++        }
++        let vertex = self.vertex.iter().find(|v| v.size != 0)?;
++        Some(crate::keycaps::Prompt {
++            records: records?,
++            index: (self.index.address, self.index.size, self.index.format),
++            vertex: (vertex.address, vertex.size, vertex.stride),
++        })
++    }
++
+     /// Binds vertex buffers holding the rectangles of vertices `first..first
+     /// + count` as triangles, made when the list is submitted.
+     fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
+@@ -4585,6 +4726,21 @@ impl State {
+             {
+                 self.ui_dump(&format!("indexed {indices}x{instances}"), indices, first, base);
+             }
++            // The pad's prompts: the key caps take the place of the discs and
++            // their letters, drawn by this same pipeline from our own
++            // vertices (see `crate::keycaps`).
++            #[cfg(windows)]
++            let caps = crate::keycaps::showing()
++                .then(|| self.prompt())
++                .flatten()
++                .and_then(|p| crate::keycaps::plan(&p, indices, first, base));
++            #[cfg(windows)]
++            if let Some(plan) = &caps {
++                crate::keycaps::draw(list, plan, instances, first_instance, base);
++                self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
++                DRAWN.fetch_add(1, Ordering::Relaxed);
++                return;
++            }
+             // SAFETY: an open list with everything set.
+             unsafe {
+                 list.list
+diff --git a/crates/victory-gpu/src/keycaps.rs b/crates/victory-gpu/src/keycaps.rs
+new file mode 100644
+index 0000000..2d5776b
+--- /dev/null
++++ b/crates/victory-gpu/src/keycaps.rs
+@@ -0,0 +1,1483 @@
++//! PC key caps where the title draws its pad prompts.
++//!
++//! The title's prompts are not art: each is tessellated geometry drawn by one
++//! shader pair (`d166c341988178de` / `e370f602fa0db9b2`) from a shared vertex
++//! buffer, with one 64-byte record per glyph in a constant buffer the vertex
++//! shader picks by a byte of the vertex data (`COLOR1.z`, 0..255). A record is
++//! four `float4`s — `add`, `mult`, `rowX`, `rowY` — and the vertex shader
++//! places a glyph at
++//!
++//! ```text
++//! x = position.x * rowX.x + position.y * rowX.y + rowX.w
++//! y = position.x * rowY.x + position.y * rowY.y + rowY.w
++//! ```
++//!
++//! with `position` the vertex's local outline point (±32768 over the glyph's
++//! box) and the pixel shader's colour `COLOR0 * mult + add`. A prompt is a
++//! filled disc (a round batch that fills its box) and, over it, the button's
++//! letter (a smaller batch at the disc's centre, in the dark of the shade
++//! behind it). Both are batches of the same draw, one record each.
++//!
++//! So a prompt can be found and replaced exactly: group the draw's indices by
++//! the record each vertex names, take the round batch as the disc and the
++//! small one inside it as the letter, and draw a key cap over that disc. The
++//! cap is drawn by the title's own pipeline — its records supply the colour,
++//! the opacity and the placement, so fades, highlights and every output size
++//! come out as the title draws them — from vertices in the list's scratch
++//! memory, in the disc's and the letter's own local spaces. The title's own
++//! batches are left out of its draw; nothing in its memory is touched.
++//!
++//! Which key a disc stands for is the letter's *shape*: its outline is in the
++//! vertex buffer, so a fingerprint of that outline (a hash of its local box
++//! and vertex count) names the button. [`GLYPHS`] is the table, built from
++//! captures of the title's own screens (the account picker, the pause menu,
++//! the HUD). A letter whose outline is not in the table leaves its prompt
++//! alone, so a screen we have not seen shows the pad's own button rather than
++//! a wrong key.
++
++#![cfg(windows)]
++
++use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
++use windows::Win32::Graphics::Direct3D12::*;
++
++use crate::host::HostList;
++use crate::keymap::{self, Pad};
++
++/// Whether the caps are drawn: `VICTORY_PC_KEYCAPS=0` shows the pad's buttons
++/// (the keyboard and mouse are still the game's input). On while the keyboard
++/// and mouse layer is on, so a pad-only player keeps the pad's own prompts.
++pub(crate) fn enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| match std::env::var("VICTORY_PC_KEYCAPS") {
++        Ok(v) => matches!(
++            v.trim().to_ascii_lowercase().as_str(),
++            "1" | "true" | "yes" | "on"
++        ),
++        Err(_) => std::env::var("VICTORY_KBM_GTA").is_ok_and(|v| {
++            matches!(
++                v.trim().to_ascii_lowercase().as_str(),
++                "1" | "true" | "yes" | "on"
++            )
++        }),
++    })
++}
++
++/// The prompt pipeline's shaders (vertex, pixel).
++const PROMPT_SHADERS: [&str; 2] = ["d166c341988178de", "e370f602fa0db9b2"];
++
++/// Whether the caps should be drawn *now*: on, and the keyboard or mouse was
++/// the last input (a pad's own prompts come back when a pad is used).
++pub(crate) fn showing() -> bool {
++    enabled() && keymap::pc_last()
++}
++
++/// Whether a shader hash is one of the prompt pipeline's.
++pub(crate) fn is_prompt(hash: &str) -> bool {
++    PROMPT_SHADERS.iter().any(|h| hash.starts_with(h))
++}
++
++/// A vertex: `COLOR0` (RGBA8), `COLOR1` (RGBA8, its z the record), position
++/// (two floats, ±32768 over the glyph's box).
++const STRIDE: u32 = 16;
++/// The UI's own aspect: a point one NDC unit tall is `X_SCALE` NDC units wide
++/// on a 16:9 output, so caps and their labels are square in pixels.
++const X_SCALE: f32 = 9.0 / 16.0;
++const RECORD_BYTE: usize = 6;
++const POSITION_AT: usize = 8;
++
++/// What the draw's state says about the buffers a prompt's batches are in.
++pub(crate) struct Prompt {
++    /// The record table: address, bytes.
++    pub records: (u64, usize),
++    /// Index buffer: address, bytes, format.
++    pub index: (u64, u32, u32),
++    /// Vertex buffer: address, bytes, stride.
++    pub vertex: (u64, u32, u32),
++}
++
++/// One batch of a draw's indices that names one record: one glyph.
++struct Batch {
++    start: u32,
++    count: u32,
++    record: usize,
++    low: (f32, f32),
++    high: (f32, f32),
++}
++
++impl Batch {
++    fn grow(&mut self, (x, y): (f32, f32)) {
++        if self.count == 1 {
++            self.low = (x, y);
++            self.high = (x, y);
++        } else {
++            self.low = (self.low.0.min(x), self.low.1.min(y));
++            self.high = (self.high.0.max(x), self.high.1.max(y));
++        }
++    }
++}
++
++/// A record's placement: a glyph's local point to NDC.
++#[derive(Clone, Copy)]
++struct Placement {
++    row_x: [f32; 4],
++    row_y: [f32; 4],
++}
++
++impl Placement {
++    fn from(record: &[f32]) -> Placement {
++        Placement {
++            row_x: [record[8], record[9], record[10], record[11]],
++            row_y: [record[12], record[13], record[14], record[15]],
++        }
++    }
++
++    /// Where a local point lands, as the vertex shader puts it.
++    fn place(&self, (x, y): (f32, f32)) -> (f32, f32) {
++        (
++            x * self.row_x[0] + y * self.row_x[1] + self.row_x[3],
++            x * self.row_y[0] + y * self.row_y[1] + self.row_y[3],
++        )
++    }
++
++    /// The local point that lands on a place (the rows are diagonal:
++    /// `rowX = (sx, ~0, 0, tx)`, `rowY = (0, sy, 0, ty)`).
++    fn local(&self, (x, y): (f32, f32)) -> (f32, f32) {
++        let sx = if self.row_x[0].abs() > 1e-12 { self.row_x[0] } else { 1.0 };
++        let sy = if self.row_y[1].abs() > 1e-12 { self.row_y[1] } else { 1.0 };
++        ((x - self.row_x[3]) / sx, (y - self.row_y[3]) / sy)
++    }
++}
++
++/// One glyph batch on screen: where it lands, how big it is, its colour and
++/// the hash of its outline.
++struct Glyph {
++    start: u32,
++    count: u32,
++    record: usize,
++    centre: (f32, f32),
++    half: (f32, f32),
++    hash: u64,
++    /// Fills its box in both axes (a disc; letters leave room).
++    round: bool,
++    /// `COLOR0` of its first vertex.
++    colour: [u8; 4],
++    place: Placement,
++}
++
++/// One key cap: the disc it replaces, the letter's record, and the label.
++pub(crate) struct Cap {
++    /// Centre x, y and half width, height in NDC.
++    rect: [f32; 4],
++    /// The disc's and the letter's records, and `COLOR0` as the title gives
++    /// it — the pipeline multiplies and adds the records' own colour, so the
++    /// cap comes out in exactly the colour the disc has this frame.
++    disc_record: u8,
++    disc_colour: [u8; 4],
++    label_record: u8,
++    label_colour: [u8; 4],
++    disc: Placement,
++    letter: Placement,
++    label: [u8; 8],
++}
++
++/// What a prompt draw becomes: the index ranges to keep and the caps to draw
++/// in place of the rest.
++pub(crate) struct Plan {
++    /// Ranges of the draw's indices to keep, as (first, count).
++    pub keep: Vec<(u32, u32)>,
++    pub caps: Vec<Cap>,
++    /// The draw's vertices again, with the batches after a widened cap moved
++    /// right so nothing overlaps: the first vertex they cover, and the bytes.
++    rebuilt: Option<(u32, Vec<u8>)>,
++}
++
++/// A cap wider than its disc pushes the text after it right, on its line.
++struct Widen {
++    frame: u64,
++    y: f32,
++    from: f32,
++    by: f32,
++}
++
++/// This frame's widened caps, for the draws that come after them.
++static WIDENS: std::sync::Mutex<Vec<Widen>> = std::sync::Mutex::new(Vec::new());
++
++/// A vertex of the cap, as the prompt pipeline reads it.
++#[derive(Clone, Copy)]
++pub(crate) struct Vertex {
++    colour: [u8; 4],
++    record: u8,
++    at: (f32, f32),
++}
++
++impl Vertex {
++    fn bytes(self) -> [u8; 16] {
++        let mut out = [0u8; 16];
++        out[0..4].copy_from_slice(&self.colour);
++        out[6] = self.record;
++        out[7] = 255;
++        out[8..12].copy_from_slice(&self.at.0.to_le_bytes());
++        out[12..16].copy_from_slice(&self.at.1.to_le_bytes());
++        out
++    }
++}
++
++
++/// Why a prompt draw was not decoded, for the log (`VICTORY_KEYCAPS_LOG=1`):
++/// at most one line every two seconds, so a screen that is not a prompt does
++/// not fill the log.
++#[cfg(feature = "diagnostics")]
++pub(crate) fn why(reason: &str) {
++    use std::sync::Mutex;
++    use std::time::{Duration, Instant};
++    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
++    if std::env::var_os("VICTORY_KEYCAPS_LOG").is_none() {
++        return;
++    }
++    let Ok(mut last) = LAST.lock() else { return };
++    let now = Instant::now();
++    if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
++        return;
++    }
++    *last = Some(now);
++    tracing::info!(frame = crate::frame::current(), "keycaps: {reason}");
++}
++
++#[cfg(not(feature = "diagnostics"))]
++pub(crate) fn why(_reason: &str) {}
++
++/// Every batch of a prompt draw, once per distinct set of them, when
++/// `VICTORY_KEYCAPS_LOG=1`: the outline's hash, its place and size, its
++/// colour and the record that places it. This is what names a glyph.
++#[cfg(feature = "diagnostics")]
++fn dump(glyphs: &[Glyph]) {
++    use std::sync::Mutex;
++    static LAST: Mutex<u64> = Mutex::new(0);
++    if std::env::var_os("VICTORY_KEYCAPS_LOG").is_none() || glyphs.len() < 2 {
++        return;
++    }
++    let mut key = 1469598103934665603u64;
++    for g in glyphs {
++        for b in g.hash.to_le_bytes() {
++            key = (key ^ u64::from(b)).wrapping_mul(1099511628211);
++        }
++        for f in [g.centre.0, g.centre.1] {
++            for b in (f * 4096.0).round().to_le_bytes() {
++                key = (key ^ u64::from(b)).wrapping_mul(1099511628211);
++            }
++        }
++    }
++    let Ok(mut last) = LAST.lock() else { return };
++    if *last == key {
++        return;
++    }
++    *last = key;
++    let mut text = format!("prompt draw, {} batches at frame {}:", glyphs.len(), crate::frame::current());
++    for g in glyphs {
++        text.push_str(&format!(
++            "
++  {:016x} round={} at ({:+.4},{:+.4}) half ({:.4},{:.4}) colour {:?} record {} vertices {}",
++            g.hash,
++            g.round,
++            g.centre.0,
++            g.centre.1,
++            g.half.0,
++            g.half.1,
++            g.colour,
++            g.record,
++            g.count
++        ));
++    }
++    tracing::info!("{text}");
++}
++
++#[cfg(not(feature = "diagnostics"))]
++fn dump(_glyphs: &[Glyph]) {}
++
++/// Decode one of the title's prompt draws, if that is what it is.
++pub(crate) fn plan(prompt: &Prompt, indices: u32, first: u32, base: i32) -> Option<Plan> {
++    let (records_at, records_size) = prompt.records;
++    let mut records = vec![0u8; records_size.min(1 << 16) & !15];
++    if !crate::host::read_into(records_at as *const u8, &mut records) {
++        why(&format!("records at {records_at:#x} ({records_size} bytes) unreadable"));
++        return None;
++    }
++    if records.len() < 64 {
++        why(&format!("records at {records_at:#x} only {records_size} bytes"));
++        return None;
++    }
++    let (vb_at, vb_size, stride) = prompt.vertex;
++    let stride = stride as usize;
++    if stride < POSITION_AT + 8 || vb_size < stride as u32 {
++        why(&format!("vertex stride {stride}, size {vb_size}"));
++        return None;
++    }
++    let (ib_at, ib_size, format) = prompt.index;
++    let unit = if format == 57 { 2 } else { 4 };
++    let count = indices.min(ib_size / unit);
++    if count < 3 {
++        why(&format!("{count} indices in {ib_size} bytes"));
++        return None;
++    }
++    let mut raw = vec![0u8; count as usize * unit as usize];
++    if !crate::host::read_into(
++        (ib_at + u64::from(first) * u64::from(unit)) as *const u8,
++        &mut raw,
++    ) {
++        why(&format!("index buffer at {ib_at:#x} unreadable"));
++        return None;
++    }
++    let values: Vec<u32> = raw
++        .chunks_exact(unit as usize)
++        .map(|b| {
++            if unit == 2 {
++                u32::from(u16::from_le_bytes([b[0], b[1]]))
++            } else {
++                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
++            }
++        })
++        .collect();
++    let vertex = |i: u32| i.checked_add_signed(base).filter(|v| *v < vb_size / stride as u32);
++    let (low, high) = values
++        .iter()
++        .filter_map(|&i| vertex(i))
++        .fold((u32::MAX, 0u32), |(low, high), v| (low.min(v), high.max(v)));
++    if low == u32::MAX || high - low > 1 << 16 {
++        why(&format!("vertices {low}..{high} out of reach"));
++        return None;
++    }
++    let mut data = vec![0u8; (high - low + 1) as usize * stride];
++    if !crate::host::read_into(
++        (vb_at + u64::from(low) * u64::from(stride as u32)) as *const u8,
++        &mut data,
++    ) {
++        return None;
++    }
++    plan_from(
++        &records,
++        &values,
++        first,
++        base,
++        &data,
++        low,
++        stride,
++        vb_size,
++        &button_of,
++    )
++}
++
++#[allow(clippy::too_many_arguments)]
++fn plan_from(
++    records: &[u8],
++    values: &[u32],
++    first: u32,
++    base: i32,
++    data: &[u8],
++    low: u32,
++    stride: usize,
++    vb_size: u32,
++    lookup: &dyn Fn(u64) -> Option<Pad>,
++) -> Option<Plan> {
++    let vertex = |i: u32| i.checked_add_signed(base).filter(|v| *v < vb_size / stride as u32);
++    let field = |i: u32, offset: usize| -> Option<&[u8]> {
++        let v = vertex(i)?;
++        let start = (v - low) as usize * stride + offset;
++        data.get(start..start + 4)
++    };
++    let record_of = |i: u32| field(i, RECORD_BYTE).map(|b| usize::from(b[0]));
++    let point_of = |i: u32| -> Option<(f32, f32)> {
++        let a = field(i, POSITION_AT)?;
++        let b = field(i, POSITION_AT + 4)?;
++        Some((
++            f32::from_le_bytes([a[0], a[1], a[2], a[3]]),
++            f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
++        ))
++    };
++    let colour_of = |i: u32| -> Option<[u8; 4]> {
++        let b = field(i, 0)?;
++        Some([b[0], b[1], b[2], b[3]])
++    };
++    // Group the indices into runs of one record: a glyph's batch.
++    let mut batches: Vec<Batch> = Vec::new();
++    for (i, &value) in values.iter().enumerate() {
++        let Some(record) = record_of(value) else { continue };
++        match batches.last_mut() {
++            Some(last) if last.record == record => {
++                last.count += 1;
++                if let Some(point) = point_of(value) {
++                    last.grow(point);
++                }
++            }
++            _ => {
++                let mut batch = Batch {
++                    start: first + i as u32,
++                    count: 1,
++                    record,
++                    low: (0.0, 0.0),
++                    high: (0.0, 0.0),
++                };
++                if let Some(point) = point_of(value) {
++                    batch.grow(point);
++                }
++                batches.push(batch);
++            }
++        }
++    }
++    // Where each batch lands, and its shape.
++    let record = |i: usize| -> Option<[f32; 16]> {
++        let bytes = records.get(i * 64..i * 64 + 64)?;
++        let mut out = [0.0f32; 16];
++        for (w, chunk) in out.iter_mut().zip(bytes.chunks_exact(4)) {
++            *w = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
++        }
++        Some(out)
++    };
++    let mut glyphs: Vec<Glyph> = Vec::new();
++    for batch in &batches {
++        let Some(r) = record(batch.record) else { continue };
++        let place = Placement::from(&r);
++        let corners = [
++            place.place(batch.low),
++            place.place((batch.high.0, batch.low.1)),
++            place.place((batch.low.0, batch.high.1)),
++            place.place(batch.high),
++        ];
++        let low_ndc = (
++            corners.iter().map(|p| p.0).fold(f32::MAX, f32::min),
++            corners.iter().map(|p| p.1).fold(f32::MAX, f32::min),
++        );
++        let high_ndc = (
++            corners.iter().map(|p| p.0).fold(f32::MIN, f32::max),
++            corners.iter().map(|p| p.1).fold(f32::MIN, f32::max),
++        );
++        glyphs.push(Glyph {
++            start: batch.start,
++            count: batch.count,
++            record: batch.record,
++            centre: ((low_ndc.0 + high_ndc.0) * 0.5, (low_ndc.1 + high_ndc.1) * 0.5),
++            half: ((high_ndc.0 - low_ndc.0) * 0.5, (high_ndc.1 - low_ndc.1) * 0.5),
++            hash: fingerprint(batch.low, batch.high, batch.count),
++            // A disc is a circle in *pixels*, which on a 16:9 output is
++            // twice as tall in NDC as it is wide (`X_SCALE` the other way).
++            round: {
++                let w = (high_ndc.0 - low_ndc.0) / X_SCALE;
++                let h = high_ndc.1 - low_ndc.1;
++                h > 1e-3 && (w - h).abs() < h * 0.14
++            },
++            colour: colour_of(values[(batch.start - first) as usize]).unwrap_or([255; 4]),
++            place,
++        });
++    }
++    // A disc is a circle the title draws twice (its fill and its ring), with
++    // the button's letter inside it. The cap takes the place of all three.
++    let mut caps = Vec::new();
++    let mut skip = vec![false; glyphs.len()];
++    for (i, disc) in glyphs.iter().enumerate() {
++        if skip[i] || !disc.round || disc.half.0 < 2.0 / 960.0 || disc.half.0 > 0.2 {
++            continue;
++        }
++        let twin = glyphs.iter().enumerate().any(|(j, g)| {
++            j != i
++                && g.round
++                && (g.centre.0 - disc.centre.0).abs() < disc.half.0 * 0.06
++                && (g.centre.1 - disc.centre.1).abs() < disc.half.1 * 0.06
++                && (g.half.0 - disc.half.0).abs() < disc.half.0 * 0.12
++                && (g.half.1 - disc.half.1).abs() < disc.half.1 * 0.12
++        });
++        if !twin {
++            continue;
++        }
++        // Everything drawn inside the disc's own box is the prompt's.
++        let inside: Vec<usize> = glyphs
++            .iter()
++            .enumerate()
++            .filter(|(j, _)| *j != i)
++            .filter(|(_, g)| {
++                (g.centre.0 - disc.centre.0).abs() + g.half.0 <= disc.half.0 * 1.06
++                    && (g.centre.1 - disc.centre.1).abs() + g.half.1 <= disc.half.1 * 1.06
++            })
++            .map(|(j, _)| j)
++            .collect();
++        let letter_index = inside
++            .iter()
++            .copied()
++            .filter(|&j| !glyphs[j].round)
++            .max_by(|&a, &b| {
++            let area = |j: usize| glyphs[j].half.0 * glyphs[j].half.1;
++                area(a).total_cmp(&area(b))
++            });
++        let Some(letter_index) = letter_index else { continue };
++        let letter = &glyphs[letter_index];
++        let Some(button) = lookup(letter.hash) else { continue };
++        let Some(key) = keymap::map().primary(button) else { continue };
++        let label = key.label();
++        let height = disc.half.1 * 2.0;
++        let (left, _) = room_around(&glyphs, disc);
++        let natural = cap_width(label, height) * 0.5 * X_SCALE;
++        let half = natural.max(disc.half.0).min(left.max(disc.half.0));
++        caps.push(Cap {
++            rect: [disc.centre.0, disc.centre.1, half, disc.half.1],
++            disc_record: disc.record as u8,
++            disc_colour: disc.colour,
++            label_record: letter.record as u8,
++            label_colour: letter.colour,
++            disc: disc.place,
++            letter: letter.place,
++            label: label_bytes(label),
++        });
++        skip[i] = true;
++        skip[letter_index] = true;
++        for j in inside {
++            skip[j] = true;
++        }
++        // The ring around it, if it is drawn bigger than the fill.
++        for (j, g) in glyphs.iter().enumerate() {
++            if !skip[j]
++                && g.round
++                && (g.centre.0 - disc.centre.0).abs() < disc.half.0 * 0.3
++                && (g.centre.1 - disc.centre.1).abs() < disc.half.1 * 0.3
++                && (g.half.0 - disc.half.0).abs() < disc.half.0 * 0.45
++                && (g.half.1 - disc.half.1).abs() < disc.half.1 * 0.45
++            {
++                skip[j] = true;
++            }
++        }
++    }
++    dump(&glyphs);
++    if caps.is_empty() {
++        return None;
++    }
++    let mut keep: Vec<(u32, u32)> = Vec::new();
++    for (i, g) in glyphs.iter().enumerate() {
++        if skip[i] {
++            continue;
++        }
++        match keep.last_mut() {
++            Some(last) if last.0 + last.1 == g.start => last.1 += g.count,
++            _ => keep.push((g.start, g.count)),
++        }
++    }
++    why(&format!("{} caps from {} batches", caps.len(), glyphs.len()));
++    // A cap wider than its disc moves the text after it: this draw's own
++    // batches here, and the later draws' through `WIDENS`.
++    let frame = crate::frame::current();
++    let mut shifts: Vec<(usize, f32)> = Vec::new();
++    if let Ok(mut widens) = WIDENS.lock() {
++        widens.retain(|w| w.frame == frame);
++        for cap in &caps {
++            let Some(disc) = glyphs
++                .iter()
++                .find(|g| (g.centre.0 - cap.rect[0]).abs() < 1e-6 && (g.centre.1 - cap.rect[1]).abs() < 1e-6)
++            else {
++                continue;
++            };
++            let extra = cap.rect[2] - disc.half.0;
++            if extra <= 0.0 {
++                continue;
++            }
++            widens.push(Widen {
++                frame,
++                y: disc.centre.1,
++                from: disc.centre.0 + disc.half.0,
++                by: extra,
++            });
++        }
++        for (i, g) in glyphs.iter().enumerate() {
++            if skip[i] {
++                continue;
++            }
++            let shift: f32 = widens
++                .iter()
++                .filter(|w| (g.centre.1 - w.y).abs() < g.half.1.max(1e-4) * 3.0)
++                .filter(|w| g.centre.0 - g.half.0 > w.from)
++                .filter(|w| g.centre.0 > w.from)
++                .map(|w| w.by)
++                .sum();
++            if shift > 0.0 {
++                shifts.push((i, shift));
++            }
++        }
++    }
++    let rebuilt = if shifts.is_empty() {
++        None
++    } else {
++        let mut moved = data.to_vec();
++        for (i, shift) in &shifts {
++            let glyph = &glyphs[*i];
++            let Some(r) = record(glyph.record) else { continue };
++            let sx = r[8];
++            if sx.abs() < 1e-12 {
++                continue;
++            }
++            let delta = shift / sx;
++            let from = (glyph.start - first) as usize;
++            for k in from..from + glyph.count as usize {
++                let Some(v) = values.get(k).and_then(|&v| vertex(v)) else { continue };
++                let at = (v - low) as usize * stride + POSITION_AT;
++                let Some(bytes) = moved.get(at..at + 4) else { continue };
++                let x = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) + delta;
++                moved[at..at + 4].copy_from_slice(&x.to_le_bytes());
++            }
++        }
++        Some((low, moved))
++    };
++    Some(Plan { keep, caps, rebuilt })
++}
++
++
++/// A hash of a glyph's outline: its local box and its vertex count. The same
++/// glyph drawn on another screen is the same mesh, so the same hash.
++fn fingerprint(low: (f32, f32), high: (f32, f32), count: u32) -> u64 {
++    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
++    let mut feed = |value: i64| {
++        for byte in value.to_le_bytes() {
++            hash ^= u64::from(byte);
++            hash = hash.wrapping_mul(0x100_0000_01b3);
++        }
++    };
++    feed(i64::from(count));
++    for value in [low.0, low.1, high.0, high.1] {
++        feed((value * 4.0) as i64);
++    }
++    hash
++}
++
++/// The pad's glyphs, by the shape of the letter the title draws inside the
++/// disc, filled from captures (see `docs/pc-prompts.md`).
++pub(crate) static GLYPHS: [(u64, Pad); 0] = [];
++
++/// The table in force: [`GLYPHS`] and the lines of `VICTORY_GLYPHS`'s file,
++/// `hash = PAD` (the hash in hex, as `VICTORY_KEYCAPS_LOG=1` prints it). The
++/// table is data so a capture can name a new glyph without rebuilding.
++fn table() -> &'static Vec<(u64, Pad)> {
++    static TABLE: std::sync::OnceLock<Vec<(u64, Pad)>> = std::sync::OnceLock::new();
++    TABLE.get_or_init(|| {
++        let mut out: Vec<(u64, Pad)> = GLYPHS.to_vec();
++        let Some(path) = std::env::var_os("VICTORY_GLYPHS").filter(|p| !p.is_empty()) else {
++            return out;
++        };
++        match std::fs::read_to_string(&path) {
++            Ok(text) => {
++                for (number, line) in text.lines().enumerate() {
++                    let line = line.split('#').next().unwrap_or("").trim();
++                    if line.is_empty() {
++                        continue;
++                    }
++                    match glyph_line(line) {
++                        Ok(glyph) => out.push(glyph),
++                        Err(why) => {
++                            tracing::warn!(line = number + 1, "VICTORY_GLYPHS: {why}: {line}")
++                        }
++                    }
++                }
++                tracing::info!(
++                    path = %std::path::Path::new(&path).display(),
++                    glyphs = out.len(),
++                    "the pad's glyphs"
++                );
++            }
++            Err(e) => tracing::warn!(
++                path = %std::path::Path::new(&path).display(),
++                error = %e,
++                "VICTORY_GLYPHS does not read; the built-in glyphs are used"
++            ),
++        }
++        out
++    })
++}
++
++/// One line of `VICTORY_GLYPHS`: the outline's hash in hex, `=` or a space,
++/// then the pad input (`Y`, `RT`, `Right`).
++fn glyph_line(line: &str) -> Result<(u64, Pad), &'static str> {
++    let (hash, pad) = line
++        .split_once('=')
++        .or_else(|| line.split_once(' '))
++        .ok_or("no pad input")?;
++    let hash = u64::from_str_radix(hash.trim().trim_start_matches("0x"), 16)
++        .map_err(|_| "not a hash")?;
++    let pad = Pad::parse(pad.trim()).ok_or("no pad input")?;
++    Ok((hash, pad))
++}
++
++fn button_of(hash: u64) -> Option<Pad> {
++    table().iter().find(|(h, _)| *h == hash).map(|(_, pad)| *pad)
++}
++
++/// The gap between a disc and the text on either side of it: how far a cap may
++/// grow before it touches a letter. Returns the room to the left and to the
++/// right of the disc's centre.
++fn room_around(glyphs: &[Glyph], disc: &Glyph) -> (f32, f32) {
++    let on_line = glyphs
++        .iter()
++        .filter(|g| (g.centre.1 - disc.centre.1).abs() < disc.half.1 * 0.8)
++        .filter(|g| g.start != disc.start);
++    let right = on_line
++        .clone()
++        .filter(|g| g.centre.0 - g.half.0 > disc.centre.0 + disc.half.0 * 0.5)
++        .map(|g| g.centre.0 - g.half.0)
++        .fold(f32::MAX, f32::min);
++    let left = on_line
++        .filter(|g| g.centre.0 + g.half.0 < disc.centre.0 - disc.half.0 * 0.5)
++        .map(|g| g.centre.0 + g.half.0)
++        .fold(f32::MIN, f32::max);
++    let air = disc.half.0 * 0.1;
++    let right = if right == f32::MAX {
++        disc.half.0 * 2.4
++    } else {
++        (right - disc.centre.0 - air).max(0.0)
++    };
++    let left = if left == f32::MIN {
++        disc.half.0 * 2.4
++    } else {
++        (disc.centre.0 - left - air).max(0.0)
++    };
++    (left, right)
++}
++
++/// A cap's width for a label at a cap height: the label's own advance at 0.62
++/// of the height, and air at both ends.
++fn cap_width(label: &str, height: f32) -> f32 {
++    let chars: f32 = label
++        .chars()
++        .map(|c| f32::from(advance(c)) / 100.0 * height * 0.62)
++        .sum();
++    (chars + height * 0.36).max(height * 1.0)
++}
++
++/// The letters' advance, in hundredths of the label's height.
++fn advance(c: char) -> u8 {
++    match c {
++        'A'..='Z' => 56,
++        '0'..='9' => 50,
++        ' ' => 24,
++        '<' | '^' | '>' | 'v' => 56,
++        _ => 46,
++    }
++}
++
++/// The key's label as the eight bytes a cap carries (`?` for a character
++/// outside ASCII, which no key has).
++fn label_bytes(label: &str) -> [u8; 8] {
++    let mut out = [0u8; 8];
++    for (i, c) in label.chars().take(8).enumerate() {
++        out[i] = if c.is_ascii() { c as u8 } else { b'?' };
++    }
++    out
++}
++
++/// A stroke of the label's font, in a box a unit tall: `x` from -0.5 at the
++/// left of the glyph's advance, `y` from -0.5 at the baseline to 0.5.
++type Stroke = (f32, f32, f32, f32);
++
++/// Our own font: a condensed geometric sans, drawn as strokes of one width.
++/// Not the title's (no game font art is used).
++fn strokes(c: char) -> &'static [Stroke] {
++    match c {
++        'A' => &[(-0.36, -0.5, 0.0, 0.5), (0.0, 0.5, 0.36, -0.5), (-0.18, 0.02, 0.18, 0.02)],
++        'B' => &[
++            (-0.28, 0.0, -0.28, -0.5),
++            (0.28, -0.5, -0.28, -0.5),
++            (0.3, -0.5, 0.3, -0.02),
++            (0.3, -0.02, -0.28, -0.02),
++            (0.3, -0.02, 0.3, 0.5),
++            (0.3, 0.5, -0.28, 0.5),
++            (-0.28, 0.5, -0.28, -0.5),
++        ],
++        'C' => &[
++            (0.3, -0.4, 0.1, -0.5),
++            (0.1, -0.5, -0.2, -0.5),
++            (-0.2, -0.5, -0.34, -0.36),
++            (-0.34, -0.36, -0.34, 0.36),
++            (-0.34, 0.36, -0.2, 0.5),
++            (-0.2, 0.5, 0.1, 0.5),
++            (0.1, 0.5, 0.3, 0.4),
++        ],
++        'D' => &[
++            (-0.3, -0.5, -0.3, 0.5),
++            (-0.3, -0.5, 0.14, -0.5),
++            (0.14, -0.5, 0.34, -0.3),
++            (0.34, -0.3, 0.34, 0.3),
++            (0.34, 0.3, 0.14, 0.5),
++            (0.14, 0.5, -0.3, 0.5),
++        ],
++        'E' => &[
++            (-0.3, -0.5, -0.3, 0.5),
++            (-0.3, -0.5, 0.32, -0.5),
++            (-0.3, 0.0, 0.2, 0.0),
++            (-0.3, 0.5, 0.32, 0.5),
++        ],
++        'F' => &[
++            (-0.3, -0.5, -0.3, 0.5),
++            (-0.3, -0.5, 0.32, -0.5),
++            (-0.3, 0.0, 0.2, 0.0),
++        ],
++        'G' => &[
++            (0.3, -0.4, 0.1, -0.5),
++            (0.1, -0.5, -0.2, -0.5),
++            (-0.2, -0.5, -0.34, -0.36),
++            (-0.34, -0.36, -0.34, 0.36),
++            (-0.34, 0.36, -0.2, 0.5),
++            (-0.2, 0.5, 0.12, 0.5),
++            (0.12, 0.5, 0.3, 0.36),
++            (0.3, 0.36, 0.3, 0.05),
++            (0.3, 0.05, 0.06, 0.05),
++        ],
++        'H' => &[
++            (-0.3, -0.5, -0.3, 0.5),
++            (0.3, -0.5, 0.3, 0.5),
++            (-0.3, 0.0, 0.3, 0.0),
++        ],
++        'I' => &[(0.0, -0.5, 0.0, 0.5)],
++        'J' => &[
++            (0.24, -0.5, 0.24, 0.34),
++            (0.24, 0.34, 0.12, 0.5),
++            (0.12, 0.5, -0.1, 0.5),
++            (-0.1, 0.5, -0.24, 0.34),
++        ],
++        'K' => &[
++            (-0.3, -0.5, -0.3, 0.5),
++            (0.3, -0.5, -0.24, 0.06),
++            (-0.06, -0.1, 0.32, 0.5),
++        ],
++        'L' => &[(-0.3, -0.5, -0.3, 0.5), (-0.3, 0.5, 0.3, 0.5)],
++        'M' => &[
++            (-0.34, 0.5, -0.34, -0.5),
++            (-0.34, -0.5, 0.0, 0.1),
++            (0.0, 0.1, 0.34, -0.5),
++            (0.34, -0.5, 0.34, 0.5),
++        ],
++        'N' => &[
++            (-0.3, 0.5, -0.3, -0.5),
++            (-0.3, -0.5, 0.3, 0.5),
++            (0.3, 0.5, 0.3, -0.5),
++        ],
++        'O' => &[
++            (-0.2, -0.5, 0.2, -0.5),
++            (0.2, -0.5, 0.34, -0.36),
++            (0.34, -0.36, 0.34, 0.36),
++            (0.34, 0.36, 0.2, 0.5),
++            (0.2, 0.5, -0.2, 0.5),
++            (-0.2, 0.5, -0.34, 0.36),
++            (-0.34, 0.36, -0.34, -0.36),
++            (-0.34, -0.36, -0.2, -0.5),
++        ],
++        'P' => &[
++            (-0.3, 0.5, -0.3, -0.5),
++            (-0.3, -0.5, 0.2, -0.5),
++            (0.2, -0.5, 0.32, -0.38),
++            (0.32, -0.38, 0.32, -0.14),
++            (0.32, -0.14, 0.2, -0.02),
++            (0.2, -0.02, -0.3, -0.02),
++        ],
++        'Q' => &[
++            (-0.2, -0.5, 0.2, -0.5),
++            (0.2, -0.5, 0.34, -0.36),
++            (0.34, -0.36, 0.34, 0.36),
++            (0.34, 0.36, 0.2, 0.5),
++            (0.2, 0.5, -0.2, 0.5),
++            (-0.2, 0.5, -0.34, 0.36),
++            (-0.34, 0.36, -0.34, -0.36),
++            (-0.34, -0.36, -0.2, -0.5),
++            (0.08, 0.16, 0.36, 0.5),
++        ],
++        'R' => &[
++            (-0.3, 0.5, -0.3, -0.5),
++            (-0.3, -0.5, 0.2, -0.5),
++            (0.2, -0.5, 0.32, -0.38),
++            (0.32, -0.38, 0.32, -0.14),
++            (0.32, -0.14, 0.2, -0.02),
++            (0.2, -0.02, -0.3, -0.02),
++            (0.0, -0.02, 0.32, 0.5),
++        ],
++        'S' => &[
++            (0.3, -0.4, 0.1, -0.5),
++            (0.1, -0.5, -0.18, -0.5),
++            (-0.18, -0.5, -0.3, -0.38),
++            (-0.3, -0.38, -0.3, -0.2),
++            (-0.3, -0.2, -0.18, -0.08),
++            (-0.18, -0.08, 0.18, -0.04),
++            (0.18, -0.04, 0.3, 0.08),
++            (0.3, 0.08, 0.3, 0.34),
++            (0.3, 0.34, 0.18, 0.5),
++            (0.18, 0.5, -0.1, 0.5),
++            (-0.1, 0.5, -0.3, 0.38),
++        ],
++        'T' => &[(-0.32, -0.5, 0.32, -0.5), (0.0, -0.5, 0.0, 0.5)],
++        'U' => &[
++            (-0.3, -0.5, -0.3, 0.34),
++            (-0.3, 0.34, -0.18, 0.5),
++            (-0.18, 0.5, 0.18, 0.5),
++            (0.18, 0.5, 0.3, 0.34),
++            (0.3, 0.34, 0.3, -0.5),
++        ],
++        'V' => &[(-0.34, -0.5, 0.0, 0.5), (0.0, 0.5, 0.34, -0.5)],
++        'W' => &[
++            (-0.4, -0.5, -0.22, 0.5),
++            (-0.22, 0.5, 0.0, -0.2),
++            (0.0, -0.2, 0.22, 0.5),
++            (0.22, 0.5, 0.4, -0.5),
++        ],
++        'X' => &[(-0.32, -0.5, 0.32, 0.5), (0.32, -0.5, -0.32, 0.5)],
++        'Y' => &[(-0.32, -0.5, 0.0, 0.0), (0.32, -0.5, 0.0, 0.0), (0.0, 0.0, 0.0, 0.5)],
++        'Z' => &[(-0.3, -0.5, 0.3, -0.5), (0.3, -0.5, -0.3, 0.5), (-0.3, 0.5, 0.3, 0.5)],
++        '0' => &[
++            (-0.2, -0.5, 0.2, -0.5),
++            (0.2, -0.5, 0.32, -0.36),
++            (0.32, -0.36, 0.32, 0.36),
++            (0.32, 0.36, 0.2, 0.5),
++            (0.2, 0.5, -0.2, 0.5),
++            (-0.2, 0.5, -0.32, 0.36),
++            (-0.32, 0.36, -0.32, -0.36),
++            (-0.32, -0.36, -0.2, -0.5),
++            (-0.24, 0.34, 0.24, -0.34),
++        ],
++        '1' => &[(0.0, -0.5, 0.0, 0.5), (-0.16, -0.32, 0.0, -0.5), (-0.2, 0.5, 0.2, 0.5)],
++        '2' => &[
++            (-0.3, -0.36, -0.2, -0.5),
++            (-0.2, -0.5, 0.16, -0.5),
++            (0.16, -0.5, 0.3, -0.36),
++            (0.3, -0.36, 0.3, -0.16),
++            (0.3, -0.16, -0.3, 0.5),
++            (-0.3, 0.5, 0.32, 0.5),
++        ],
++        '3' => &[
++            (-0.3, -0.42, -0.16, -0.5),
++            (-0.16, -0.5, 0.16, -0.5),
++            (0.16, -0.5, 0.3, -0.36),
++            (0.3, -0.36, 0.3, -0.14),
++            (0.3, -0.14, 0.14, -0.02),
++            (0.14, -0.02, 0.3, 0.1),
++            (0.3, 0.1, 0.3, 0.36),
++            (0.3, 0.36, 0.16, 0.5),
++            (0.16, 0.5, -0.16, 0.5),
++            (-0.16, 0.5, -0.3, 0.42),
++            (0.14, -0.02, -0.06, -0.02),
++        ],
++        '4' => &[
++            (0.18, -0.5, -0.3, 0.14),
++            (-0.3, 0.14, 0.32, 0.14),
++            (0.18, -0.5, 0.18, 0.5),
++        ],
++        '5' => &[
++            (0.3, -0.5, -0.24, -0.5),
++            (-0.24, -0.5, -0.3, -0.06),
++            (-0.3, -0.06, 0.14, -0.06),
++            (0.14, -0.06, 0.3, 0.1),
++            (0.3, 0.1, 0.3, 0.34),
++            (0.3, 0.34, 0.16, 0.5),
++            (0.16, 0.5, -0.16, 0.5),
++            (-0.16, 0.5, -0.3, 0.42),
++        ],
++        '6' => &[
++            (0.28, -0.44, 0.1, -0.5),
++            (0.1, -0.5, -0.18, -0.5),
++            (-0.18, -0.5, -0.3, -0.34),
++            (-0.3, -0.34, -0.3, 0.34),
++            (-0.3, 0.34, -0.18, 0.5),
++            (-0.18, 0.5, 0.16, 0.5),
++            (0.16, 0.5, 0.3, 0.34),
++            (0.3, 0.34, 0.3, 0.16),
++            (0.3, 0.16, 0.16, 0.02),
++            (0.16, 0.02, -0.3, 0.02),
++        ],
++        '7' => &[(-0.3, -0.5, 0.3, -0.5), (0.3, -0.5, 0.0, 0.5)],
++        '8' => &[
++            (-0.2, -0.06, -0.32, -0.2),
++            (-0.32, -0.2, -0.32, -0.36),
++            (-0.32, -0.36, -0.2, -0.5),
++            (-0.2, -0.5, 0.2, -0.5),
++            (0.2, -0.5, 0.32, -0.36),
++            (0.32, -0.36, 0.32, -0.2),
++            (0.32, -0.2, 0.2, -0.06),
++            (0.2, -0.06, -0.2, -0.06),
++            (-0.2, -0.06, -0.34, 0.08),
++            (-0.34, 0.08, -0.34, 0.36),
++            (-0.34, 0.36, -0.2, 0.5),
++            (-0.2, 0.5, 0.2, 0.5),
++            (0.2, 0.5, 0.34, 0.36),
++            (0.34, 0.36, 0.34, 0.08),
++            (0.34, 0.08, 0.2, -0.06),
++        ],
++        '9' => &[
++            (-0.28, 0.44, -0.1, 0.5),
++            (-0.1, 0.5, 0.18, 0.5),
++            (0.18, 0.5, 0.3, 0.34),
++            (0.3, 0.34, 0.3, -0.34),
++            (0.3, -0.34, 0.18, -0.5),
++            (0.18, -0.5, -0.16, -0.5),
++            (-0.16, -0.5, -0.3, -0.34),
++            (-0.3, -0.34, -0.3, -0.16),
++            (-0.3, -0.16, -0.16, -0.02),
++            (-0.16, -0.02, 0.3, -0.02),
++        ],
++        '<' => &[(0.3, 0.0, -0.3, 0.0), (-0.3, 0.0, -0.04, -0.3), (-0.3, 0.0, -0.04, 0.3)],
++        '>' => &[(-0.3, 0.0, 0.3, 0.0), (0.3, 0.0, 0.04, -0.3), (0.3, 0.0, 0.04, 0.3)],
++        '^' => &[(0.0, 0.5, 0.0, -0.5), (0.0, -0.5, -0.3, -0.1), (0.0, -0.5, 0.3, -0.1)],
++        'v' => &[(0.0, -0.5, 0.0, 0.5), (0.0, 0.5, -0.3, 0.1), (0.0, 0.5, 0.3, 0.1)],
++        _ => &[],
++    }
++}
++
++impl Cap {
++    /// A cap point as a vertex of one of its records.
++    fn at(&self, place: &Placement, point: (f32, f32), colour: &[u8; 4], record: u8) -> Vertex {
++        Vertex {
++            colour: *colour,
++            record,
++            at: place.local(point),
++        }
++    }
++
++    /// A point in the cap's own units (origin at its centre, y pointing down
++    /// like the title's glyph space) to NDC: one unit is `X_SCALE` NDC across.
++    fn at_cap(&self, (x, y): (f32, f32)) -> (f32, f32) {
++        (self.rect[0] + x * X_SCALE, self.rect[1] - y)
++    }
++
++    /// A filled rounded rectangle in the disc's record space and colour.
++    fn cap_triangles(&self, out: &mut Vec<Vertex>) {
++        let [_, _, hw, hh] = self.rect;
++        let hx = hw / X_SCALE;
++        let r = (hh * 0.34).min(hx).max(hh * 0.06);
++        let right = hx - r;
++        let top = hh - r;
++        let mut outline = Vec::with_capacity(24);
++        for (x, y, from) in [
++            (right, -top, -std::f32::consts::FRAC_PI_2),
++            (-right, -top, -std::f32::consts::PI),
++            (-right, top, std::f32::consts::FRAC_PI_2),
++            (right, top, 0.0),
++        ] {
++            for i in 0..=3 {
++                let a = from + std::f32::consts::FRAC_PI_2 * i as f32 / 3.0;
++                outline.push((x + a.cos() * r, y + a.sin() * r));
++            }
++        }
++        let centre = self.at(
++            &self.disc,
++            (self.rect[0], self.rect[1]),
++            &self.disc_colour,
++            self.disc_record,
++        );
++        for i in 0..outline.len() {
++            out.push(centre);
++            out.push(self.at(
++                &self.disc,
++                self.at_cap(outline[i]),
++                &self.disc_colour,
++                self.disc_record,
++            ));
++            out.push(self.at(
++                &self.disc,
++                self.at_cap(outline[(i + 1) % outline.len()]),
++                &self.disc_colour,
++                self.disc_record,
++            ));
++        }
++    }
++
++    /// The label's strokes, in the letter's record space and colour: the same
++    /// dark the title draws its letters with.
++    fn label_triangles(&self, out: &mut Vec<Vertex>) {
++        let chars: Vec<char> = self
++            .label
++            .iter()
++            .take_while(|&&b| b != 0)
++            .map(|&b| b as char)
++            .collect();
++        if chars.is_empty() {
++            return;
++        }
++        let height = self.rect[3] * 2.0;
++        let total: f32 = chars.iter().map(|&c| f32::from(advance(c)) / 100.0).sum();
++        // The label is at most 0.56 of the cap's height, and shrinks to fit
++        // between its ends.
++        let room = (self.rect[2] / X_SCALE) * 2.0 - height * 0.24;
++        let unit = (height * 0.56).min(room / total.max(0.01));
++        let mut pen = -total * 0.5;
++        let width = 0.15;
++        for c in chars {
++            let centre = pen + f32::from(advance(c)) / 200.0;
++            for &(x0, y0, x1, y1) in strokes(c) {
++                self.stroke(out, (centre + x0, y0), (centre + x1, y1), width, unit);
++            }
++            pen += f32::from(advance(c)) / 100.0;
++        }
++    }
++
++    /// A rounded stroke between two points in label units (multiplied by
++    /// `unit`), as two triangles and two round joins, all as wide as `width`
++    /// units.
++    fn stroke(&self, out: &mut Vec<Vertex>, a: (f32, f32), b: (f32, f32), width: f32, unit: f32) {
++        let a = (a.0 * unit, a.1 * unit);
++        let b = (b.0 * unit, b.1 * unit);
++        let width = width * unit;
++        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
++        let len = (dx * dx + dy * dy).sqrt();
++        if len < 1e-12 {
++            return;
++        }
++        let r = width * 0.5;
++        let (nx, ny) = (-dy / len * r, dx / len * r);
++        let corners = [
++            (a.0 + nx, a.1 + ny),
++            (b.0 + nx, b.1 + ny),
++            (b.0 - nx, b.1 - ny),
++            (a.0 - nx, a.1 - ny),
++        ];
++        for index in [[0, 1, 2], [0, 2, 3]] {
++            for &i in &index {
++                out.push(self.at(
++                    &self.letter,
++                    self.at_cap(corners[i]),
++                    &self.label_colour,
++                    self.label_record,
++                ));
++            }
++        }
++        self.dot(out, a, r);
++        self.dot(out, b, r);
++    }
++
++    /// A round join at a stroke's end, as a fan.
++    fn dot(&self, out: &mut Vec<Vertex>, at: (f32, f32), r: f32) {
++        const STEPS: usize = 5;
++        let centre = self.at(
++            &self.letter,
++            self.at_cap(at),
++            &self.label_colour,
++            self.label_record,
++        );
++        for i in 0..STEPS {
++            let a = i as f32 / STEPS as f32 * std::f32::consts::TAU;
++            let b = (i + 1) as f32 / STEPS as f32 * std::f32::consts::TAU;
++            out.push(centre);
++            out.push(self.at(
++                &self.letter,
++                self.at_cap((at.0 + a.cos() * r, at.1 + a.sin() * r)),
++                &self.label_colour,
++                self.label_record,
++            ));
++            out.push(self.at(
++                &self.letter,
++                self.at_cap((at.0 + b.cos() * r, at.1 + b.sin() * r)),
++                &self.label_colour,
++                self.label_record,
++            ));
++        }
++    }
++}
++
++/// The geometry of every cap in a plan, as the prompt pipeline's vertices.
++pub(crate) fn vertices(plan: &Plan) -> Vec<Vertex> {
++    let mut out = Vec::new();
++    for cap in &plan.caps {
++        cap.cap_triangles(&mut out);
++        cap.label_triangles(&mut out);
++    }
++    out
++}
++
++/// Draw a prompt draw in the title's own pipeline: the ranges of its indices
++/// to keep, then the caps in place of the rest. A widened cap moves the text
++/// after it, so the draw's vertices are re-uploaded when they have moved.
++pub(crate) fn draw(
++    list: &HostList,
++    plan: &Plan,
++    instances: u32,
++    first_instance: u32,
++    base: i32,
++) {
++    if let Some((_, data)) = &plan.rebuilt {
++        if let Some((gpu, at)) = list.scratch(data.len() as u64) {
++            // SAFETY: the scratch bytes are ours and as long as `data`.
++            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len()) };
++            let view = D3D12_VERTEX_BUFFER_VIEW {
++                BufferLocation: gpu,
++                SizeInBytes: data.len() as u32,
++                StrideInBytes: STRIDE,
++            };
++            // SAFETY: an open list; our bytes have the title's layout.
++            unsafe { list.list.IASetVertexBuffers(0, Some(&[view])) };
++        }
++    }
++    for &(start, count) in &plan.keep {
++        // SAFETY: an open list with the draw's own pipeline and arguments; the
++        // ranges are the title's.
++        unsafe {
++            list.list
++                .DrawIndexedInstanced(count, instances, start, base, first_instance)
++        };
++    }
++    let vertices = vertices(plan);
++    if vertices.is_empty() {
++        return;
++    }
++    let bytes = vertices.len() * 16;
++    let Some((gpu, at)) = list.scratch(bytes as u64) else {
++        return;
++    };
++    // SAFETY: the scratch bytes are ours and at least `bytes` long.
++    unsafe {
++        let mut cursor = at;
++        for v in &vertices {
++            std::ptr::copy_nonoverlapping(v.bytes().as_ptr(), cursor, 16);
++            cursor = cursor.add(16);
++        }
++    }
++    let view = D3D12_VERTEX_BUFFER_VIEW {
++        BufferLocation: gpu,
++        SizeInBytes: bytes as u32,
++        StrideInBytes: STRIDE,
++    };
++    // SAFETY: an open list; the view names our own scratch bytes, whose layout
++    // is the prompt pipeline's input (16 bytes: colour, record, position).
++    unsafe {
++        list.list.IASetVertexBuffers(0, Some(&[view]));
++        list.list
++            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        list.list.DrawInstanced(vertices.len() as u32, 1, 0, 0);
++    }
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::keymap::Pad;
++
++    /// The half width of a prompt's disc in NDC x (25 px at 3840 wide).
++    const DISC: f32 = 0.0064;
++    /// Where the legend's line sits.
++    const LINE: f32 = -0.92;
++
++    fn vertex(record: u8, x: f32, y: f32) -> [u8; 16] {
++        let mut out = [0u8; 16];
++        out[0..4].copy_from_slice(&[255, 255, 255, 255]);
++        out[6] = record;
++        out[7] = 255;
++        out[8..12].copy_from_slice(&x.to_le_bytes());
++        out[12..16].copy_from_slice(&y.to_le_bytes());
++        out
++    }
++
++    /// A record: `add`, `mult`, `rowX`, `rowY`, placing local points with
++    /// `scale` around (x, y), a circle staying a circle in pixels.
++    fn record(scale: f32, x: f32, y: f32, colour: f32) -> [u8; 64] {
++        let mut out = [0u8; 64];
++        let values = [
++            0.0, 0.0, 0.0, 1.0,
++            colour, colour, colour, 1.0,
++            scale, 0.0, 0.0, x,
++            0.0, -scale * 16.0 / 9.0, 0.0, y,
++        ];
++        for (i, v) in values.iter().enumerate() {
++            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
++        }
++        out
++    }
++
++    /// A prompt draw: a disc drawn twice, the letter in it, and the text
++    /// after it, all with the title's own 16-byte vertices.
++    struct Draw {
++        records: Vec<u8>,
++        data: Vec<u8>,
++        values: Vec<u32>,
++        letter: u64,
++    }
++
++    impl Draw {
++        fn new() -> Draw {
++            let mut draw = Draw {
++                records: Vec::new(),
++                data: Vec::new(),
++                values: Vec::new(),
++                letter: 0,
++            };
++            // The disc's fill and its ring: the same circle at one place.
++            for colour in [1.0, 0.0] {
++                let first = draw.add_record(record(DISC, 0.9, LINE, colour));
++                let mut vertices = vec![vertex(first, 0.0, 0.0)];
++                for i in 0..32 {
++                    let a = i as f32 / 32.0 * std::f32::consts::TAU;
++                    vertices.push(vertex(first, a.cos(), a.sin()));
++                }
++                draw.add_batch(&vertices, &fan(32));
++            }
++            // The letter: a small shape of its own, in the disc's middle.
++            let letter_record = draw.add_record(record(DISC * 0.35, 0.9, LINE, 0.0));
++            let letter_vertices = [
++                vertex(letter_record, 0.0, -0.5),
++                vertex(letter_record, 0.3, 0.5),
++                vertex(letter_record, -0.3, 0.5),
++                vertex(letter_record, 0.0, 0.0),
++            ];
++            let hash = fingerprint((-0.3, -0.5), (0.3, 0.5), 6);
++            draw.add_batch(&letter_vertices, &[0, 1, 2, 0, 2, 3]);
++            draw.letter = hash;
++            // The text after it: a word of its own.
++            let text = draw.add_record(record(DISC * 0.5, 0.95, LINE, 1.0));
++            draw.add_batch(
++                &[
++                    vertex(text, -0.2, -0.3),
++                    vertex(text, 0.3, -0.3),
++                    vertex(text, 0.3, 0.3),
++                    vertex(text, -0.2, 0.3),
++                ],
++                &[0, 1, 2, 0, 2, 3],
++            );
++            draw
++        }
++
++        fn add_record(&mut self, record: [u8; 64]) -> u8 {
++            let index = self.records.len() / 64;
++            self.records.extend_from_slice(&record);
++            index as u8
++        }
++
++        fn add_batch(&mut self, vertices: &[[u8; 16]], indices: &[u32]) {
++            let first = (self.data.len() / 16) as u32;
++            for v in vertices {
++                self.data.extend_from_slice(v);
++            }
++            self.values.extend(indices.iter().map(|i| i + first));
++        }
++
++        fn plan(&self, known: Option<Pad>) -> Option<Plan> {
++            let letter = self.letter;
++            plan_from(
++                &self.records,
++                &self.values,
++                0,
++                0,
++                &self.data,
++                0,
++                STRIDE as usize,
++                self.data.len() as u32,
++                &|hash| if hash == letter { known } else { None },
++            )
++        }
++    }
++
++    fn placement(scale: f32, x: f32, y: f32) -> Placement {
++        let mut values = [0.0f32; 16];
++        values[8] = scale;
++        values[11] = x;
++        values[13] = -scale * 16.0 / 9.0;
++        values[15] = y;
++        Placement::from(&values)
++    }
++
++    fn fan(ring: u32) -> Vec<u32> {
++        let mut out = Vec::new();
++        for i in 0..ring {
++            out.extend_from_slice(&[0, i + 1, (i + 1) % ring + 1]);
++        }
++        out
++    }
++
++    #[test]
++    fn a_disc_and_its_letter_become_one_cap() {
++        let draw = Draw::new();
++        let plan = draw.plan(Some(Pad::A)).expect("a prompt is a cap");
++        assert_eq!(plan.caps.len(), 1);
++        let cap = &plan.caps[0];
++        assert!((cap.rect[0] - 0.9).abs() < 1e-4, "centred on the disc");
++        assert!((cap.rect[1] - LINE).abs() < 1e-4);
++        // The disc's own height, and wide enough for "ENTER" (A's key).
++        assert!((cap.rect[3] - DISC * 16.0 / 9.0).abs() < 1e-4);
++        assert!(
++            cap.rect[2] > DISC,
++            "a word grows the cap sideways: {} <= {DISC}",
++            cap.rect[2]
++        );
++        assert_eq!(&cap.label[..5], b"ENTER");
++        // The disc, its ring and the letter are gone from the draw; the text
++        // after it is kept.
++        assert_eq!(plan.keep, vec![(198, 6)]);
++    }
++
++    #[test]
++    fn an_unknown_letter_leaves_the_pad_alone() {
++        let draw = Draw::new();
++        assert!(draw.plan(None).is_none());
++        let plan = draw.plan(Some(Pad::B)).expect("B is known");
++        assert_eq!(plan.caps.len(), 1);
++        assert_eq!(&plan.caps[0].label[..1], b"R");
++    }
++
++    #[test]
++    fn a_wide_cap_moves_the_text_after_it() {
++        let draw = Draw::new();
++        let plan = draw.plan(Some(Pad::A)).expect("a cap");
++        let (_, moved) = plan.rebuilt.expect("the text moved right");
++        assert_eq!(moved.len(), draw.data.len());
++        // The text's own vertices moved right; the disc's did not.
++        let text_at = 70 * 16;
++        let before = f32::from_le_bytes(draw.data[text_at + 8..text_at + 12].try_into().unwrap());
++        let after = f32::from_le_bytes(moved[text_at + 8..text_at + 12].try_into().unwrap());
++        assert!(after > before, "the text moved: {after} <= {before}");
++        assert_eq!(&moved[8..12], &draw.data[8..12]);
++    }
++
++    #[test]
++    fn a_cap_is_a_square_in_pixels() {
++        let draw = Draw::new();
++        let plan = draw.plan(Some(Pad::Y)).expect("a cap");
++        let cap = &plan.caps[0];
++        let w = cap.rect[2] * 2.0 * 16.0 / 9.0;
++        let h = cap.rect[3] * 2.0;
++        assert!((w - h).abs() < h * 0.2, "the cap is square: {w} x {h}");
++        assert_eq!(&cap.label[..1], b"F");
++    }
++
++    #[test]
++    fn every_label_stays_inside_its_cap() {
++        for label in ["I", "F", "ESC", "ENTER", "SHIFT", "SPACE", "BKSP", "<", "^"] {
++            let hw = DISC * 2.0;
++            let hh = DISC * 16.0 / 9.0;
++            let cap = Cap {
++                rect: [0.9, LINE, hw, hh],
++                disc_record: 0,
++                disc_colour: [255; 4],
++                label_record: 1,
++                label_colour: [0, 0, 0, 255],
++                disc: placement(DISC, 0.9, LINE),
++                letter: placement(DISC, 0.9, LINE),
++                label: label_bytes(label),
++            };
++            let mut vertices = Vec::new();
++            cap.label_triangles(&mut vertices);
++            assert!(!vertices.is_empty(), "{label} has a shape");
++            for v in &vertices {
++                let (x, y) = cap.letter.place(v.at);
++                assert!(x.is_finite() && y.is_finite());
++                assert!(
++                    (x - 0.9).abs() <= hw + 1e-6,
++                    "{label} fits across: {x} is off the cap"
++                );
++                assert!(
++                    (y - LINE).abs() <= hh + 1e-6,
++                    "{label} fits up: {y} is off the cap"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn the_glyph_table_reads_its_lines() {
++        assert_eq!(
++            glyph_line("0123456789abcdef = Y"),
++            Ok((0x0123_4567_89ab_cdef, Pad::Y))
++        );
++        assert_eq!(glyph_line("0xdeadbeef00 RT"), Ok((0xdead_beef00, Pad::Rt)));
++        assert!(glyph_line("not a hash").is_err());
++        assert!(glyph_line("0123456789abcdef = Nope").is_err());
++    }
++
++    #[test]
++    fn a_label_is_as_wide_as_its_word() {
++        let one = cap_width("F", 1.0);
++        let many = cap_width("ENTER", 1.0);
++        assert!(many > one * 2.0, "{many} vs {one}");
++        assert!(cap_width("<", 1.0) > 0.0);
++    }
++}
+diff --git a/crates/victory-gpu/src/keymap.rs b/crates/victory-gpu/src/keymap.rs
+new file mode 100644
+index 0000000..0c6c6cc
+--- /dev/null
++++ b/crates/victory-gpu/src/keymap.rs
+@@ -0,0 +1,656 @@
++//! One table of what the pad's inputs are on the keyboard and mouse, for the
++//! input layer that delivers them (`victory_hle`'s GameInput stand-in) and for
++//! the prompts that show them (`crate::keycaps`). Both read [`map`], so a
++//! rebind changes what the game receives and what the prompt says, and the
++//! two cannot disagree.
++//!
++//! The default is the GTA V PC-style table (`GTA_BUTTONS` in
++//! `victory-hle`'s `gameinput.rs`, which the keyboard stand-in has used since
++//! rdna 0018-0020): `Enter` confirms as the pad's A does, `Space` jumps as X,
++//! `Shift` sprints, `R` reloads, and so on. `VICTORY_KEYMAP=<file>` replaces
++//! it: one line per pad input, `PAD = KEY[, KEY...]`, the first key the one a
++//! prompt shows. `#` starts a comment.
++//!
++//! ```text
++//! A = Enter, LShift, RShift
++//! X = Space
++//! LT = MouseRight
++//! LeftStickUp = W
++//! ```
++
++use std::sync::OnceLock;
++
++/// A pad input a prompt can show (the pad's buttons, triggers, stick presses
++/// and d-pad; the sticks themselves are movement, shown as `WASD` / `Mouse`).
++#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
++pub enum Pad {
++    A,
++    B,
++    X,
++    Y,
++    Lb,
++    Rb,
++    Lt,
++    Rt,
++    L3,
++    R3,
++    Up,
++    Down,
++    Left,
++    Right,
++    View,
++    Menu,
++    LeftStickUp,
++    LeftStickDown,
++    LeftStickLeft,
++    LeftStickRight,
++    RightStick,
++}
++
++impl Pad {
++    /// Every input, in the order a `VICTORY_KEYMAP` file written by
++    /// [`KeyMap::to_text`] lists them.
++    pub const ALL: [Pad; 21] = [
++        Pad::A,
++        Pad::B,
++        Pad::X,
++        Pad::Y,
++        Pad::Lb,
++        Pad::Rb,
++        Pad::Lt,
++        Pad::Rt,
++        Pad::L3,
++        Pad::R3,
++        Pad::Up,
++        Pad::Down,
++        Pad::Left,
++        Pad::Right,
++        Pad::View,
++        Pad::Menu,
++        Pad::LeftStickUp,
++        Pad::LeftStickDown,
++        Pad::LeftStickLeft,
++        Pad::LeftStickRight,
++        Pad::RightStick,
++    ];
++
++    /// The name a map file uses.
++    pub fn name(self) -> &'static str {
++        match self {
++            Pad::A => "A",
++            Pad::B => "B",
++            Pad::X => "X",
++            Pad::Y => "Y",
++            Pad::Lb => "LB",
++            Pad::Rb => "RB",
++            Pad::Lt => "LT",
++            Pad::Rt => "RT",
++            Pad::L3 => "L3",
++            Pad::R3 => "R3",
++            Pad::Up => "Up",
++            Pad::Down => "Down",
++            Pad::Left => "Left",
++            Pad::Right => "Right",
++            Pad::View => "View",
++            Pad::Menu => "Menu",
++            Pad::LeftStickUp => "LeftStickUp",
++            Pad::LeftStickDown => "LeftStickDown",
++            Pad::LeftStickLeft => "LeftStickLeft",
++            Pad::LeftStickRight => "LeftStickRight",
++            Pad::RightStick => "RightStick",
++        }
++    }
++
++    /// The input a map file's name stands for.
++    pub fn parse(name: &str) -> Option<Pad> {
++        let name = name.trim();
++        Pad::ALL
++            .into_iter()
++            .find(|p| p.name().eq_ignore_ascii_case(name))
++    }
++}
++
++/// One key or mouse control a pad input is bound to.
++#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
++pub enum Key {
++    /// A Windows virtual-key code (letters are ASCII, as the title reads
++    /// them; the arrows are 0x25..0x27 and so on).
++    Vk(u8),
++    MouseLeft,
++    MouseRight,
++    MouseMiddle,
++    WheelUp,
++    WheelDown,
++    /// The mouse's movement, which drives the right stick.
++    MouseMove,
++}
++
++impl Key {
++    /// The virtual-key code this key presses, if it is a key.
++    pub fn vk(self) -> Option<u8> {
++        match self {
++            Key::Vk(vk) => Some(vk),
++            _ => None,
++        }
++    }
++
++    /// What a key cap says: a letter or digit as itself, a word for the wide
++    /// keys, an arrow for the arrows, and the mouse's own names.
++    pub fn label(self) -> &'static str {
++        match self {
++            Key::Vk(0x0D) => "ENTER",
++            Key::Vk(0x1B) => "ESC",
++            Key::Vk(0x09) => "TAB",
++            Key::Vk(0x08) => "BKSP",
++            Key::Vk(0x20) => "SPACE",
++            Key::Vk(0xA0 | 0xA1) => "SHIFT",
++            Key::Vk(0xA2 | 0xA3) => "CTRL",
++            Key::Vk(0x14) => "CAPS",
++            Key::Vk(0x25) => "<",
++            Key::Vk(0x26) => "^",
++            Key::Vk(0x27) => ">",
++            Key::Vk(0x28) => "v",
++            Key::Vk(0x71) => "F2",
++            Key::Vk(0x70) => "F1",
++            Key::Vk(0x72) => "F3",
++            Key::Vk(0x73) => "F4",
++            Key::Vk(0xC0) => "`",
++            Key::Vk(0xBA) => ";",
++            Key::Vk(0xBB) => "=",
++            Key::Vk(0xBC) => ",",
++            Key::Vk(0xBD) => "-",
++            Key::Vk(0xBE) => ".",
++            Key::Vk(0xBF) => "/",
++            Key::Vk(0xDB) => "[",
++            Key::Vk(0xDC) => "\\",
++            Key::Vk(0xDD) => "]",
++            Key::Vk(0xDE) => "'",
++            Key::Vk(vk) if vk.is_ascii_uppercase() || vk.is_ascii_digit() => LETTERS[vk as usize],
++            Key::Vk(_) => "?",
++            Key::MouseLeft => "LMB",
++            Key::MouseRight => "RMB",
++            Key::MouseMiddle => "MMB",
++            Key::WheelUp => "WHEEL UP",
++            Key::WheelDown => "WHEEL DN",
++            Key::MouseMove => "MOUSE",
++        }
++    }
++
++    /// Whether the label is a word that needs a wider cap than one letter
++    /// (the caps grow sideways for these).
++    pub fn wide(self) -> bool {
++        matches!(self, Key::Vk(0x0D | 0x1B | 0x09 | 0x08 | 0x20 | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0x14) | Key::MouseLeft | Key::MouseRight | Key::MouseMiddle | Key::WheelUp | Key::WheelDown)
++    }
++
++    /// The name a map file uses. `VK` for any key with no name of its own.
++    pub fn name(self) -> String {
++        match self {
++            Key::Vk(vk) => match KEY_NAMES.iter().find(|(_, code)| *code == vk) {
++                Some((name, _)) => (*name).to_owned(),
++                None => format!("VK{vk:02X}"),
++            },
++            Key::MouseLeft => "MouseLeft".into(),
++            Key::MouseRight => "MouseRight".into(),
++            Key::MouseMiddle => "MouseMiddle".into(),
++            Key::WheelUp => "WheelUp".into(),
++            Key::WheelDown => "WheelDown".into(),
++            Key::MouseMove => "MouseMove".into(),
++        }
++    }
++
++    /// The key a map file's name stands for (its label works too).
++    pub fn parse(name: &str) -> Option<Key> {
++        let name = name.trim();
++        if let Some((_, vk)) = KEY_NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
++            return Some(Key::Vk(*vk));
++        }
++        let upper = name.to_ascii_uppercase();
++        match upper.as_str() {
++            "MOUSELEFT" | "LMB" => return Some(Key::MouseLeft),
++            "MOUSERIGHT" | "RMB" => return Some(Key::MouseRight),
++            "MOUSEMIDDLE" | "MMB" => return Some(Key::MouseMiddle),
++            "WHEELUP" => return Some(Key::WheelUp),
++            "WHEELDOWN" => return Some(Key::WheelDown),
++            "MOUSEMOVE" | "MOUSE" => return Some(Key::MouseMove),
++            _ => {}
++        }
++        if let Some(rest) = upper.strip_prefix("VK")
++            && let Ok(vk) = u8::from_str_radix(rest, 16)
++        {
++            return Some(Key::Vk(vk));
++        }
++        if name.chars().count() == 1
++            && let Some(c) = name.chars().next()
++            && c.is_ascii_alphanumeric()
++        {
++            return Some(Key::Vk(c.to_ascii_uppercase() as u8));
++        }
++        None
++    }
++}
++
++/// The letters and digits, indexed by virtual-key code.
++static LETTERS: [&str; 128] = {
++    const EMPTY: &str = "?";
++    let mut out = [EMPTY; 128];
++    let mut i = 0;
++    while i < 10 {
++        out[b'0' as usize + i] = DIGITS[i];
++        i += 1;
++    }
++    let mut i = 0;
++    while i < 26 {
++        out[b'A' as usize + i] = ALPHABET[i];
++        i += 1;
++    }
++    out
++};
++const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
++const ALPHABET: [&str; 26] = [
++    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
++    "T", "U", "V", "W", "X", "Y", "Z",
++];
++
++/// The names a map file knows, with their virtual-key codes.
++const KEY_NAMES: [(&str, u8); 43] = [
++    ("Enter", 0x0D),
++    ("Esc", 0x1B),
++    ("Escape", 0x1B),
++    ("Tab", 0x09),
++    ("Backspace", 0x08),
++    ("Bksp", 0x08),
++    ("Space", 0x20),
++    ("LShift", 0xA0),
++    ("RShift", 0xA1),
++    ("Shift", 0xA0),
++    ("LCtrl", 0xA2),
++    ("RCtrl", 0xA3),
++    ("Ctrl", 0xA2),
++    ("CapsLock", 0x14),
++    ("Caps", 0x14),
++    ("Up", 0x26),
++    ("Down", 0x28),
++    ("Left", 0x25),
++    ("Right", 0x27),
++    ("F1", 0x70),
++    ("F2", 0x71),
++    ("F3", 0x72),
++    ("F4", 0x73),
++    ("F5", 0x74),
++    ("F6", 0x75),
++    ("F7", 0x76),
++    ("F8", 0x77),
++    ("F9", 0x78),
++    ("F10", 0x79),
++    ("F11", 0x7A),
++    ("F12", 0x7B),
++    ("Backtick", 0xC0),
++    ("Tilde", 0xC0),
++    ("Semicolon", 0xBA),
++    ("Equals", 0xBB),
++    ("Comma", 0xBC),
++    ("Minus", 0xBD),
++    ("Period", 0xBE),
++    ("Slash", 0xBF),
++    ("LBracket", 0xDB),
++    ("Backslash", 0xDC),
++    ("RBracket", 0xDD),
++    ("Quote", 0xDE),
++];
++
++/// The pad inputs and the keys they answer to.
++#[derive(Clone, Debug, Default)]
++pub struct KeyMap {
++    rows: Vec<(Pad, Vec<Key>)>,
++}
++
++impl KeyMap {
++    /// The default: the GTA V PC-style table.
++    pub fn default_map() -> KeyMap {
++        let rows = vec![
++            (Pad::A, vec![Key::Vk(0x0D), Key::Vk(0xA0), Key::Vk(0xA1)]),
++            (Pad::B, vec![Key::Vk(b'R'), Key::Vk(0x08)]),
++            (Pad::X, vec![Key::Vk(0x20), Key::Vk(b'X')]),
++            (Pad::Y, vec![Key::Vk(b'F')]),
++            (Pad::Lb, vec![Key::Vk(0x09)]),
++            (Pad::Rb, vec![Key::Vk(b'Q')]),
++            (Pad::Lt, vec![Key::MouseRight]),
++            (Pad::Rt, vec![Key::MouseLeft]),
++            (Pad::L3, vec![Key::Vk(0xA2), Key::Vk(0xA3)]),
++            (Pad::R3, vec![Key::Vk(b'C'), Key::Vk(0x14), Key::Vk(b'H'), Key::MouseMiddle]),
++            (Pad::Up, vec![Key::Vk(0x26), Key::Vk(b'M')]),
++            (Pad::Down, vec![Key::Vk(0x28), Key::Vk(b'Z')]),
++            (Pad::Left, vec![Key::Vk(0x25), Key::Vk(b'G')]),
++            (Pad::Right, vec![Key::Vk(0x27), Key::Vk(b'E')]),
++            (Pad::View, vec![Key::Vk(b'V')]),
++            (Pad::Menu, vec![Key::Vk(0x1B), Key::Vk(b'P')]),
++            (Pad::LeftStickUp, vec![Key::Vk(b'W')]),
++            (Pad::LeftStickDown, vec![Key::Vk(b'S')]),
++            (Pad::LeftStickLeft, vec![Key::Vk(b'A')]),
++            (Pad::LeftStickRight, vec![Key::Vk(b'D')]),
++            (Pad::RightStick, vec![Key::MouseMove]),
++        ];
++        KeyMap { rows }
++    }
++
++    /// The keys of one input, its primary first.
++    pub fn keys(&self, pad: Pad) -> &[Key] {
++        self.rows
++            .iter()
++            .find(|(p, _)| *p == pad)
++            .map_or(&[], |(_, k)| k.as_slice())
++    }
++
++    /// The key a prompt shows for one input: the first bound, if any.
++    pub fn primary(&self, pad: Pad) -> Option<Key> {
++        self.keys(pad).first().copied()
++    }
++
++    /// A map from a file's text. Every line is `PAD = KEY[, KEY...]`; a pad
++    /// input a file leaves out keeps its default keys, so a file only has to
++    /// name what it rebinds. Names are those of [`Pad::name`] and
++    /// [`Key::name`] (also the key's own label, like `Shift` or `LMB`).
++    pub fn parse(text: &str) -> Result<KeyMap, String> {
++        let mut map = KeyMap::default_map();
++        for (number, line) in text.lines().enumerate() {
++            let line = line.split('#').next().unwrap_or("").trim();
++            if line.is_empty() {
++                continue;
++            }
++            let Some((pad, keys)) = line.split_once('=') else {
++                return Err(format!("line {}: no '=': {line}", number + 1));
++            };
++            let Some(pad) = Pad::parse(pad) else {
++                return Err(format!("line {}: no pad input named {:?}", number + 1, pad.trim()));
++            };
++            let mut bound = Vec::new();
++            for name in keys.split(',') {
++                if name.trim().is_empty() {
++                    continue;
++                }
++                let Some(key) = Key::parse(name) else {
++                    return Err(format!("line {}: no key named {:?}", number + 1, name.trim()));
++                };
++                bound.push(key);
++            }
++            if bound.is_empty() {
++                return Err(format!("line {}: {} has no keys", number + 1, pad.name()));
++            }
++            match map.rows.iter_mut().find(|(p, _)| *p == pad) {
++                Some(row) => row.1 = bound,
++                None => map.rows.push((pad, bound)),
++            }
++        }
++        Ok(map)
++    }
++
++    /// The map as text, in the file's own form (what
++    /// [`KeyMap::parse`] reads back).
++    pub fn to_text(&self) -> String {
++        let mut out = String::from(
++            "# VICTORY_KEYMAP: the pad's inputs on the keyboard and mouse.\n\
++             # One line per pad input; the first key is the one a prompt shows.\n",
++        );
++        for pad in Pad::ALL {
++            let keys = self.keys(pad);
++            if keys.is_empty() {
++                continue;
++            }
++            out.push_str(pad.name());
++            out.push_str(" = ");
++            let names: Vec<String> = keys.iter().map(|k| k.name()).collect();
++            out.push_str(&names.join(", "));
++            out.push('\n');
++        }
++        out
++    }
++
++    /// Whether a virtual key is bound to `pad`.
++    pub fn bound(&self, pad: Pad, vk: u8) -> bool {
++        self.keys(pad).iter().any(|k| k.vk() == Some(vk))
++    }
++
++    /// Whether a mouse control is bound to `pad`.
++    pub fn bound_mouse(&self, pad: Pad, key: Key) -> bool {
++        self.keys(pad).contains(&key)
++    }
++}
++
++/// The last device the player used, for the prompts: a PC game shows the
++/// keyboard's own keys while the keyboard and mouse are in use and the pad's
++/// buttons when the pad is, switching on the last input.
++mod last {
++    use std::sync::atomic::{AtomicU8, Ordering};
++
++    /// 0: nothing yet, 1: keyboard or mouse, 2: pad.
++    static LAST: AtomicU8 = AtomicU8::new(0);
++
++    pub(super) fn saw(device: u8) {
++        LAST.store(device, Ordering::Relaxed);
++    }
++
++    pub(super) fn pc() -> bool {
++        LAST.load(Ordering::Relaxed) != 2
++    }
++}
++
++/// The keyboard or the mouse was used: the prompts show their keys.
++pub fn saw_pc() {
++    last::saw(1);
++}
++
++/// A pad was used: the prompts show the pad's own buttons.
++pub fn saw_pad() {
++    last::saw(2);
++}
++
++/// Whether the last input was the keyboard or the mouse (true until a pad is
++/// used).
++pub fn pc_last() -> bool {
++    last::pc()
++}
++
++/// The map in force: `VICTORY_KEYMAP`'s file if it names one and reads, else
++/// the default. A file that does not read is reported once and the default
++/// is used, so a typo cannot leave the player with no controls.
++pub fn map() -> &'static KeyMap {
++    static MAP: OnceLock<KeyMap> = OnceLock::new();
++    MAP.get_or_init(|| {
++        let Some(path) = std::env::var_os("VICTORY_KEYMAP").filter(|p| !p.is_empty()) else {
++            return KeyMap::default_map();
++        };
++        match std::fs::read_to_string(&path) {
++            Ok(text) => match KeyMap::parse(&text) {
++                Ok(map) => {
++                    tracing::info!(path = %std::path::Path::new(&path).display(), "keyboard and mouse map");
++                    map
++                }
++                Err(e) => {
++                    tracing::warn!(
++                        path = %std::path::Path::new(&path).display(),
++                        error = %e,
++                        "VICTORY_KEYMAP does not read; the default keys are used"
++                    );
++                    KeyMap::default_map()
++                }
++            },
++            Err(e) => {
++                tracing::warn!(
++                    path = %std::path::Path::new(&path).display(),
++                    error = %e,
++                    "VICTORY_KEYMAP does not read; the default keys are used"
++                );
++                KeyMap::default_map()
++            }
++        }
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_default_map_is_the_gta_table() {
++        // The pairs `GTA_BUTTONS` has (button bits as `gameinput` names them).
++        const MENU: u32 = 0x1;
++        const VIEW: u32 = 0x2;
++        const A: u32 = 0x4;
++        const B: u32 = 0x8;
++        const X: u32 = 0x10;
++        const Y: u32 = 0x20;
++        const UP: u32 = 0x40;
++        const DOWN: u32 = 0x80;
++        const LEFT: u32 = 0x100;
++        const RIGHT: u32 = 0x200;
++        const LB: u32 = 0x400;
++        const RB: u32 = 0x800;
++        const L3: u32 = 0x1000;
++        const R3: u32 = 0x2000;
++        let bits = |pad| match pad {
++            Pad::A => A,
++            Pad::B => B,
++            Pad::X => X,
++            Pad::Y => Y,
++            Pad::Up => UP,
++            Pad::Down => DOWN,
++            Pad::Left => LEFT,
++            Pad::Right => RIGHT,
++            Pad::Lb => LB,
++            Pad::Rb => RB,
++            Pad::L3 => L3,
++            Pad::R3 => R3,
++            Pad::View => VIEW,
++            Pad::Menu => MENU,
++            _ => 0,
++        };
++        let map = KeyMap::default_map();
++        for (vk, bit) in [
++            (0x1B, MENU),
++            (b'P', MENU),
++            (b'V', VIEW),
++            (0xA0, A),
++            (0xA1, A),
++            (0x0D, A),
++            (0x20, X),
++            (b'X', X),
++            (b'R', B),
++            (0x08, B),
++            (b'F', Y),
++            (0x09, LB),
++            (b'Q', RB),
++            (0xA2, L3),
++            (0xA3, L3),
++            (b'C', R3),
++            (0x14, R3),
++            (b'H', R3),
++            (b'E', RIGHT),
++            (0x27, RIGHT),
++            (0x26, UP),
++            (b'M', UP),
++            (0x28, DOWN),
++            (b'Z', DOWN),
++            (0x25, LEFT),
++            (b'G', LEFT),
++        ] {
++            let found = Pad::ALL
++                .into_iter()
++                .filter(|&p| bits(p) == bit)
++                .any(|p| map.bound(p, vk));
++            assert!(found, "0x{vk:02x} is bound to no input of bit {bit:#x}");
++        }
++        // And no key of the table is left out of the map.
++        for (vk, bit) in [
++            (0x1B, MENU), (b'P', MENU), (b'V', VIEW), (0xA0, A), (0xA1, A), (0x0D, A),
++            (0x20, X), (b'X', X), (b'R', B), (0x08, B), (b'F', Y), (0x09, LB), (b'Q', RB),
++            (0xA2, L3), (0xA3, L3), (b'C', R3), (0x14, R3), (b'H', R3), (b'E', RIGHT),
++            (0x27, RIGHT), (0x26, UP), (b'M', UP), (0x28, DOWN), (b'Z', DOWN), (0x25, LEFT),
++            (b'G', LEFT),
++        ] {
++            let mapped = Pad::ALL
++                .into_iter()
++                .filter(|&p| map.bound(p, vk))
++                .map(bits)
++                .fold(0, |all, b| all | b);
++            assert_eq!(mapped, bit, "0x{vk:02x} maps to {mapped:#x}, not {bit:#x}");
++        }
++    }
++
++    #[test]
++    fn the_sticks_and_triggers_are_bound() {
++        let map = KeyMap::default_map();
++        assert_eq!(map.primary(Pad::Lt), Some(Key::MouseRight));
++        assert_eq!(map.primary(Pad::Rt), Some(Key::MouseLeft));
++        assert_eq!(map.primary(Pad::RightStick), Some(Key::MouseMove));
++        for pad in [
++            Pad::LeftStickUp,
++            Pad::LeftStickDown,
++            Pad::LeftStickLeft,
++            Pad::LeftStickRight,
++        ] {
++            assert!(map.primary(pad).is_some(), "{pad:?} has no key");
++        }
++    }
++
++    #[test]
++    fn every_input_has_a_label_that_fits_a_cap() {
++        let map = KeyMap::default_map();
++        for pad in Pad::ALL {
++            let Some(key) = map.primary(pad) else { continue };
++            let label = key.label();
++            assert!(!label.is_empty(), "{pad:?}");
++            assert!(label.chars().count() <= 7, "{pad:?}: {label}");
++        }
++    }
++
++    #[test]
++    fn a_file_rebinds_and_leaves_the_rest() {
++        let map = KeyMap::parse(
++            "# my keys\n\
++             A = Space, E\n\
++             LT = MouseMiddle\n\
++             LeftStickUp = I\n",
++        )
++        .unwrap();
++        assert_eq!(map.keys(Pad::A), &[Key::Vk(0x20), Key::Vk(b'E')]);
++        assert_eq!(map.primary(Pad::Lt), Some(Key::MouseMiddle));
++        assert_eq!(map.primary(Pad::LeftStickUp), Some(Key::Vk(b'I')));
++        // Not named: the default.
++        assert_eq!(map.primary(Pad::B), Some(Key::Vk(b'R')));
++        // And the input layer's bits follow it.
++        assert!(!map.bound(Pad::A, 0x0D));
++        assert!(map.bound(Pad::A, 0x20));
++    }
++
++    #[test]
++    fn text_round_trips() {
++        let map = KeyMap::default_map();
++        let again = KeyMap::parse(&map.to_text()).unwrap();
++        for pad in Pad::ALL {
++            assert_eq!(map.keys(pad), again.keys(pad), "{pad:?}");
++        }
++    }
++
++    #[test]
++    fn a_bad_file_says_where() {
++        assert!(KeyMap::parse("A Space\n").unwrap_err().contains("no '='"));
++        assert!(KeyMap::parse("Z = Space\n").unwrap_err().contains("no pad input"));
++        assert!(KeyMap::parse("A = Nonsense\n").unwrap_err().contains("no key"));
++        assert!(KeyMap::parse("A =\n").unwrap_err().contains("no keys"));
++    }
++
++    #[test]
++    fn labels_are_the_keys_players_read() {
++        assert_eq!(Key::Vk(0x0D).label(), "ENTER");
++        assert_eq!(Key::Vk(0x20).label(), "SPACE");
++        assert_eq!(Key::Vk(0xA0).label(), "SHIFT");
++        assert_eq!(Key::Vk(0x26).label(), "^");
++        assert_eq!(Key::MouseLeft.label(), "LMB");
++        assert_eq!(Key::parse("LMB"), Some(Key::MouseLeft));
++        assert_eq!(Key::parse("Shift"), Some(Key::Vk(0xA0)));
++        assert_eq!(Key::parse("q"), Some(Key::Vk(b'Q')));
++        assert_eq!(Key::parse("VK71"), Some(Key::Vk(0x71)));
++        assert!(Key::Vk(0x20).wide());
++        assert!(!Key::Vk(b'A').wide());
++    }
++}
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 64fa054..b5d9b2b 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -22,6 +22,8 @@ mod lightprobe;
+ #[cfg(windows)]
+ mod texlate;
+ #[cfg(windows)]
++mod keycaps;
++#[cfg(windows)]
+ mod pcglyphs;
+ #[cfg(feature = "diagnostics")]
+ mod uidump;
+@@ -32,6 +34,7 @@ mod capture;
+ #[cfg(windows)]
+ mod compose;
+ pub mod console;
++pub mod keymap;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod copystat;
+ #[cfg(all(windows, feature = "diagnostics"))]
+diff --git a/crates/victory-gpu/src/uidump.rs b/crates/victory-gpu/src/uidump.rs
+index 65c4b17..83ba625 100644
+--- a/crates/victory-gpu/src/uidump.rs
++++ b/crates/victory-gpu/src/uidump.rs
+@@ -146,11 +146,21 @@ pub(crate) fn vertices(text: &mut String, label: &str, address: u64, count: u32,
+     }
+ }
+ 
++/// Whether every draw's whole picture of its state is written as well: its
++/// input layout, its vertex and index buffers, every root argument, and the
++/// constant buffers its shaders pick from the view heap by descriptor index
++/// (the prompt glyphs' records are one of those). `VICTORY_UI_FULL=1`; the
++/// tables are large, so it is off unless asked for.
++pub(crate) fn full() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_UI_FULL").is_some_and(|v| v == "1"))
++}
++
+ /// Title memory at `address` as hex words (four bytes each, twelve a line)
+ /// and, if `floats`, the same words as f32 (four a line).
+ pub(crate) fn words(text: &mut String, label: &str, address: u64, len: usize, floats: bool) {
+     use std::fmt::Write;
+-    let take = len.min(BYTES) & !3;
++    let take = len.min(if full() { 1 << 16 } else { BYTES }) & !3;
+     if address == 0 || take == 0 {
+         let _ = writeln!(text, "{label}: none");
+         return;
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+index f968755..ccc374e 100644
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
+ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
+ use super::xgameruntime::{HRESULT, S_OK};
+ use crate::{HleExport, HleModule};
++use victory_gpu::keymap::{self, Key, Pad};
+ 
+ mod dualsense;
+ 
+@@ -83,37 +84,28 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
+ ];
+ 
+ /// Opt-in GTA V PC-style keyboard bindings for the stand-in gamepad
+-/// (`VICTORY_KBM_GTA=1`). Left stick stays W/A/S/D; right stick is driven by
+-/// mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
+-/// triggers come from LMB (RT) and RMB (LT). `Host::keys()` reports specific
++/// (`VICTORY_KBM_GTA=1`): the pad input and the button bit its keys press.
++/// The keys themselves are `victory_gpu::keymap`'s table (the GTA V PC-style
++/// default, or `VICTORY_KEYMAP`'s file), which is also what the prompts show,
++/// so a rebind changes both. Left stick stays W/A/S/D; right stick is driven
++/// by mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
++/// triggers come from RMB (LT) and LMB (RT). `Host::keys()` reports specific
+ /// left/right modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
+-const GTA_BUTTONS: [(u8, u32); 26] = [
+-    (0x1B, MENU),           // Esc (also unlocks mouse look)
+-    (b'P', MENU),           // Pause / Map
+-    (b'V', VIEW),           // Change camera perspective
+-    (0xA0, A),              // Left Shift: Sprint
+-    (0xA1, A),              // Right Shift: Sprint
+-    (0x0D, A),              // Enter: Confirm (menus)
+-    (0x20, X),              // Space: Jump / Climb / Vault
+-    (b'X', X),              // X fallback
+-    (b'R', B),              // Reload / Melee
+-    (0x08, B),              // Backspace: Back / Cancel (menus)
+-    (b'F', Y),              // Enter / Exit vehicle
+-    (0x09, LEFT_SHOULDER),  // Tab: Weapon wheel (LB)
+-    (b'Q', RIGHT_SHOULDER), // Q: Take cover / Handbrake (RB)
+-    (0xA2, LEFT_STICK),     // Left Ctrl: Crouch / Stealth / Horn (L3)
+-    (0xA3, LEFT_STICK),     // Right Ctrl: Crouch / Stealth / Horn (L3)
+-    (b'C', RIGHT_STICK),    // C: Look behind / Special (R3)
+-    (0x14, RIGHT_STICK),    // Caps Lock: Special (R3)
+-    (b'H', RIGHT_STICK),    // H fallback (R3)
+-    (b'E', RIGHT),          // E: Interact / Talk (D-pad Right)
+-    (0x27, RIGHT),          // Right arrow (D-pad Right)
+-    (0x26, UP),             // Up arrow: Phone (D-pad Up)
+-    (b'M', UP),             // M: Phone / Menu (D-pad Up)
+-    (0x28, DOWN),           // Down arrow: Character wheel / Minimap (D-pad Down)
+-    (b'Z', DOWN),           // Z: Expand minimap / Character wheel (D-pad Down)
+-    (0x25, LEFT),           // Left arrow (D-pad Left)
+-    (b'G', LEFT),           // G: Throw / Context left (D-pad Left)
++const GTA_BUTTONS: [(Pad, u32); 14] = [
++    (Pad::A, A),              // Enter: Confirm (menus); Shift: Sprint
++    (Pad::B, B),              // R: Reload / Melee; Backspace: Back
++    (Pad::X, X),              // Space: Jump / Climb / Vault
++    (Pad::Y, Y),              // F: Enter / Exit vehicle
++    (Pad::Lb, LEFT_SHOULDER), // Tab: Weapon wheel
++    (Pad::Rb, RIGHT_SHOULDER),// Q: Take cover / Handbrake
++    (Pad::L3, LEFT_STICK),    // Left Ctrl: Crouch / Stealth / Horn
++    (Pad::R3, RIGHT_STICK),   // C: Look behind / Special
++    (Pad::Up, UP),            // Up arrow / M: Phone / Menu
++    (Pad::Down, DOWN),        // Down arrow / Z: Character wheel / Minimap
++    (Pad::Left, LEFT),        // Left arrow / G: Throw / Context left
++    (Pad::Right, RIGHT),      // Right arrow / E: Interact / Talk
++    (Pad::View, VIEW),        // V: Change camera perspective
++    (Pad::Menu, MENU),        // Esc / P: Pause / Map
+ ];
+ 
+ /// Whether GTA mouse-look lock (`~` / `F2`) is currently active; read by
+@@ -312,18 +304,43 @@ fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
+             0.0
+         }
+     };
+-    let table: &[(u8, u32)] = if gta { &GTA_BUTTONS } else { &FALLBACK_BUTTONS };
++    if !gta {
++        return PadState {
++            buttons: FALLBACK_BUTTONS
++                .iter()
++                .filter(|(vk, _)| on(*vk) != 0.0)
++                .fold(0, |all, (_, bit)| all | bit),
++            left_trigger: on(b'Z'),
++            right_trigger: on(b'C'),
++            left_x: on(b'D') - on(b'A'),
++            left_y: on(b'W') - on(b'S'),
++            right_x: on(b'L') - on(b'J'),
++            right_y: on(b'I') - on(b'K'),
++        };
++    }
++    let map = keymap::map();
++    let pressed = |pad: Pad| {
++        map.keys(pad)
++            .iter()
++            .any(|key| key.vk().is_some_and(|vk| on(vk) != 0.0))
++    };
++    // The keyboard has no triggers of its own (the mouse's are in
++    // `mouse_pad`), and its sticks are the map's movement keys.
++    let axis = |positive: Pad, negative: Pad| {
++        let value = |pad| f32::from(pressed(pad));
++        value(positive) - value(negative)
++    };
+     PadState {
+-        buttons: table
++        buttons: GTA_BUTTONS
+             .iter()
+-            .filter(|(vk, _)| on(*vk) != 0.0)
++            .filter(|(pad, _)| pressed(*pad))
+             .fold(0, |all, (_, bit)| all | bit),
+-        left_trigger: if gta { 0.0 } else { on(b'Z') },
+-        right_trigger: if gta { 0.0 } else { on(b'C') },
+-        left_x: on(b'D') - on(b'A'),
+-        left_y: on(b'W') - on(b'S'),
++        left_x: axis(Pad::LeftStickRight, Pad::LeftStickLeft),
++        left_y: axis(Pad::LeftStickUp, Pad::LeftStickDown),
++        // The right stick is the mouse's; I/J/K/L stay as a fallback.
+         right_x: on(b'L') - on(b'J'),
+         right_y: on(b'I') - on(b'K'),
++        ..Default::default()
+     }
+ }
+ 
+@@ -1506,6 +1523,17 @@ mod host {
+                     }
+                 }
+             }
++            // A pad in use: the prompts go back to its own buttons.
++            if pad.buttons != 0
++                || pad.left_trigger > 0.2
++                || pad.right_trigger > 0.2
++                || pad.left_x.abs() > 0.2
++                || pad.left_y.abs() > 0.2
++                || pad.right_x.abs() > 0.2
++                || pad.right_y.abs() > 0.2
++            {
++                victory_gpu::keymap::saw_pad();
++            }
+             Some(pad)
+         }
+ 
+@@ -1524,6 +1552,9 @@ mod host {
+                     .collect();
+                 down.extend(held);
+             }
++            if !down.is_empty() {
++                victory_gpu::keymap::saw_pc();
++            }
+             down.into_iter()
+                 .map(|vk| KeyState {
+                     // SAFETY: plain query.
+@@ -1669,19 +1700,37 @@ mod host {
+                 [lmb_now && !self.swallow_lmb, key_down(0x02), key_down(0x04)],
+                 self.mouse_locked || in_client,
+             );
++            if lmb || rmb || mmb || right_x != 0.0 || right_y != 0.0 {
++                victory_gpu::keymap::saw_pc();
++            }
+             let mut pad = PadState {
+                 right_x,
+                 right_y,
+                 ..Default::default()
+             };
+-            if lmb {
+-                pad.right_trigger = 1.0; // LMB: Shoot / Attack / Gas (RT)
+-            }
+-            if rmb {
+-                pad.left_trigger = 1.0; // RMB: Aim / Brake-Reverse (LT)
+-            }
+-            if mmb {
+-                pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
++            // The mouse's buttons press whatever the map binds them to (the
++            // default: LMB = RT, RMB = LT, MMB = R3), so a `VICTORY_KEYMAP`
++            // file moves them like any other key.
++            let map = keymap::map();
++            for (key, down) in [
++                (Key::MouseLeft, lmb),
++                (Key::MouseRight, rmb),
++                (Key::MouseMiddle, mmb),
++            ] {
++                if !down {
++                    continue;
++                }
++                for (which, bit) in GTA_BUTTONS {
++                    if map.bound_mouse(which, key) {
++                        pad.buttons |= bit;
++                    }
++                }
++                if map.bound_mouse(Pad::Lt, key) {
++                    pad.left_trigger = 1.0;
++                }
++                if map.bound_mouse(Pad::Rt, key) {
++                    pad.right_trigger = 1.0;
++                }
+             }
+             pad
+         }
+@@ -1846,6 +1895,41 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn the_pad_presses_what_the_key_map_says() {
++        // The stand-in pad is built from `victory_gpu::keymap`'s table, which
++        // is also what the prompts show: one key of every input, pressed
++        // alone, must press that input and no other.
++        let map = victory_gpu::keymap::map();
++        for (pad, bit) in GTA_BUTTONS {
++            let Some(vk) = map.keys(pad).iter().find_map(|k| k.vk()) else {
++                continue;
++            };
++            let state = fallback_for(&[key(vk)], true);
++            assert_eq!(
++                state.buttons & bit,
++                bit,
++                "{} on 0x{vk:02x} presses no {bit:#x}",
++                pad.name()
++            );
++            let bound: u32 = GTA_BUTTONS
++                .iter()
++                .filter(|(p, _)| map.keys(*p).iter().any(|k| k.vk() == Some(vk)))
++                .fold(0, |all, (_, b)| all | b);
++            assert_eq!(
++                state.buttons & !bound,
++                0,
++                "0x{vk:02x} also presses {:#x}",
++                state.buttons & !bound
++            );
++        }
++        // The sticks are the map's too.
++        let up = map.primary(Pad::LeftStickUp).and_then(|k| k.vk()).unwrap();
++        assert_eq!(fallback_for(&[key(up)], true).left_y, 1.0);
++        let left = map.primary(Pad::LeftStickLeft).and_then(|k| k.vk()).unwrap();
++        assert_eq!(fallback_for(&[key(left)], true).left_x, -1.0);
++    }
++
+     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+         fake_with(false)
+     }
+-- 
+2.56.0.windows.2
+
