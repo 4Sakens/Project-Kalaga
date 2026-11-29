@@ -273,6 +273,130 @@ Running the frame below 10 fps of CPU work (the snapshots) does not move the
 frame until the card's work is cut: the two sides are already within 15 % of
 each other.
 
+## Cheaper GPU work: the programs, the translation, the second queue (2026-11-29)
+
+The same preset, save, scene and timing log as the section above
+(`logs/victory-20261128-192620.log`), asking a different question: can the
+work itself be made cheaper? Two places were looked at — the translated
+programs' own cost (A) and the graphics/compute overlap the console gets (B).
+
+### A. Which programs the card spends its time on
+
+A timing run's blocks are a second each: the sums by kind, then the forty
+heaviest commands. The keys already name the programs (`[mesh <hash>, pixel
+<hash>]`), so summing the blocks that reached the world (100 ms or more
+commanded a frame) and dividing by their number ranks programs by the card's
+time. `scripts/gpucost.py` does that; the log's 38 world blocks give:
+
+| ms a frame | commands a frame | ms each | program |
+|---|---|---|---|
+| 13.14 | 77.4 | 0.17 | `alias copy` |
+| 4.08 | 0.6 | 6.8 | `indirect [compute 8bbcbda6008eaa37]` |
+| 2.53 | 1.0 | 2.5 | `dispatch [compute 34fb51b8a0312e82]` |
+| 2.10 | 0.7 | 3.0 | `dispatch [compute 5cf00dc39042edaf]` |
+| 1.94 | 9.9 | 0.20 | `indirect [mesh fd08d25a8c755b78, pixel 11f05e25425baf60]` |
+| 1.69 | 0.3 | 5.6 | `indirect [compute 6697dff15287e544]` |
+| 1.68 | 1.0 | 1.7 | `dispatch [compute df11dcd012cd7382]` |
+| 1.47 | 27.7 | 0.05 | `indirect [mesh ef5409053e14aa82, pixel 94d281151ca58b4f]` |
+| 1.42 | 20.5 | 0.07 | `indirect [mesh adc5c689b0552cc2, pixel 64ea0f3428db6a24]` |
+| 1.42 | 125.2 | 0.01 | `indirect [mesh 9f1f95875944d82a, pixel f710ed8f1038035e]` |
+| 1.36 | 72.9 | 0.02 | `indirect [mesh db875f50a166bd91]` |
+| 1.23 | 0.5 | 2.5 | `dispatch [compute 0a5ecfee6b79e13b]` |
+
+The heaviest single *programs* are two compute dispatches and two
+mesh/pixel pairs, each between 1.7 and 6.8 ms a command — but the sums are
+dominated by commands issued tens or hundreds of times a frame at 10–200 µs
+each. The list is one long tail, which is why no single shader rewrite can
+take a large bite: the biggest program is 4 of the card's 113 ms.
+
+### A2. The translation is not where the time is
+
+The eight heaviest programs above, translated offline (`victory translate
+<container>`, the console containers dumped by `VICTORY_SHADER_SAVE`):
+
+| program | IR instructions | vector ops | NaN/lane guarded | branches per lane |
+|---|---|---|---|---|
+| `8bbcbda` compute | 2,959 | 2,325 | 64 (2.8 %) | 63 |
+| `34fb51b8` compute | 1,319 | 1,106 | 40 (3.6 %) | 38 |
+| `df11dcd0` compute | 1,183 | 1,038 | 9 (0.9 %) | 14 |
+| `fd08d25a` mesh | 899 | 644 | 6 (0.9 %) | 6 |
+| `adc5c689` mesh | 5,276 | 4,137 | 83 (2.0 %) | 40 |
+| `11f05e25` pixel | 6,552 | 5,703 | 218 (3.8 %) | 70 |
+| `64ea0f34` pixel | 628 | 486 | 6 (1.2 %) | 4 |
+
+The guards cost 1–4 % of a program's vector work, and the IR stays within
+1.1–1.4 console instructions per instruction (the two mesh programs, with
+their vertex fetch setup, are at the top of that range). `VICTORY_NAN_GUARD`
+and the lane-mask bookkeeping are therefore not where 30–50 % could be won:
+an instruction is not what the card is waiting on.
+
+The one lever of that size in the translation is **occupancy**: what the
+programs declare about their wave. Every one of the 1,083 compute programs
+dumped from the scene comes from a console wave64 program, and 574 of them
+have a thread group of exactly 32 threads. On the console a wave holds that
+group alone. On the host, unless the translator declares a size, the driver
+may put the group in a wave of 64 and leave half of it idle.
+
+### A3. Declaring waves of 32: measured, slower, not taken
+
+The one translation change that follows from A2 (`declared_wave` in
+`crates/victory-shader/src/emit/lower.rs`, behind `VICTORY_WAVE_SMALL=1`)
+declares `WaveSize(32)` for a console wave64 compute program whose thread
+group is exactly 32 threads and that reads no other lane's value — 574 of the
+scene's 1,083 compute programs, `8bbcbda` (the frame's heaviest single
+program) among them.
+
+Two runs of one binary, same preset and save, back to back in one game slot:
+
+| | switch off | `VICTORY_WAVE_SMALL=1` |
+|---|---|---|
+| fps median (last 25 world seconds) | **7.70** | **6.20** |
+| frame | 129.7 ms | 162.1 ms |
+| draws in the window | 3,722 | 3,248 |
+| nothing queued | 11.2 ms | 14.9 ms |
+| card busy | 91 % | 90 % |
+
+Logs `logs/victory-20261129-102255.log` (off) and `-102859.log` (on); pictures
+`logs/gpucost-base-shot.png` and `logs/gpucost-wave-shot.png`. Neither run
+failed a shader or a pipeline (no create errors in either log), so the card
+takes the declaration — it draws **20 % slower** with it, at 13 % fewer draws
+in view. The card already fills a 32-thread group's wave; naming the size
+costs the driver its choice. **Not taken**: the branch `gpu-cost`
+(`D:\VIctory-RDNA-gpucost`) keeps the switch, nothing goes into the series,
+and the preset does not set it.
+
+Two confounds, said plainly: both runs translated the scene's ~3,800 programs
+during the run (the translator's source hash changed, so every entry was
+cold), and the run with the switch on reached the world later, so its last 25
+seconds sat earlier in the shader-warming curve (27 world seconds against 40).
+A second pair with both caches warm was queued in the game slot and did not
+run before this was written — the slot went to another agent's 85-minute job.
+
+### B. The second queue
+
+The console's async compute runs beside its graphics. On the PC the runtime
+records everything into **one** `D3D12_COMMAND_LIST_TYPE_DIRECT` queue
+(`host.rs:1098`, the submission's list); the only other D3D12 queue is a COPY
+queue used for the readbacks and format copies (`host.rs:301`, `4990`). The
+title's own compute queue is modelled inside the submission: `queue.rs` holds
+its waits as values (`Held`), and what the title would have run on that queue
+is recorded in the same list, in submission order. So every console "async"
+list executes in the graphics stream, and there is nothing to overlap.
+
+What a real second queue could win is bounded by how idle the card is, and it
+is nearly never idle: the card's clock line says **nothing of ours queued
+5.5 ms of 118.5** (95 % busy). Even if every dependency allowed every
+independent compute list to run beside the graphics, the frame could not gain
+more than those ~5.5 ms, about 4.6 %.
+
+No prototype was built, and the ceiling is why. A second queue is not a
+switch: the submission would need dependency tracking per resource across two
+streams (today the order of the list is the dependency, so nothing is
+tracked), and the readback each submission does — the copies whose results
+the CPU reads — would have to be deferred to a fence on both queues. That is
+a change of the submission model, for at most 5 ms of a 118 ms frame, before
+the card's 113 ms of work is cut.
+
 ## The out-of-memory crash: where the 22 GB sits (2026-11-28)
 
 The quality preset (`rx7600-rdna-quality`: Series X, 4K output drawn at 0.67,
@@ -371,7 +495,8 @@ python scripts/memreport.py logs/victory-*.log
 ```
 
 The two configs are copies of `logs/rdna-config.toml` per build (`victory_dir`
-pointing at `D:\VIctory-RDNA` and at `D:dna-mem`) with
+pointing at `D:\VIctory-RDNA` and at `D:
+dna-mem`) with
 `[runtime] profile = 'diag'`, whose scripted `VICTORY_KEYS` presses A at the
 account picker so a load needs nobody. `scripts/memreport.py` prints the private peak, the commit floor, the window and
 texture peaks, and the median frame of the last 25 world seconds, from the

@@ -1053,3 +1053,41 @@ full table is in `docs/performance.md`, "The card's memory: 1.3 GB over budget".
 evening went to the 0100+0102 A/B and then to two other agents' games (two
 `victory.exe` from 23:07), so not one frame of this build was played and no
 fps is claimed. The change adds a log line and changes no work.
+
+## The programs, their waves, and the second queue: measured, nothing taken (2026-11-29)
+
+The card holds ~113 ms of work in a 118.5 ms frame; the question was whether
+the work itself can be made cheaper — the translated programs' own cost, and
+the graphics/compute overlap the console gets. **No patch is exported**: the
+one runtime change tried was measured slower, and the overlap's ceiling is
+5 ms of the frame. The numbers are in `docs/performance.md`, "Cheaper GPU
+work".
+
+- **The programs, ranked.** A timing run's blocks name the program of every
+  command, so summing the blocks that reached the world ranks them by the
+  card's time: `8bbcbda` compute 4.08 ms a frame, `34fb51b8` 2.53,
+  `5cf00dc3` 2.10, and a long tail of 10–200 µs commands issued tens or
+  hundreds of times (one mesh/pixel pair is 125 commands at 11 µs each). The
+  biggest program is 4 of 113 ms, so no single shader rewrite takes a large
+  bite. `scripts/gpucost.py` prints the ranking from any timing log.
+- **The translation is not the cost.** For the seven heaviest programs, the
+  NaN/lane guards are 1–4 % of the vector operations (64 of 2,325 in
+  `8bbcbda`) and the IR is 1.1–1.4 console instructions per instruction. The
+  guards and the lane bookkeeping cannot be 30–50 % of anything.
+- **Waves of 32: 7.70 → 6.20 fps, not taken.** 574 of the scene's 1,083
+  compute programs have a thread group of exactly 32 in a console wave of 64,
+  so `declared_wave` (`victory-shader/src/emit/lower.rs`, behind
+  `VICTORY_WAVE_SMALL=1`) declared `WaveSize(32)` for them. A/B in one game
+  slot, one binary, same preset and save: **7.70 fps / 129.7 ms** with the
+  switch off against **6.20 fps / 162.1 ms** with it on (3,722 against 3,248
+  draws; card 91 % against 90 % busy; no pipeline or shader failed in either
+  run). The card already fills a group of 32's wave. The branch
+  `D:\VIctory-RDNA-gpucost` keeps the switch; the series does not.
+- **The second queue: analysed, not built.** The runtime records everything
+  into one `D3D12_COMMAND_LIST_TYPE_DIRECT` list (`host.rs:1098`); the title's
+  compute queue lives inside the submission as held waits (`queue.rs`), so
+  every console "async" list runs in the graphics stream. With the card 95 %
+  busy, overlap could return at most its 5.5 ms of idle a frame — a second
+  queue needs dependency tracking across two streams and a deferred readback,
+  which is a change of the submission model for ≤ 4.6 %. Not started.
+
