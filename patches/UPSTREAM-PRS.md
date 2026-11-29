@@ -606,3 +606,51 @@ was taken. Numbers and method: [docs/performance.md](../docs/performance.md).
   the next thing to attack: a wait naming only the clamped buffer instead of
   every shader write, fewer list boundaries (299 a frame), and windows for the
   4,725 small indirects with arguments that are finished being written.
+
+## Twenty-first pass: the retail pack's shader coverage, offline (2026-11-29)
+
+`victory translate "<dump>\shaders.rpf" --validate --list --jobs 10` over the
+whole retail pack on this PC (RX 7600, `VICTORY_HOST_RDNA=1`, `dxil.dll` from
+`D:\projectz-deps\dxc`), on `kalaga-prs` at `d929d81` in
+`D:\VIctory-RDNA-shaders`: **25,623 of 26,084 programs translate and validate**
+(98.23 %; 25,889 containers after 614 duplicates). Only two groups fail, and
+they are the two the fork issue leaves open:
+
+| Count | Stage | Reason | What it needs |
+|---|---|---|---|
+| 195 | Gs | `resources: an address in an SGPR that is no root parameter` | The merged ES+GS pair: fxceless #400 on its stack (#381, #373, #367, #309) plus JRamos1993's six-gap patch. This tree has no geometry emitter at all, and the ES half is another container, known only at pipeline creation |
+| 71 | Ms | `validator: vertex plus primitive output size is greater than 32768` | fxceless #397: pack 16-bit outputs into 32-bit columns *and* declare the same packed layout in the pixel shader (a linked pair), with per-vertex barycentric reads |
+
+The groups the fork issue lists as still open (a hardware SGPR input, a
+descriptor read only as data, `v_permlanex16_b32`, `v_cvt_f32_f64`,
+interpolation packing, out-of-bound coords, an opaque lane mask) are **closed
+here**: no program of the pack stops on any of them, so #150/#112/#203/#25/#134
+(or what covers them now) are already in `kalaga-prs`.
+
+Measured on the way (details in [docs/shader-coverage.md](../docs/shader-coverage.md)):
+
+- The 71 mesh programs are 128-vertex mesh shaders of 65-71 output scalars
+  (33,280-36,352 bytes against 32,768). Declaring the values 16-bit does not
+  help: with `dxc`/`dxv` a synthetic 65-scalar mesh shader fails the same way
+  as `float` and as `min16float`. The emitted signature is the console's
+  `OSG1` component for component and every row is written, so the emitter is
+  not inflating anything.
+- **The RX 7600 creates all 71 pipelines** (`--pipelines`: 71 created, 0
+  refused) and the runtime does not validate before creating one, so those
+  draws are not lost in game; the batch's validator is the only thing that
+  refuses them.
+- The mesh/pixel pairing cannot be recovered from the pack: the pixel shaders
+  that share a program key declare a different semantic set (the `70522ddb`
+  ones read `TEXCOORD 0-11, 15`, the mesh shader writes `0-13, 17, 19-21`), and
+  2,543 pixel shaders in the pack (linear depth, shadow passes, fog volumes)
+  declare inputs that are a subset of the mesh shader's outputs, so a subset
+  test cannot name the partner. That is why #397 is a *linked* translation and
+  why #400's own batch summary still reads `195 stopped at GS emit`.
+- The executable's 15 embedded records (`VS_Clear`, `PS_Clear*`, the debug-text
+  shaders) all translate and validate already.
+
+**No patch this pass.** Both groups need those unmerged upstream designs, and
+neither raises the batch count without teaching `victory translate` to pair
+containers the way the title's pipeline does, so there was nothing to take that
+would move the number. The series stays 0001-0099. No game was run.
+
