@@ -85,6 +85,12 @@ dna-config.geom.toml`; results in `docs\shader-coverage.md` |
 
 ## Upstream news (checked 2026-11-28 22:30, not yet ported)
 
+- **2026-11-29 16:40 (Claude): `kalaga-prs` now = the FULL series on main** (base c0d38c34 + all 108
+  patches through 0128, commit 52485d8; the old branch is tag `play-before-fullseries`). Built, all
+  crate tests pass, one in-game check at the boat: 8.4 fps, no errors, picture correct. The play
+  binary is this build. New worktrees from kalaga-prs start here; patches you export must apply
+  on top of 0128 (check with git am on a fresh kalaga-prs worktree).
+
 - **2026-11-29 (Claude):** rdna 0105-0109 pushed (DexNom#206, TaynanGT#409,
   DexNom#202, foxhound `VICTORY_ROOM_REAL`, a dword-compare fix), not run in
   game. **VRAM chat:** 0108 `VICTORY_ROOM_REAL=1` (off by default) refuses new
