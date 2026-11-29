@@ -1,5 +1,7 @@
 # Project Kalaga
 
+> **AI agents working here:** read [docs/agent-handoff.md](docs/agent-handoff.md) first (rules, the setup the user plays, who is doing what).
+
 **One repository for running Xbox Series X|S game files on Windows — natively,
 without CPU emulation.** The title's own x86-64 code runs in our process; the
 console APIs it expects (`kernelx`, XGameRuntime, D3D12.X, XAudio2, …) are
