@@ -356,12 +356,15 @@ Two runs of one binary, same preset and save, back to back in one game slot:
 | nothing queued | 11.2 ms | 14.9 ms |
 | card busy | 91 % | 90 % |
 
-Logs `logs/victory-20261129-102255.log` (off) and `-102859.log` (on); pictures
-`logs/gpucost-base-shot.png` and `logs/gpucost-wave-shot.png`. Neither run
-failed a shader or a pipeline (no create errors in either log), so the card
-takes the declaration — it draws **20 % slower** with it, at 13 % fewer draws
-in view. The card already fills a 32-thread group's wave; naming the size
-costs the driver its choice. **Not taken**: the branch `gpu-cost`
+Logs `logs/victory-20261129-102255.log` (off) and `-102859.log` (on). The
+off run's picture is `logs/gpucost-base-shot.png` (the boat); the on run's
+capture at the same point caught a fade to black
+(`logs/gpucost-wave-shot.png`), so the before/after rests on the off run's
+frame and on the on run's log: no shader or pipeline failed in it, and the
+safehouse scene that came before the boat drew correctly. So the card takes
+the declaration — it draws **20 % slower** with it, at 13 % fewer draws in
+view. The card already fills a 32-thread group's wave; naming the size costs
+the driver its choice. **Not taken**: the branch `gpu-cost`
 (`D:\VIctory-RDNA-gpucost`) keeps the switch, nothing goes into the series,
 and the preset does not set it.
 
