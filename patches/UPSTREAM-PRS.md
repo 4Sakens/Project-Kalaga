@@ -1049,7 +1049,7 @@ full table is in `docs/performance.md`, "The card's memory: 1.3 GB over budget".
 (`VICTORY_TEXTURE_POOL=0`, gives the block slack back) and `.vram-windows.toml`
 (that plus `VICTORY_CARD_WINDOWS_MB=1024`), for an A/B/A/B on this build.
 
-**Status: builds and its tests pass; never run on the card.** Every slot this
+**Status: builds; `cargo test -p victory-gpu --features diagnostics` 504 passed, 1 failed (`timeline::report::tests::real_waits_are_recorded_with_who_ended_them`, the bare base's known failure; one full run under load also lost `watch::tests::what_is_put_in_beside_the_guards_is_told_at_every_view`, which passes 3 of 3 alone); never run on the card.** Every slot this
 evening went to the 0100+0102 A/B and then to two other agents' games (two
 `victory.exe` from 23:07), so not one frame of this build was played and no
 fps is claimed. The change adds a log line and changes no work.
