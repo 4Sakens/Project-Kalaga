@@ -1208,3 +1208,58 @@ bridge, treeline, water and minimap intact with the cull on. One `off1` frame
 (13:17) had a magenta patch where the bridge's crane stands; the same run's
 450 s frame and every other up12 and base frame are clean, so it is not
 attributable to these ports and did not repeat.
+
+## The indirect executions, merged: the windows are the win, one call a run is not (2026-11-29)
+
+`docs/performance.md` ("The 4,725 indirect executions") takes a frame at the
+boat apart: 4,225-4,320 executions, each one record, each clamped alone right
+before it runs (renderer port 1 with `VICTORY_PORT_CONSTANTS_ORDER=1`), 120-157
+ms of a 6.4-8.3 fps frame. `VICTORY_INDIRECT_MERGE` has three settings: unset as
+before, `=2` clamps a run of records once when the draw that reads it is
+recorded (every other recorded command still ends the run, so the order the
+ordered port needs is unchanged), `=1` also executes the run in one
+`ExecuteIndirect`.
+
+Boat, Chapter I, one switch-only diag build, one game at a time through the
+game-slot queue; median of the last 25 frame lines with 1,000+ draws:
+
+| run | switch | fps | ms | draws | executions | clamps: window / standalone |
+|---|---|---|---|---|---|---|
+| base1a | 0 | 6.40 | 157.4 | 3,234 | 3,693 | 0 / 3,733 |
+| base1b | 0 | 8.30 | 119.8 | 3,833 | 3,916 | 0 / 4,178 |
+| base1c | 0 | 6.60 | 152.1 | 3,850 | 3,838 | 0 / 4,243 |
+| w2a | 2 | 7.40 | 135.7 | 3,875 | 4,264 | 1,248 / 3,015 |
+| w2b | 2 | 9.20 | 108.2 | 3,751 | 4,125 | 1,215 / 3,057 |
+| w2c | 2 | 9.30 | 108.0 | 3,942 | 4,110 | 1,228 / 3,029 |
+| m1a | 1 | 9.00 | 111.3 | 3,850 | 4,301 | 1,250 / 3,066 |
+
+- **The windows pay +11-12 % at matching draw counts** (base1c 6.60 / 152 at
+  3,850 against w2a 7.40 / 136 at 3,875; base1b 8.30 / 120 at 3,833 against
+  w2b 9.20 / 108 and w2c 9.30 / 108). Card busy 93-94 % -> 88-89 %, and the CPU
+  reports more idle while the frame is shorter, so the time left the card's
+  command stream: ~1,200 of ~4,250 records a frame are windowed, taking ~1,200
+  clamp dispatches and ~4,800 barrier entries (and their waits) out. The
+  medians (6.60 against 9.20) are not a 39 % claim -- this machine's 11-minute
+  runs of one build span 6.40-8.30 fps.
+- **The one-call run is a negative**: `1561 executions for 1561 records (1.0 a
+  call); runs by records: 1: 1,558`. The records are contiguous in the title's
+  buffer, but the title records the next draw's pipeline, heaps, tables and
+  vertex/index buffers between two executions, and each of those flushes the
+  held run. `=1` therefore measures the same as `=2` and would only matter for a
+  title that executes a run back to back; it stays behind the switch.
+- **Picture:** 300 s and 450 s frames of the w2 and m1 runs (`logs/indirect-
+  {w2a,m1a}-shot{1,2}.png`) show both characters, the bridge and its cranes, the
+  shore's trees, the sailboat's mast and the water's sparkle, nothing missing or
+  doubled. The base runs of this campaign took no pictures (the runner counted
+  the launcher's seven processes, so its "one game" condition never held); the
+  12:33 base run's 300 s and 450 s pictures of the same save are the reference.
+- **Tests:** 462 victory-gpu tests pass, including 5 new run/window arithmetic
+  tests and a WARP test that runs every record of a merged call. The alias
+  copies did not move: 84-86 a frame for 57 distinct views, 1,185-1,193 binds
+  built without a copy.
+- The campaign's own gate was wrong, so each config ran three times in a row
+  rather than A/B/A/B; the repeats are the samples above (m1 has one run before
+  the slot went back to the queue).
+
+**Status: exported as `patches/rdna/0129`, `VICTORY_INDIRECT_MERGE=2` on in
+`rx7600-rdna-quality`; `=1` kept, proven inert in this title.**

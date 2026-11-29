@@ -665,3 +665,168 @@ every frame, but by vertices and constants, not by the indirect records.
   same room.
 
 No fps number is claimed: the change adds a log line and changes no work.
+
+## The 4,725 indirect executions: what each one is, and merging them (2026-11-29)
+
+The frame's biggest cost is per command: ~4,725 indirect executions at ~27 us
+apiece. This section takes them apart (from the code, and from the run that
+counted them), then measures two changes to their number: clamping a run of
+records once, and executing a run of records in one call. Both are behind
+`VICTORY_INDIRECT_MERGE`; the measurement and its A/B are at the end.
+
+### The call shape the title uses
+
+Every one of them is a **one-record call**: `ExecuteIndirect(signature, 1,
+arguments, offset, null, 0)`. The title never passes a count buffer, and it
+never asks for more than one record in a call. In the shipped preset
+(`rx7600-rdna-quality`) the log line says so for a whole run:
+
+```text
+renderer port 1: indirect executions with arguments or count in place per frame:
+  4225, of them 4225 clamped after every shader write before them
+  (VICTORY_PORT_CONSTANTS_ORDER)
+```
+
+(`logs/victory-20261129-124252.log`; 4,225-4,320 in the other runs of that
+day.) Two facts in one number: the title's arguments are read *in place* from
+its own memory (renderer port 1, `VICTORY_PORT_CONSTANTS=1`), and every one
+of them is clamped **alone**, right before it runs.
+
+The four call kinds, by signature (PC argument numbering, `crates/victory-gpu/
+src/list.rs` "ExecuteIndirect"): mesh dispatch (kind 10, stride 12) is the
+bulk, dispatch (2, stride 12) is the compute passes' culling and tile lists,
+draw (0, stride 16) and indexed draw (1, stride 24) are the rest. A captured
+frame of the lit scene had 3,523 mesh, 948 dispatch and 338 draw executions
+(`draw.rs`, `batches()`); at the boat the same day's frame line counted
+4,225. All of them ask for **one** record, and all of them share one signature
+per kind (the title creates four command signatures and reuses them).
+
+### What one execution records, before and after the execution
+
+`State::execute_indirect` (`crates/victory-gpu/src/draw.rs`) for one record
+with in-place arguments and `VICTORY_PORT_CONSTANTS_ORDER=1`:
+
+| Recorded | Count | Where |
+|---|---|---|
+| all-UAV barrier + scratch to `UNORDERED_ACCESS` | 2 barrier entries | `record_clamp_as` |
+| clamp root signature, PSO, 5 root arguments | 7 calls | `record_clamp_as` |
+| clamp dispatch, 1 group of 64 threads | 1 dispatch | `record_clamp_as` |
+| all-UAV barrier + scratch to `INDIRECT_ARGUMENT` | 2 barrier entries | `record_clamp_as` |
+| pipeline, root signature, heaps, root constants, root views, tables, vertex/index buffers, target states | ~10-40 calls | `prepare_pipeline` |
+| `ExecuteIndirect(signature, 1, scratch, 0, null, 0)` | 1 execution | `execute_indirect` |
+
+So a frame's 4,225 records are **4,225 clamp dispatches, ~16,900 barrier
+entries and 4,225 one-record executions**, plus the binding calls (host side).
+The two full waits per record are the ones the barrier experiment priced: the
+first orders the title's argument writes before the clamp reads them, the
+second orders the clamp's writes before the draw reads the record. Narrowing
+them was measured slower ("The clamp's barriers, priced"), so they stay.
+
+### Why the two existing mechanisms do nothing in this preset
+
+`draw.rs` has two ways to clamp fewer times: a **batch** (one pass for every
+execution until something writes arguments) and a **window** (a run of records
+clamped ahead of their draws). Both are off here, for one reason:
+
+```rust
+let ordered = in_place && in_place_order();     // port 1 + ORDER=1: true
+let alone = ordered && in_place_alone();        // true
+if ordered { ... self.window = None; }
+let windowed = ... && !ordered && ...;          // false
+```
+
+With the arguments in the title's memory, a clamp that runs *before* the
+title's culling pass has written the record reads an older frame: that is the
+POPIN bug (`POPIN.md`, runs pop-5/11/12/13/15: palms and trees missing for
+runs of frames). The reaction was to clamp every in-place record alone, at its
+own execution, after a wait for every write before it. The batch and the
+window were disabled with it — the window for the same reason, but a window
+has a property a batch does not: **it is opened at a draw**, after every
+shader write before it, and it is only *later* draws that read what it
+clamped. If every command that can write the arguments ends the window, the
+order is the same as clamping each record alone.
+
+That is what the merge does. A run of the title's records that a window clamps
+(after the writes) is executed by **one** `ExecuteIndirect` with the run's
+record count, recorded at the point where its first record would have been
+(every other command flushes the run first, so nothing is reordered). The
+records are already contiguous in the scratch buffer, `step` bytes apart, so
+the call is `ExecuteIndirect(signature(kind, step), records, scratch, 0, null,
+0)`.
+
+### What that is worth, per run
+
+For a run of `k` records, the frame records 1 clamp, 4 barrier entries, one
+set of bindings and 1 execution instead of `k` of each. At the boat the runs
+are the title's mesh-draw runs: the records of one mesh list are 32 bytes
+apart in its argument buffer (2,173 of a frame's 3,349 in the run-87 capture;
+283 are 16 apart, which starts a new run). A run is at most 64 records
+(`WINDOW_MOST`) and doubles from 16, so a long list of mesh draws costs
+ceil(n/64) executions.
+
+`VICTORY_INDIRECT_MERGE`:
+- **unset/0**: as before;
+- **2**: the window under the ordered clamp only (one clamp for a run, each
+  record executed alone) — separates the clamps from the executions;
+- **1**: window and one execution for the run.
+
+The frame line gains one line while it is on:
+
+```text
+indirect merge per frame: N executions for M records (x.y a call); runs by records: ...
+```
+
+### Measured: the windows pay, the one-call run does not
+
+Same diag build (`96f4f15`), switch only, one game at a time through the
+game-slot queue, at the boat (Chapter I); median of the last 25 frame lines
+with 1,000+ draws. Configs `logs/indirect-run-{base,w2,m1}.toml` (copies of the
+quality preset plus `VICTORY_INDIRECT_PROFILE=1`), runner
+`logs/measure-indirect.sh`, raw numbers `logs/measure-indirect.log`, logs
+`logs/victory-20261129-{144213,145323,150434,151537,152649,153753,154853}.log`.
+
+| Run | `VICTORY_INDIRECT_MERGE` | fps | ms/frame | draws | executions | clamps: window / standalone |
+|---|---|---|---|---|---|---|
+| base1a | 0 (unset) | 6.40 | 157.4 | 3,234 | 3,693 | 0 / 3,733 |
+| base1b | 0 | 8.30 | 119.8 | 3,833 | 3,916 | 0 / 4,178 |
+| base1c | 0 | 6.60 | 152.1 | 3,850 | 3,838 | 0 / 4,243 |
+| w2a | 2 | 7.40 | 135.7 | 3,875 | 4,264 | 1,248 / 3,015 |
+| w2b | 2 | 9.20 | 108.2 | 3,751 | 4,125 | 1,215 / 3,057 |
+| w2c | 2 | 9.30 | 108.0 | 3,942 | 4,110 | 1,228 / 3,029 |
+| m1a | 1 | 9.00 | 111.3 | 3,850 | 4,301 | 1,250 / 3,066 |
+
+- **The windows pay about 12 %.** At matching draw counts, base1c (3,850
+draws) reads 6.60 fps / 152 ms against w2a's 7.40 / 136 at 3,875, and base1b
+(3,833) reads 8.30 / 120 against w2b's 9.20 / 108 and w2c's 9.30 / 108 at
+3,751-3,942. The card's busy time falls from 93-94 % to 88-89 %, and the CPU
+reports *more* idle while the frame is shorter (nothing queued 9.5-10.5 ms to
+11.9-14.9), so the time left the card's command stream: ~1,200 of the ~4,250
+records a frame are now clamped once per run instead of once each, taking
+~1,200 clamp dispatches, ~4,800 barrier entries and their waits out of the
+frame. The medians (6.60 against 9.20) are not a 39 % claim: this machine's
+11-minute runs of one build and scene span 6.40-8.30 fps, so only the
+matched-draw pairs are quoted, and they all read +11-12 %.
+- **The one-call run joins nothing.** `m1a`'s frame line says `1561 executions
+for 1561 records (1.0 a call); runs by records: 1: 1,558`. The records are
+contiguous in the title's buffer, but the title records other commands between
+two executions (a pipeline, heaps, tables, vertex and index buffers per draw),
+and every one of those flushes the held run, so every run is one record. Its
+fps is the same as the windows alone (9.00 against 9.20/9.30) within the
+machine's noise. `=1` stays available for a title that does execute runs back
+to back; the shipped preset takes `=2`.
+- **Nothing missing or doubled.** Pictures at 300 s and 450 s in the w2 and m1
+runs (`logs/indirect-{w2a,m1a}-shot{1,2}.png`): both characters in the boat,
+the bridge and its cranes, the shore's trees, the sailboat's mast on the left,
+the water's sparkle. The base runs of this campaign took no pictures -- the
+runner's process count saw the launcher's seven processes, so its "one game"
+condition never held -- and the reference is the 300 s and 450 s picture of the
+same save from the 12:33 base run (`logs/shot-base1-{1,2}.png`), which shows
+the same scene.
+- **The alias copies do not move**: 84-86 a frame for 57 distinct views in
+every run, 1,185-1,193 binds still needing none (below).
+
+A note on the runs: the campaign's own gate was wrong (it counted every
+`victory.exe` the launcher starts, so a run was always "dirty"), so each
+config ran three times in a row instead of the planned A/B/A/B. The repeats are
+used as samples here, and the m1 side has one run before the slot was handed
+back to the queue.

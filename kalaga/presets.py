@@ -245,6 +245,16 @@ _RDNA_FAST = {
     # submission; GPU-free frame benchmark, 6-core 5600X: the asking 7.4 -> 6.2
     # ms a frame of the submit thread's time. Same bytes copied.
     "VICTORY_NOTE_FLOOR": "1",
+    # Kalaga rdna 0129: a run of indirect records whose arguments the title
+    # writes in place is clamped once, when the draw that reads it is recorded,
+    # instead of once per record right before each runs. Every other command
+    # ends the run, so the order the ordered port (above) needs is unchanged.
+    # Boat, Chapter I, switch-only diag build: 7.40/9.20/9.30 fps (136/108/108
+    # ms) against 6.40/8.30/6.60 (157/120/152), +11-12 % at matching draw
+    # counts; ~1,200 of ~4,250 records a frame windowed. =1 (one execution a
+    # run too) joins nothing in this title: 1.0 executions a call, because the
+    # draws' own binds are recorded between them.
+    "VICTORY_INDIRECT_MERGE": "2",
 }
 # Renderer port 1 keeps indirect executions that read the title's memory in
 # place in order (each clamped right before it runs). VIctory-RDNA's own

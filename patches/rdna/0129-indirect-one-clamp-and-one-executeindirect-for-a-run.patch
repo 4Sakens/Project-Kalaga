@@ -1,0 +1,793 @@
+From b16141910768da2c68200fa3a1facd7f0eb39817 Mon Sep 17 00:00:00 2001
+From: Freebuff <noreply@codebuff.com>
+Date: Sun, 29 Nov 2026 13:23:48 -0500
+Subject: [PATCH] indirect: one clamp and one ExecuteIndirect for a run of
+ records
+
+The title issues its draws one record a call: 4,225 indirect executions a
+frame at the boat with the quality preset, each clamped alone between two
+full UAV waits because its arguments are read in place from title memory
+(VICTORY_PORT_CONSTANTS_ORDER). A window clamps a run of the title's records
+contiguously into the list's scratch buffer, so one call can execute them
+all: VICTORY_INDIRECT_MERGE=1 holds the run's first execution and records it
+with the records that follow, and VICTORY_INDIRECT_MERGE=2 keeps the window
+only (one clamp a run, one execution a record) to price the two halves.
+Every other command of the list records the run first (flush_held through
+with_state, the barriers, copies, clears, resolves, waits and close), and a
+dispatch or a draw whose shaders store ends the window, so nothing is
+reordered: a window is opened at a draw, after every shader write before it.
+
+The record/run math (offsets, counts, steps) is unit tested, and a WARP test
+runs a window of eight dispatch records in one call and checks each record's
+count took effect.
+
+The frame line gains the merge's runs and sizes, and the alias copies are
+counted (how many recorded, how many distinct views) to price them.
+
+Measured at the boat (Chapter I) with the switch on the one diag build, three
+runs against three: VICTORY_INDIRECT_MERGE=2 reads 7.40/9.20/9.30 fps
+(135.7/108.2/108.0 ms a frame) against 6.40/8.30/6.60 (157.4/119.8/152.1) with
+the switch off, +11-12 % at matching draw counts, with ~1,200 of ~4,250 records
+a frame clamped in windows instead of alone. The one-call run joins nothing in
+this title: 1561 executions for 1561 records (1.0 a call), every run a single
+record, because the next draw's pipeline, heaps, tables and vertex/index
+buffers are recorded between two executions and each of them ends the run.
+=1 stays behind the switch for a title that executes runs back to back; the
+shipped preset takes =2.
+---
+ crates/victory-gpu/src/descriptor.rs     |   2 +
+ crates/victory-gpu/src/draw.rs           | 212 +++++++++++++++++++++--
+ crates/victory-gpu/src/indirect.rs       |  62 +++++++
+ crates/victory-gpu/src/indirect/merge.rs | 137 +++++++++++++++
+ crates/victory-gpu/src/list.rs           |  56 +++++-
+ crates/victory-gpu/src/texture.rs        |  32 ++++
+ 6 files changed, 483 insertions(+), 18 deletions(-)
+ create mode 100644 crates/victory-gpu/src/indirect/merge.rs
+
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index 11f1fc8..b70bb17 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -753,6 +753,8 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
+ pub(crate) fn sync_line(frames: f64) {
+     crate::port_descriptors::line(frames);
+     crate::draw::in_place_indirect_line(frames);
++    crate::draw::merge_line(frames);
++    crate::texture::alias_line(frames);
+     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+     if twins > 0 {
+         tracing::info!(
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index ac64ddc..3cb62c0 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -325,7 +325,9 @@ const WINDOW_MOST: u64 = 64;
+ /// before, at the next submission.
+ fn windows() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
++    *ON.get_or_init(|| {
++        std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1") || merge() > 0
++    })
+ }
+ 
+ /// Whether indirect executions whose arguments or count lie in title memory
+@@ -434,6 +436,45 @@ fn batches() -> u8 {
+     })
+ }
+ 
++/// Whether the records of a run are executed together, in one
++/// `ExecuteIndirect` (`VICTORY_INDIRECT_MERGE=1`; off by default).
++///
++/// The title issues its draws one record a call: 4,225 indirect executions
++/// a frame at the boat with the quality preset, each one a clamp dispatch
++/// between two full waits and then a one-record execution, and the timing
++/// run charges 27 us to each (a command's time is the time to the next
++/// command's stamp, so the clamp of the next record is in it). A window
++/// ([`windows`]) clamps a run of the title's records contiguously into the
++/// list's scratch buffer, `step` bytes apart, so one call can execute all
++/// of them: record `i` at `i * step` is the record the title's `i`-th draw
++/// asks for, and `ExecuteIndirect` runs them in order as the draws would.
++///
++/// What the run's records have in common is the state of the run's first
++/// draw: the title sets nothing between them (a root argument, a pipeline,
++/// a barrier, a copy or any other draw is a call of the list, and every one
++/// of those records the run first: `State::flush_held`). So the merge
++/// changes no state and reorders nothing; it only stops re-recording the
++/// same bindings and the same clamp for every record of a run.
++///
++/// Arguments in the title's memory are included. The window is opened at
++/// the run's first draw, after a wait for every shader write before it, and
++/// a dispatch or other write after it ends the window and the run
++/// ([`State::buffers_written`]); that is the ordered clamp of one record
++/// (`in_place_order`) applied to the run instead of to each record.
++///
++/// `=2`: the windows only (one clamp for a run of records, each executed
++/// alone), which separates what the clamps cost from what the executions
++/// do. `=0` (or unset): as before, windows only where the arguments are
++/// host copies.
++fn merge() -> u8 {
++    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_MERGE").as_deref() {
++        Ok("1") => 1,
++        Ok("2") => 2,
++        _ => 0,
++    })
++}
++
+ /// The records clamped by the pass opened last ([`batches`]).
+ struct Batch {
+     table: crate::indirect::batch::Table,
+@@ -443,6 +484,19 @@ struct Batch {
+     wrote: bool,
+ }
+ 
++/// A run of clamped records held back, to be executed in one call
++/// (`ExecuteIndirect` with the run's record count, from the run's first
++/// record): [`merge`], [`crate::indirect::merge::Run`].
++struct Merge {
++    run: crate::indirect::merge::Run,
++    /// The signature of the run's kind at the run's step (records `step`
++    /// bytes apart in the scratch buffer, as the window clamped them).
++    signature: ID3D12CommandSignature,
++    /// The scratch buffer the run's records lie in.
++    scratch: ID3D12Resource,
++    kind: u32,
++}
++
+ /// The host copies arguments were read from last: what a batch opens with,
+ /// as the executions after the first may read theirs from another one.
+ static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
+@@ -462,6 +516,27 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
+ const INDIRECT_SAMPLE_EVERY: u32 = 31;
+ static INDIRECT_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+ static INDIRECT_CLAMPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++/// Since the last line: the merged executions recorded, and the records in
++/// them ([`merge`]).
++static MERGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++/// The runs recorded since the last line by their record count
++/// ([`merged_size`]).
++static MERGED_SIZES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
++
++/// The bucket a run of `records` records is counted in ([`MERGED_SIZES`]).
++fn merged_size(records: u32) -> usize {
++    match records {
++        0..=1 => 0,
++        2..=4 => 1,
++        5..=8 => 2,
++        9..=16 => 3,
++        17..=32 => 4,
++        33..=64 => 5,
++        65..=128 => 6,
++        _ => 7,
++    }
++}
+ static INDIRECT_BIND_NS: [AtomicU64; BindPhase::Count as usize] =
+     [const { AtomicU64::new(0) }; BindPhase::Count as usize];
+ static INDIRECT_TABLE_NS: [AtomicU64; TablePhase::Count as usize] =
+@@ -583,6 +658,28 @@ pub(crate) fn indirect_profile_line(frames: f64) {
+     }
+ }
+ 
++/// With the frame line: the merged executions recorded since the last one,
++/// the records in them, and the size of a run (`merge`).
++pub(crate) fn merge_line(frames: f64) {
++    if merge() == 0 {
++        return;
++    }
++    let [calls, records] = MERGED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
++    let sizes: Vec<String> = MERGED_SIZES
++        .each_ref()
++        .iter()
++        .zip(["1", "2-4", "5-8", "9-16", "17-32", "33-64", "65-128", "more"])
++        .map(|(count, name)| format!("{name}: {:.0}", count.swap(0, Ordering::Relaxed) as f64 / frames))
++        .collect();
++    if calls > 0.0 {
++        tracing::info!(
++            "indirect merge per frame: {calls:.0} executions for {records:.0} records ({:.1} a call); runs by records: {}",
++            records / calls,
++            sizes.join(", ")
++        );
++    }
++}
++
+ /// What one title list has set, and what its host list was last given.
+ #[derive(Default)]
+ pub(crate) struct State {
+@@ -626,6 +723,9 @@ pub(crate) struct State {
+     /// The records clamped in a batch, if later executions may still read
+     /// them ([`batches`]).
+     batch: Option<Batch>,
++    /// A run of clamped records held back, to execute in one call
++    /// ([`merge`]).
++    merge: Option<Merge>,
+     /// The user data bound last, of the last stage that has some (for the
+     /// report of a removed device, `crate::host::indirects`).
+     #[cfg(feature = "diagnostics")]
+@@ -4483,6 +4583,24 @@ impl State {
+ }
+ 
+ impl State {
++    /// Records the run of merged records held back, if one is ([`merge`]).
++    /// Every command that is not the indirect execution of the record right
++    /// after the run calls this first, so the run is recorded where its
++    /// first record would have been.
++    pub(crate) fn flush_held(&mut self, list: &HostList) {
++        let Some(held) = self.merge.take() else { return };
++        let (at, records) = held.run.bounds();
++        MERGED[0].fetch_add(1, Ordering::Relaxed);
++        MERGED[1].fetch_add(u64::from(records), Ordering::Relaxed);
++        MERGED_SIZES[merged_size(records)].fetch_add(1, Ordering::Relaxed);
++        // SAFETY: an open list; the scratch buffer is the list's (held by
++        // `HostList` while the list runs) and the signature is cached.
++        unsafe {
++            list.list
++                .ExecuteIndirect(&held.signature, records, &held.scratch, at, None, 0)
++        };
++    }
++
+     /// Shaders that can write buffers were recorded: arguments may be others
+     /// from here on.
+     fn buffers_written(&mut self) {
+@@ -4490,6 +4608,10 @@ impl State {
+             Some(batch) if batches() == 2 => batch.wrote = true,
+             batch => *batch = None,
+         }
++        // A window's records were read when its first draw clamped them:
++        // what this dispatch (or draw whose shaders store) writes is not in
++        // them, so the window ends here and the next draw clamps afresh.
++        self.window = None;
+     }
+ 
+     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
+@@ -4497,6 +4619,9 @@ impl State {
+     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
+         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+             self.batch = None;
++            // A draw whose shaders store may write the arguments a window
++            // read (`windows`): the next draw clamps afresh, after it.
++            self.window = None;
+         }
+         if let Some(p) = p
+             && p.stages.iter().any(|s| s.shader.probe.is_some())
+@@ -4665,7 +4790,9 @@ impl State {
+             if alone || self.batch.as_ref().is_some_and(|b| b.wrote) {
+                 self.batch = None;
+             }
+-            self.window = None;
++            // (A window is opened at a draw, after every shader write before
++            // it, and ended by any write after it (`buffers_written`): it
++            // orders its records exactly as the clamp of one record does.)
+         }
+         // One record without a count: clamped in a batch (`batches`).
+         let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
+@@ -4682,7 +4809,7 @@ impl State {
+         let offset = args.offset(arguments);
+         let windowed = batch.is_none()
+             && windows()
+-            && !ordered
++            && (merge() > 0 || !ordered)
+             && kind != DISPATCH
+             && max == 1
+             && count.is_none()
+@@ -4698,8 +4825,36 @@ impl State {
+             .as_ref()
+             .filter(|w| same(w) && offset >= w.base)
+             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
+-            .map(|w| (w.scratch.clone(), offset - w.base, 2));
+-        let (bounded, at, route) = match batch.map(|(scratch, at, opened)| (scratch, at, usize::from(opened))).or(hit) {
++            .map(|w| {
++                let at = offset - w.base;
++                // The records the window clamped from this one on: how far a
++                // run that starts here may grow ([`crate::indirect::merge`]).
++                let most = (u64::from(w.records) - at / u64::from(w.step)) as u32;
++                (w.scratch.clone(), at, 2, w.step, most)
++            });
++        // The record right after a held run's last (`merge`): the run's
++        // first record bound this state and nothing has been recorded since
++        // (every other command flushes the run), so this record joins it
++        // after the same preparation, and the run is executed later, in one
++        // call, where its first record would have been. Anything else is
++        // recorded after the run: the run's records are in the list's
++        // scratch buffer, which a new clamp writes.
++        let merging = merge() == 1 && windowed && mesh_test() != 2;
++        let next = merging
++            && hit.as_ref().is_some_and(|(_, at, _, _, most)| {
++                *most > 1
++                    && self
++                        .merge
++                        .as_ref()
++                        .is_some_and(|held| held.kind == kind && held.run.continues(*at))
++            });
++        if !next {
++            self.flush_held(list);
++        }
++        let (bounded, at, route, step, most) = match batch
++            .map(|(scratch, at, opened)| (scratch, at, usize::from(opened), stride, 1))
++            .or(hit)
++        {
+             Some(hit) => hit,
+             None => {
+                 // A record a short step after the last window's last one
+@@ -4754,7 +4909,7 @@ impl State {
+                     records,
+                     scratch: bounded.clone(),
+                 });
+-                (bounded, 0, 3)
++                (bounded, 0, 3, step as u32, records)
+             }
+         };
+         if let Some(sample) = &mut sample {
+@@ -4792,16 +4947,41 @@ impl State {
+         // host copies are kept alive by the list, and the signature is cached.
+         #[cfg(feature = "diagnostics")]
+         let stamp = if kind == DISPATCH { crate::host::rtstamps::before(&list.list) } else { None };
+-        unsafe {
+-            list.list.ExecuteIndirect(
+-                signature.as_ref(),
+-                max,
+-                &bounded,
+-                at,
+-                counter.as_ref().map(|(s, _)| &s.buffer),
+-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+-            )
+-        };
++        // A run of window records is held back and executed in one call when
++        // the next command is recorded ([`State::flush_held`]); the records
++        // execute in the order the draws would have.
++        let mut held = None;
++        if merging
++            && most > 1
++            && self.merge.is_none()
++            && let Some(run) = crate::indirect::merge::Run::new(at, step, most)
++            && let Some(signature) = host_signature(kind, step)
++        {
++            held = Some(Merge {
++                run,
++                signature: signature.into_owned(),
++                scratch: bounded.clone(),
++                kind,
++            });
++        }
++        if let Some(held) = held {
++            self.merge = Some(held);
++        } else if next {
++            if let Some(held) = &mut self.merge {
++                held.run.extend(at);
++            }
++        } else {
++            unsafe {
++                list.list.ExecuteIndirect(
++                    signature.as_ref(),
++                    max,
++                    &bounded,
++                    at,
++                    counter.as_ref().map(|(s, _)| &s.buffer),
++                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
++                )
++            };
++        }
+         if kind == MESH {
+             self.mesh_scissor(list, false);
+         }
+diff --git a/crates/victory-gpu/src/indirect.rs b/crates/victory-gpu/src/indirect.rs
+index c1c9baf..a868b5f 100644
+--- a/crates/victory-gpu/src/indirect.rs
++++ b/crates/victory-gpu/src/indirect.rs
+@@ -41,6 +41,7 @@ use windows::core::s;
+ use crate::host::{HostList, host, transition};
+ 
+ pub(crate) mod batch;
++pub(crate) mod merge;
+ 
+ const SOURCE: &str = r#"
+ #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+@@ -2378,6 +2379,67 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
+         }
+     }
+ 
++    /// A run of clamped records executed in ONE call (`crate::indirect::merge`):
++    /// the call runs every record of the run, each with its own arguments,
++    /// in order from the run's first, and its count bounds the run. The
++    /// records are dispatches, whose cost is told by the threads that run:
++    /// record `i` asks for `i + 1` groups of one thread.
++    #[test]
++    fn warp_a_merged_call_runs_every_record_of_a_run() {
++        let Some(mut warp) = WarpHarness::new() else {
++            return;
++        };
++        const KIND_DISPATCH: u32 = 2;
++        const STRIDE: u32 = 32;
++        const RECORDS: u32 = 8;
++        let total = (STRIDE * RECORDS) as usize;
++        let (src_buf, src_ptr, _) = warp.shared_buffer(total as u64);
++        let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
++        let (_hits_buf, hits_ptr, hits_gpu) = warp.shared_buffer(64);
++        let dst_buf = warp.default_uav(total as u64);
++        // SAFETY: mapped buffers of these sizes.
++        unsafe {
++            std::ptr::write_bytes(src_ptr, 0, total);
++            std::ptr::write_bytes(budget_ptr, 0, 256);
++            std::ptr::write_bytes(hits_ptr, 0, 64);
++            for i in 0..RECORDS {
++                let at = src_ptr.add((i * STRIDE) as usize).cast::<u32>();
++                at.write_volatile(i + 1);
++                at.add(1).write_volatile(1);
++                at.add(2).write_volatile(1);
++            }
++        }
++        assert!(record_clamp_as(
++            &warp.clamp,
++            &warp.list,
++            (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
++            budget_gpu,
++            (&src_buf, 0),
++            None,
++            (KIND_DISPATCH, STRIDE, RECORDS),
++            true,
++        ));
++        let sig = warp.signature(KIND_DISPATCH, STRIDE);
++        // SAFETY: an open list with the worker's own root signature and
++        // pipeline; the scratch buffer the clamp left readable as arguments.
++        unsafe {
++            warp.list.SetComputeRootSignature(&warp.worker.root);
++            warp.list.SetPipelineState(&warp.worker.pso);
++            warp.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
++            // The whole run: 1 + 2 + ... + 8 = 36 groups.
++            warp.list.ExecuteIndirect(&sig, RECORDS, &dst_buf, 0, None, 0);
++            // The first three: 1 + 2 + 3 = 6 more.
++            warp.list.ExecuteIndirect(&sig, 3, &dst_buf, 0, None, 0);
++            // A run that starts at the fifth record: 5 + 6 + 7 + 8 = 26 more.
++            warp.list
++                .ExecuteIndirect(&sig, 4, &dst_buf, u64::from(4 * STRIDE), None, 0);
++        }
++        warp.submit_and_wait();
++        // SAFETY: the work is done; a mapped buffer.
++        let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
++        assert_eq!(hits, 36 + 6 + 26, "every record of a run must run with its own count");
++    }
++
+     #[test]
+     fn warp_budget_saturates_without_wraparound_and_preserves_draw_fields() {
+         let Some(mut warp) = WarpHarness::new() else {
+diff --git a/crates/victory-gpu/src/indirect/merge.rs b/crates/victory-gpu/src/indirect/merge.rs
+new file mode 100644
+index 0000000..70d9404
+--- /dev/null
++++ b/crates/victory-gpu/src/indirect/merge.rs
+@@ -0,0 +1,137 @@
++//! A run of indirect records executed in one call: which records a single
++//! `ExecuteIndirect` may run, and where they lie.
++//!
++//! The title issues its draws one record a call. A window ([`super::bound_ahead`])
++//! clamps the records that step through one argument buffer contiguously into
++//! the list's scratch buffer, record `i` at `i * step`; the draws that follow
++//! read them one at a time, one `ExecuteIndirect` each, with no barrier
++//! between. A run (`Run`) is those records executed together: the first draw
++//! is held, each draw of exactly the record after the last extends it, and
++//! the run is recorded with `records` in one call when anything else is
++//! recorded. The state is the run's first draw's for all of them, which is
++//! what the draws would have had (`crate::draw::State::flush_held`).
++//!
++//! The records must be the *next* ones, not merely some of the window's: a
++//! merged call runs its records in order with nothing in between, so a gap
++//! would run a record the title did not ask for (and with it, a draw).
++
++/// The most records one merged call runs. D3D12 reads the count as 32 bits;
++/// the window that clamps the records is at most 64, and the bound keeps a
++/// run built from a larger window sane.
++pub(crate) const MOST: u32 = 256;
++
++/// A run of records clamped contiguously into a scratch buffer.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Run {
++    /// The scratch offset the first record lies at.
++    pub(crate) at: u64,
++    /// The bytes between one record and the next (the window's step).
++    pub(crate) step: u32,
++    /// The records the run has recorded so far (at least one).
++    pub(crate) records: u32,
++    /// The most it may grow to: the records the clamp wrote from `at` on.
++    pub(crate) most: u32,
++}
++
++impl Run {
++    /// A run of the one record at `at`, which may grow to `most` records
++    /// `step` bytes apart. `None` if no record can lie there.
++    pub(crate) fn new(at: u64, step: u32, most: u32) -> Option<Run> {
++        if step == 0 || most == 0 || !at.is_multiple_of(u64::from(step)) {
++            return None;
++        }
++        Some(Run { at, step, records: 1, most: most.min(MOST) })
++    }
++
++    /// The record at `at` is the one after the run's last, and the run has
++    /// room for it.
++    pub(crate) fn continues(&self, at: u64) -> bool {
++        self.records < self.most
++            && at == self.at + u64::from(self.records) * u64::from(self.step)
++    }
++
++    /// Grows the run by the record at `at`; false (and unchanged) if it is
++    /// not the one after the last.
++    pub(crate) fn extend(&mut self, at: u64) -> bool {
++        if !self.continues(at) {
++            return false;
++        }
++        self.records += 1;
++        true
++    }
++
++    /// What one `ExecuteIndirect` runs: the first record's offset in the
++    /// scratch buffer, and how many records.
++    pub(crate) fn bounds(&self) -> (u64, u32) {
++        (self.at, self.records)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A run starts at its first record and executes that one until another
++    /// is added.
++    #[test]
++    fn a_run_starts_at_one_record() {
++        let run = Run::new(0, 32, 16).expect("a run");
++        assert_eq!(run.bounds(), (0, 1));
++        assert_eq!(run.most, 16);
++    }
++
++    /// Only the record right after the last extends a run: the step is
++    /// fixed, and a record before it, past it or off the step is a new run.
++    #[test]
++    fn only_the_next_record_extends() {
++        let mut run = Run::new(64, 32, 16).expect("a run");
++        assert!(!run.extend(64));
++        assert!(!run.extend(32));
++        assert!(!run.extend(65));
++        assert!(!run.extend(128));
++        assert!(run.extend(96));
++        assert_eq!(run.bounds(), (64, 2));
++        assert!(run.extend(128));
++        assert_eq!(run.bounds(), (64, 3));
++    }
++
++    /// A run stops at the records the clamp wrote, and at [`MOST`].
++    #[test]
++    fn a_run_stops_at_the_clamped_records() {
++        let mut run = Run::new(0, 12, 3).expect("a run");
++        assert!(run.extend(12));
++        assert!(run.extend(24));
++        assert!(!run.extend(36));
++        assert_eq!(run.bounds(), (0, 3));
++
++        let mut wide = Run::new(0, 4, 4096).expect("a run");
++        assert_eq!(wide.most, MOST);
++        while wide.extend(u64::from(wide.records) * u64::from(wide.step)) {}
++        assert_eq!(wide.records, MOST);
++    }
++
++    /// Nonsense layouts make no run: a zero step, no room, or a first
++    /// record off the step it would execute at.
++    #[test]
++    fn nonsense_layouts_make_no_run() {
++        assert!(Run::new(0, 0, 16).is_none());
++        assert!(Run::new(0, 32, 0).is_none());
++        assert!(Run::new(48, 32, 16).is_none());
++        assert!(Run::new(0, 32, 1).is_some());
++    }
++
++    /// The offset a record executes at only depends on its index: the count
++    /// a merged call runs is the records from the first, so the last one is
++    /// at `at + (records - 1) * step`.
++    #[test]
++    fn a_merged_call_covers_exactly_the_run() {
++        let mut run = Run::new(32, 16, 8).expect("a run");
++        for i in 1..5 {
++            assert!(run.extend(32 + i * 16));
++        }
++        let (at, records) = run.bounds();
++        assert_eq!((at, records), (32, 5));
++        let last = at + u64::from(records - 1) * u64::from(run.step);
++        assert_eq!(last, 96);
++    }
++}
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index cd0cce4..33a24ff 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -150,16 +150,52 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+ /// is a host GPU.
+ #[cfg(windows)]
+ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
++    with_state_after_run(this, true, f)
++}
++
++/// [`with_state`] for the indirect execution that may continue a run of
++/// records held back ([`crate::draw::State::flush_held`]): it is the one
++/// command that may follow such a run without recording it first.
++#[cfg(windows)]
++fn with_state_raw(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
++    with_state_after_run(this, false, f)
++}
++
++fn with_state_after_run(
++    this: This,
++    flush: bool,
++    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
++) {
+     let Some(list) = host_list(this) else { return };
+     #[cfg(feature = "diagnostics")]
+     let started = std::time::Instant::now();
+     // SAFETY: the title passes one of our lists.
+     let state = unsafe { &(*this.cast::<List>()).state };
+-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
++    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
++    // Whatever this command is, the records held back were recorded before
++    // it in the title's list, and are recorded now.
++    if flush {
++        state.flush_held(list);
++    }
++    f(list, &mut state);
+     #[cfg(feature = "diagnostics")]
+     crate::copystat::recorded(started);
+ }
+ 
++/// Records the run of indirect records held back
++/// ([`crate::draw::State::flush_held`]) before a command that does not go
++/// through [`with_state`] (the barriers, copies, resolves and clears, and
++/// the list's close): everything after it in the list is recorded after
++/// that run.
++#[cfg(windows)]
++pub(crate) fn flush_indirect(this: This) {
++    let Some(list) = host_list(this) else { return };
++    // SAFETY: the title passes one of our lists, and does not record into
++    // it from elsewhere while this command is recorded.
++    let state = unsafe { &(*this.cast::<List>()).state };
++    state.lock().unwrap_or_else(|e| e.into_inner()).flush_held(list);
++}
++
+ /// The submission of `lists` has run: each gives its descriptor tables'
+ /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
+ /// keeps them: its state goes with its last part.
+@@ -751,6 +787,9 @@ extern "system" fn close(this: This) -> HRESULT {
+     let _called = crate::timeline::span("the title's Close");
+     #[cfg(windows)]
+     if let Some(host) = host_list(this) {
++        // The records held back are the list's last commands: recorded
++        // before what the close adds (the states back, the stamps).
++        flush_indirect(this);
+         host.close();
+     }
+     S_OK
+@@ -1007,6 +1046,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
+         let Some(list) = host_list(this) else {
+             return;
+         };
++        flush_indirect(this);
+         if let (Some(to), Some(from)) = (
+             crate::resource::host_resource(dst),
+             crate::resource::host_resource(src),
+@@ -1097,6 +1137,7 @@ extern "system" fn copy_texture_region(
+         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
+         use windows::core::Interface;
+         const FOOTPRINT: u32 = 1;
++        flush_indirect(this);
+         // SAFETY: the title passes both locations (null is tolerated).
+         let (Some(list), Some(&dst), Some(&src)) =
+             (host_list(this), unsafe { dst.as_ref() }, unsafe {
+@@ -1375,6 +1416,8 @@ extern "system" fn resolve(
+     src_sub: u32,
+     format: u32,
+ ) {
++    #[cfg(windows)]
++    flush_indirect(this);
+     #[cfg(windows)]
+     if let Some(list) = host_list(this)
+         && let (Some(to), Some(from)) = (
+@@ -1457,6 +1500,7 @@ extern "system" fn clear_rtv(
+         else {
+             return;
+         };
++        flush_indirect(this);
+         let (Some(texture), Some(host)) = (
+             crate::resource::host_resource(record.resource),
+             crate::host::host(),
+@@ -1508,6 +1552,7 @@ extern "system" fn clear_dsv(
+         else {
+             return;
+         };
++        flush_indirect(this);
+         let (Some(texture), Some(host)) = (
+             crate::resource::host_resource(record.resource),
+             crate::host::host(),
+@@ -2017,7 +2062,7 @@ extern "system" fn execute_indirect(
+         const DISPATCH: u32 = 2;
+         const DISPATCH_SINGLE: u32 = 105;
+         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+-        with_state(this, |list, s| {
++        with_state_raw(this, |list, s| {
+             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+         });
+     } else {
+@@ -2240,9 +2285,14 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
+         .push((this as usize, wait));
+ }
+ extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
++    // The wait holds the whole list back: the record held back is part of it.
++    #[cfg(windows)]
++    flush_indirect(this);
+     wait_for(this, address, comparison, reference, false);
+ }
+ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
++    #[cfg(windows)]
++    flush_indirect(this);
+     wait_for(this, address, comparison, reference, true);
+ }
+ 
+@@ -2334,6 +2384,8 @@ fn value_written(this: This, address: u64, value: u64) {
+         let Some(fresh) = fresh_list() else {
+             return;
+         };
++        // The part ends here: the record held back is the last thing of it.
++        flush_indirect(this);
+         current.close();
+         if let Some(done) = list.host.replace(fresh) {
+             // The part so far keeps its waits; nothing stands before the
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index 1d393c9..83afccc 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -174,6 +174,31 @@ unsafe impl Sync for Through {}
+ /// The copy buffers of [`alias`], by the placed view's texture.
+ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+ 
++/// Since the last line: the alias copies recorded in a list, the binds of
++/// an alias view that needed none, and the distinct (view, source) pairs.
++static ALIASED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++static ALIAS_PAIRS: std::sync::Mutex<Option<std::collections::HashSet<(usize, usize)>>> =
++    std::sync::Mutex::new(None);
++
++/// With the frame line: the alias copies recorded since the last one per
++/// frame, and how many distinct (view, source) pairs they were of. A copy
++/// is recorded once per list that reads the view after the source was
++/// written: pairs far below copies mean the same conversion is made in
++/// list after list.
++pub(crate) fn alias_line(frames: f64) {
++    let [copied, skipped] = ALIASED.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
++    let pairs = ALIAS_PAIRS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .take()
++        .map_or(0, |pairs| pairs.len());
++    if copied > 0.0 {
++        tracing::info!(
++            "alias copies per frame: {copied:.0} recorded for {pairs} distinct views, {skipped:.0} binds needed none"
++        );
++    }
++}
++
+ /// Brings `placed`, the texture of a view the title placed in the memory
+ /// of `source` in another format (`crate::resource::alias_of`), up to date
+ /// with what the host wrote to `source`: the texels of every level and
+@@ -299,8 +324,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+         before
+     });
+     if !new_source && before.is_none() {
++        ALIASED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         return true;
+     }
++    ALIASED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    ALIAS_PAIRS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .get_or_insert_with(std::collections::HashSet::new)
++        .insert((placed as usize, source as usize));
+     card_writes(list, placed, to, None);
+     crate::list::ensure_state(list, placed, COPY_DEST);
+     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
+-- 
+2.56.0.windows.2
+
