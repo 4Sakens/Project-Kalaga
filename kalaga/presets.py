@@ -136,6 +136,12 @@ _WINDOW_SHAPE = {
     "VICTORY_WINDOW_TAILS": "1",
 }
 
+# rdna 0124: objects smaller than 2 px are culled earlier on the engine side.
+# Measured 2026-11-29 in the Chapter I boat: 6.90/6.10 fps off against 8.60/
+# 6.50 on in the two pairs, draws and picture unchanged (nothing visible lost
+# at 300/450 s); patches/UPSTREAM-PRS.md.
+_SMALL_CULL = {"VICTORY_SMALL_CULL": "2.0"}
+
 # How it plays, for every VIctory-RDNA and Belobug preset:
 # - The world at real speed below 15 fps. The title never steps the world
 #   more than 1/15 s a frame, so at 8 fps it runs at half speed (Vice-Tay
@@ -306,7 +312,7 @@ PRESETS: dict[str, Preset] = {
             # _WINDOW_SHAPE: the memory the crash report points at (4 GB of
             # windows, 2.6 GB of it whole cells nobody read).
             env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K, **_EIGHT_GB_SERIES_X, **_SIX_CORES,
-                 **_WINDOW_SHAPE, "VICTORY_ASK_GAP_KB": "1024"},
+                 **_SMALL_CULL, **_WINDOW_SHAPE, "VICTORY_ASK_GAP_KB": "1024"},
         ),
         Preset(
             name="rx7600-rdna-balanced",

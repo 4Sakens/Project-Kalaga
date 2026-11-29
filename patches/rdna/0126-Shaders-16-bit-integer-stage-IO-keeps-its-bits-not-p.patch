@@ -1,0 +1,116 @@
+From 29db73ccdaa183b19ae3eee0a0a085fdb66819f8 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sat, 28 Nov 2026 22:37:53 -0500
+Subject: [PATCH 4/5] Shaders: 16-bit integer stage IO keeps its bits, not
+ passed through f16
+
+VS/MS exports and PS flat inputs of 16-bit integer attributes are widened /
+masked as integers instead of going through legacyF16ToF32 and back, which
+changed bit patterns that are NaNs or denormals as halves. Float16 attributes
+are unchanged. Hand port of Marvisak/VIctory#3805 (this tree's flat-input
+path is laid out differently; the synthetic test file is not in this tree).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/lower.rs | 75 +++++++++++++++++++------
+ 1 file changed, 58 insertions(+), 17 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 0bcf097..302ec21 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -11727,17 +11727,35 @@ impl<'a> Lower<'a> {
+                     let lo = to_f16(self, f);
+                     self.low_half(inst, reg, lo)
+                 } else if matches!(eval, Eval::Mode(1)) {
+-                    // The whole dword of a flat input: both halves.
++                    // The whole dword of a flat input: both halves. A float16
++                    // element is rounded back to 16 bits; a 16-bit integer one
++                    // keeps its bits (Marvisak/VIctory#3805).
+                     let h = 2 * attribute.channel;
+                     let z = self.s.m.i32(0);
+-                    let lo = match half(self, h)? {
+-                        Some(f) => to_f16(self, f),
+-                        None => z,
+-                    };
+-                    let hi = match half(self, h + 1)? {
+-                        Some(f) => to_f16(self, f),
+-                        None => z,
++                    let bits = |l: &mut Self, h: u8| -> Result<Option<V>, Why> {
++                        let src = if pack2 {
++                            packed_half(&l.s.inputs, &packs, attribute.row, h)
++                        } else {
++                            h.is_multiple_of(2).then_some((attribute.row, h / 2))
++                        };
++                        let Some((row, ch)) = src else {
++                            return Ok(None);
++                        };
++                        let float = l
++                            .find_input(row, ch)
++                            .is_none_or(|(id, _)| l.s.inputs[id].comp == 9);
++                        if float {
++                            let f = total(l, row, ch)?;
++                            Ok(Some(to_f16(l, f)))
++                        } else {
++                            let x = l.eval_channel(row, ch, eval)?;
++                            let x = l.as_int(x);
++                            let mask = l.s.m.i32(0xFFFF);
++                            Ok(Some(l.s.m.bin(l.cur, Bin::And, x, mask)))
++                        }
+                     };
++                    let lo = bits(self, h)?.unwrap_or(z);
++                    let hi = bits(self, h + 1)?.unwrap_or(z);
+                     let k16 = self.s.m.i32(16);
+                     let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
+                     self.s.m.bin(c, Bin::Or, lo, hi)
+@@ -13513,18 +13531,41 @@ impl<'a> Lower<'a> {
+         };
+         for (id, col, value, half) in stores {
+             let mut x = self.i32_of(value)?;
++            let comp = elements(self, primitive)[id].comp;
+             if let Some(high) = half {
+-                // An f16 half, declared a 32-bit float on the host.
+                 let c = self.cur;
+-                if high {
+-                    let k16 = self.s.m.i32(16);
+-                    x = self.s.m.bin(c, Bin::LShr, x, k16);
++                let k16 = self.s.m.i32(16);
++                // Marvisak/VIctory#3805: only a float16 half goes through f16;
++                // 16-bit integer halves keep their bits, widened as integers.
++                match comp {
++                    // An f16 half, declared a 32-bit float on the host.
++                    9 => {
++                        if high {
++                            x = self.s.m.bin(c, Bin::LShr, x, k16);
++                        }
++                        let f32t = self.s.t.f32;
++                        let f = self
++                            .s
++                            .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
++                        x = self.as_int(f);
++                    }
++                    // A 16-bit signed integer half, sign-extended to 32 bits.
++                    4 => {
++                        if !high {
++                            x = self.s.m.bin(c, Bin::Shl, x, k16);
++                        }
++                        x = self.s.m.bin(c, Bin::AShr, x, k16);
++                    }
++                    // A 16-bit unsigned integer half, zero-extended to 32 bits.
++                    _ => {
++                        if high {
++                            x = self.s.m.bin(c, Bin::LShr, x, k16);
++                        } else {
++                            let mask = self.s.m.i32(0xFFFF);
++                            x = self.s.m.bin(c, Bin::And, x, mask);
++                        }
++                    }
+                 }
+-                let f32t = self.s.t.f32;
+-                let f = self
+-                    .s
+-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+-                x = self.as_int(f);
+             }
+             let pixel = self.s.pixel;
+             let el = &mut elements(self, primitive)[id];

@@ -1124,3 +1124,73 @@ write-fault handler has no shared opening state and no plane upload path);
 foxhound#23 / DexNom#182 XAsync race (conflicts in xasync.rs; rare); foxhound#36
 (1,600 lines, CPU side, different tree); Marvisak#2549 (alias writes dropped
 on remap; conflicts in watch.rs - worth a dedicated port).
+
+## Backlog item A, up12: five sibling-tree ports, built, tested and measured (2026-11-29)
+
+Five commits that had been left unbuilt on branch `up12` (worktree
+`D:\VIctory-RDNA-up12`, `kalaga-prs` `b9efb7a` plus them) are now built with
+the GNU toolchain, tested, measured and exported as rdna 0123-0127:
+
+| # | Port | What it changes | Switch |
+|---|---|---|---|
+| 0123 | trustno1-coder/VIctory-NVIDIA `532127a7` (after TaynanGT/Vice-Tay `3c83a339`; NVIDIA #71) | `s_min_i32`/`s_max_i32` set SCC to their comparison, not to whether the result is zero: a select or branch behind them could take the wrong side. Shader cache key bumped (`kalaga-sminmax-scc-1`) | always |
+| 0124 | Marvisak/VIctory #3817 (lucaseddd; `engine.rs` and `site_patch.rs` from ToLIManl/VIctory-Hydra `85e7e07`, GPL-3.0) | byte-verified engine patches: `VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`, `VICTORY_VEHICLE_LOD_BIAS`, `VICTORY_LOW_SHADOWS`, `VICTORY_LOW_VOLUMETRIC`; every site compared byte for byte first, all off unless set | all opt-in |
+| 0125 | DexNom/VIctory #205 | `v_mad_u64_u32`'s carry computed on the dwords: as one i64 compare, AMD's DXIL compiler answers the carry wrong where the addend shares a register with the second factor (124 of 324 cases on an RX 7900 XT; WARP is right) | always |
+| 0126 | Marvisak/VIctory #3805, hand port | 16-bit integer stage IO keeps its bits: VS/MS exports and PS flat inputs are widened/masked as integers instead of going through `legacyF16ToF32` and back, which changes half patterns that are NaNs or denormals. Float16 attributes unchanged. The tree's flat-input path is laid out differently, so this is a hand port (the synthetic test file is not in this tree) | always |
+| 0127 | Marvisak/VIctory #3715 | Sampler LOD bounds follow RDNA2: a static sampler with an inverted range keeps `MIN_LOD`, and a runtime sampler with no mip filter reads LOD 0 (the console ignores its LOD fields). The two hardware tests need helpers this tree lacks; the unit tests are in | always |
+
+**Build and tests.** `cargo +1.98.1-x86_64-pc-windows-gnu test --no-fail-fast
+-p victory-shader -p victory-loader -p victory-gpu --target
+x86_64-pc-windows-gnu`: victory-gpu **456 passed**, 38 ignored; victory-shader
+**335 passed**, 5 ignored; victory-loader **59 passed**; its `title_dlls`
+integration **1 passed**. The `load_probe` integration test fails with
+"building hle-probe failed": the fixture's `build.rs` hands the linker MSVC-only
+`/DELAYLOAD:` and `delayimp`, which GNU `ld` cannot use. It fails the same way
+on `kalaga-prs` (`b9efb7a`) in a separate worktree, so it is pre-existing and
+unrelated to these ports.
+
+The five sites 0124 writes were also compared byte for byte with the retail
+image before any run: all five match game_scarlett_master.exe 1.0.2.1
+(`logs/pecheck.py`, RVA to file offset through the PE sections): small-object
+cull `+0x2243651`, LOD scale `+0x224360a`, vehicle LOD bias `+0x2243720`,
+shadow resolution `+0x1ce8bb0`, volumetric resolution `+0x1c9bea0`.
+
+**Measured** (Chapter I, the boat, diagnostics build, `rx7600-rdna-quality`
+Series X at 4K output drawn at 0.67, one game at a time through the game-slot
+queue; median of the last 25 frame lines with 1,000+ draws; config copies
+`logs/rdna-config.cull-off.toml`, `cull-on.toml` and `upbase.toml`, runner
+`logs/measure-up12part2.sh`):
+
+| Run | Build | Switch | prepare | fps | draws/frame |
+|---|---|---|---|---|---|
+| warm-up, 09:56 | up12 | none | 79.9 ms | 8.30 | 3,884 |
+| on 2, 10:54 | up12 | `VICTORY_SMALL_CULL=2.0` | 112.2 ms | 6.50 | 3,942 |
+| base 2, 11:04 | `kalaga-prs` `b9efb7a` | none | 125.5 ms | 5.90 | 3,870 |
+| off 1, 12:09 | up12 | none | 89.7 ms | 6.90 | 3,854 |
+| on 1, 12:20 | up12 | `VICTORY_SMALL_CULL=2.0` | 81.7 ms | 8.60 | 3,843 |
+| off 2, 12:31 | up12 | none | 110.3 ms | 6.10 | 3,920 |
+| base 1, 12:42 | `kalaga-prs` `b9efb7a` | none | 105.0 ms | 6.30 | 4,051 |
+
+The cull runs' logs show the site taking effect: `engine small-object cull
+threshold override (2.00) at title+0x2243651: Done`. The machine is shared:
+`prepare` time is what tells a quiet run from a loaded one (79.9 ms quiet,
+105-126 ms under other agents), and the same build with no switches scored 8.30
+and 6.90 in two such runs. The camera drifts with the frame rate, so
+draws/frame differ a little between runs.
+
+- **The set costs no fps.** off 2 (prep 110 ms) **6.10** against base 1
+  (`kalaga-prs`, prep 105 ms) **6.30**, with base 2 (prep 126 ms) 5.90 and the
+  warm-up 8.30. One run each; the differences are inside this machine's spread,
+  and none of them is a drop.
+- **Small-object cull.** off 1 **6.90** against on 1 **8.60** (prep 90/82 ms),
+  and off 2 **6.10** against on 2 **6.50** (prep 110/112 ms). Both pairs favour
+  the cull, but **draws/frame barely move** (3,843-3,942) and the same build
+  without switches scored 8.30 and 6.90 in two quiet-ish runs, so neither pair
+  is claimed as a measured gain. What is claimed: it does not slow the scene.
+
+**Picture.** Screenshots at 300 s and 450 s of off 1/on 1 and off 2/on 2: the
+boat, both characters and their clothes, the bridge, the treeline, the water
+and its sun glint, and the minimap are all present with the cull on; nothing
+visible disappeared in either pair. On that basis `VICTORY_SMALL_CULL=2.0` is
+in the `rx7600-rdna-quality` preset (rdna 0124 turns it into the engine site
+write; the variable alone does nothing on a build without 0124).

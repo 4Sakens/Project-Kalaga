@@ -1,0 +1,98 @@
+From a749f2bda40133b5f61ae14be9eb542f7097bcf9 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sat, 28 Nov 2026 22:37:53 -0500
+Subject: [PATCH 5/5] Shaders, GPU: sampler LOD bounds follow RDNA2
+
+An inverted static-sampler LOD range keeps MIN_LOD; a runtime sampler with
+no mip filter reads LOD 0. Port of Marvisak/VIctory#3715 (the two hardware
+tests need helpers this tree lacks; the unit tests are in).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/sampler.rs         | 16 +++++++++-------
+ crates/victory-shader/src/emit/sampler.rs | 15 +++++++++++++--
+ 2 files changed, 22 insertions(+), 9 deletions(-)
+
+diff --git a/crates/victory-gpu/src/sampler.rs b/crates/victory-gpu/src/sampler.rs
+index b6f7e1a..83ffa79 100644
+--- a/crates/victory-gpu/src/sampler.rs
++++ b/crates/victory-gpu/src/sampler.rs
+@@ -53,11 +53,13 @@ impl Fields {
+             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
+         };
+         let min_lod = finite_lod(self.min_lod, 0.0);
+-        // Without a mip filter the console clamps sampling to `min_lod`.
+-        let max_lod = if self.mip == 0 {
+-            min_lod
++        // Without a mip filter the console ignores the sampler's LOD fields
++        // and samples the base level. With one, its minimum wins an inverted
++        // range; D3D12's order would choose the maximum instead.
++        let (min_lod, max_lod) = if self.mip == 0 {
++            (0.0, 0.0)
+         } else {
+-            finite_lod(self.max_lod, min_lod).max(min_lod)
++            (min_lod, finite_lod(self.max_lod, min_lod).max(min_lod))
+         };
+         D3D12_SAMPLER_DESC {
+             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
+@@ -247,13 +249,13 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn mip_none_clamps_to_min_lod_and_inverted_lod_range_clamps() {
++    fn mip_none_ignores_lod_and_inverted_lod_range_clamps() {
+         let mut w = [0u32; 27];
+         w[3] = 0; // mip none
+         w[9] = 3.0f32.to_bits();
+         w[10] = 8.0f32.to_bits();
+         let d = console(&w, true);
+-        assert_eq!((d.MinLOD, d.MaxLOD), (3.0, 3.0));
++        assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
+ 
+         w[9] = f32::NAN.to_bits();
+         w[10] = 8.0f32.to_bits();
+@@ -263,7 +265,7 @@ mod tests {
+         w[9] = f32::INFINITY.to_bits();
+         w[10] = 8.0f32.to_bits();
+         let d = console(&w, true);
+-        assert_eq!((d.MinLOD, d.MaxLOD), (D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX));
++        assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
+ 
+         w[3] = 2; // linear mips
+         w[9] = 4.0f32.to_bits();
+diff --git a/crates/victory-shader/src/emit/sampler.rs b/crates/victory-shader/src/emit/sampler.rs
+index b54115f..4f556d9 100644
+--- a/crates/victory-shader/src/emit/sampler.rs
++++ b/crates/victory-shader/src/emit/sampler.rs
+@@ -73,11 +73,14 @@ impl StaticSampler {
+             (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2) | reduction << 7
+         };
+         let lod = |v: u32| v as f32 / 256.0;
+-        // Without a mip filter the base level is sampled.
++        // Without a mip filter the base level is sampled. With one, RDNA2
++        // applies the minimum after the maximum, so the minimum wins an
++        // inverted range; D3D12's order would choose the maximum instead.
+         let (min_lod, max_lod) = if mip == 0 {
+             (0.0, 0.0)
+         } else {
+-            (lod(bits(w[1], 0, 12)), lod(bits(w[1], 12, 12)))
++            let min = lod(bits(w[1], 0, 12));
++            (min, lod(bits(w[1], 12, 12)).max(min))
+         };
+         StaticSampler {
+             filter,
+@@ -198,6 +201,14 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn an_inverted_lod_range_keeps_min_lod() {
++        // Point mips, MIN_LOD 2.0 and MAX_LOD 0.0 in unsigned 4.8 fixed
++        // point. RDNA2's minimum wins the inverted range; D3D12's would not.
++        let s = StaticSampler::from_words([0x92, 0x200, 1 << 26, 0]);
++        assert_eq!((s.min_lod, s.max_lod), (2.0, 2.0));
++    }
++
+     #[test]
+     fn host_filter_keeps_other_filters_unchanged() {
+         for reduction in [0, 0x80, 0x100, 0x180] {

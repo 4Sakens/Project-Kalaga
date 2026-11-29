@@ -1,0 +1,82 @@
+From cd6a3b8cc252804b24f031eb6e47243e5d6128fc Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sat, 28 Nov 2026 22:13:52 -0500
+Subject: [PATCH 1/5] shader: s_min and s_max set SCC to their comparison
+
+It was whether the result is zero, so a select or branch behind them could
+take the wrong side. Port of trustno1-coder/VIctory-NVIDIA 532127a7 (after
+TaynanGT/Vice-Tay 3c83a339; reported in trustno1-coder/VIctory-NVIDIA#71).
+Shader cache key bumped so old translations are not reused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/shader_cache.rs       |  1 +
+ crates/victory-shader/src/emit/lower.rs      |  5 ++--
+ crates/victory-shader/src/emit/valu_tests.rs | 26 ++++++++++++++++++++
+ 3 files changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index eabd17d..53d3c11 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -140,6 +140,7 @@ fn build() -> [u8; BUILD_LEN] {
+         // Translations made before 16-bit table accesses moved their bits as
+         // integers (Kalaga rdna 0099) are not reused.
+         bytes.extend_from_slice(b"kalaga-half-bits-1\0");
++        bytes.extend_from_slice(b"kalaga-sminmax-scc-1\0");
+         // And which clean-up passes ran over the translated code.
+         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 1ad2cd1..4d7eeea 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -6906,8 +6906,9 @@ impl<'a> Lower<'a> {
+                     "s_min_i32" => pred::SLT,
+                     _ => pred::SGT,
+                 };
+-                let t = self.s.m.cmp(c, p, a, b);
+-                (self.s.m.select(c, t, a, b), None)
++                // SCC is the comparison, not whether the result is zero.
++                let first_wins = self.s.m.cmp(c, p, a, b);
++                (self.s.m.select(c, first_wins, a, b), Some(first_wins))
+             }
+             "s_abs_i32" => {
+                 let a = src32(self, 0)?;
+diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
+index eb35bff..7a581c3 100644
+--- a/crates/victory-shader/src/emit/valu_tests.rs
++++ b/crates/victory-shader/src/emit/valu_tests.rs
+@@ -300,6 +300,32 @@ fn scalar_quad_masks_pack_nibbles_and_set_scc() {
+     });
+ }
+ 
++/// `s_min` and `s_max` set SCC to the comparison of their operands: also when the result is
++/// zero, and not when the operands are equal.
++#[test]
++fn scalar_min_max_pass_the_comparison_to_conditional_select() {
++    // The flags of s_min_i32, s_min_u32, s_max_i32, s_max_u32.
++    let cases = [
++        ([0, 5, 0, 0], [1, 1, 0, 0]),
++        ([5, 0, 0, 0], [0, 0, 1, 1]),
++        ([7, 7, 0, 0], [0, 0, 0, 0]),
++        ([u32::MAX, 1, 0, 0], [1, 0, 0, 1]),
++        ([1, 0x8000_0000, 0, 0], [0, 1, 1, 0]),
++        ([0x8000_0000, 0, 0, 0], [1, 0, 0, 1]),
++    ];
++    let inputs = cases.map(|(input, _)| input);
++    for (column, opcode) in (0x06..=0x09).enumerate() {
++        let shader = build_valu_cs(&[
++            sop2(opcode, 2, 0, 1),   // s_min/max s2, s0, s1
++            sop2(0x0A, 3, 129, 128), // s_cselect_b32 s3, 1, 0
++            vop1(1, 0, sgpr(3)),     // v_mov_b32 v0, s3
++        ]);
++        run_cases(&shader, &inputs, |backend, i, _, got| {
++            assert_eq!(got, cases[i].1[column], "{backend}, opcode {opcode:#x}, case {i}");
++        });
++    }
++}
++
+ fn is_f16_nan(bits: u16) -> bool {
+     (bits & 0x7FFF) > 0x7C00
+ }
