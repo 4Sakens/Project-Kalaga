@@ -950,3 +950,34 @@ on the same diag build, same config, same save, 640 s runs, median of the last
 
 **Status: measured and rejected**, no patch. `cargo test -p victory-gpu` 449
 passed on the candidate; the worktree keeps the commit.
+## Twenty-third pass: geometry and mesh shaders, measured in the title (2026-11-29)
+
+Offline the pack leaves two groups: 195 geometry programs (merged ES+GS
+containers) and 71 mesh programs over D3D12's 32 KiB output limit. Before
+porting #400 (the geometry stack), the question was whether either group is
+asked for on screen. It was measured in the title rather than guessed:
+
+- The pipeline book on this machine (`VICTORY_PIPELINE_BOOK=1`) holds
+  **83,579 pipelines** created over the runs of 2026-11-24 to 11-28; their
+  19,112 distinct shaders are 1,167 vertex, 8,526 pixel, 2,734 compute and
+  6,685 mesh, and **no geometry shader at all** (nor hull, domain or
+  amplification). Container for container, **0 of the 195 geometry containers**
+  was ever created, while **50 of the 71 mesh containers** were (ped and skin
+  transforms, fire and transmission-fire variants, decals, mirror reflections,
+  the alpha prepass).
+- A Chapter I diagnostics run prints each batch of frames' draws dropped
+  without a host pipeline grouped by `stage hash`. Its only reasons are the
+  ray-tracing structure builder (off by design) and one refused compute
+  program; no geometry or mesh reason, and no translation failure, appears in
+  any of the 48 logs of 2026-11-28. A second run at 23:19, on the geom
+  worktree's own build with the book on, repeated it (88 world frame lines) and
+  left the book's shader counts unchanged.
+
+So #400 would change nothing on screen in these scenes and cannot raise the
+batch count (its own summary still says `195 stopped at GS emit`), and the 71
+mesh programs already draw here: this card creates all 71 pipelines, and only
+the offline validator refuses the 32 KiB signature. Nothing was ported and no
+translator code changed; the offline count stays **25,623 of 26,084 (98.23 %)**.
+
+`docs/shader-coverage.md`, "Do they matter on screen?", has the tables, the
+screenshots, and the format of the pipeline book for reproducing it.

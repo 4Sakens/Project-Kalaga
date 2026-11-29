@@ -1,8 +1,10 @@
 # Shader coverage: the retail pack, offline (2026-11-29)
 
 How many of GTA VI's console shader programs the fork translates and DXIL
-validates, what still fails, and what it would take to close the rest. No game
-was run: every number here is the offline translator over `shaders.rpf`.
+validates, what still fails, and what it would take to close the rest. The
+counts are the offline translator over `shaders.rpf`; the section "Do they
+matter on screen?" is measured in the title, and no translator code was
+changed.
 
 ## What was run
 
@@ -150,10 +152,96 @@ all of it, the pair translates into a vertex and a geometry shader and makes
 host pipelines for all 195 containers. It is unmerged, and *even there* the
 batch tool still shows the geometry programs as failing: its own summary says
 `195 stopped at GS emit`, because the batch cannot pair the halves. So no
-batch-visible count is gained by porting it; the gain is in game (geometry
-pipelines that exist instead of being dropped), and it has never been seen in
-the title — #400's author reports no geometry pipeline was created in their
-runs.
+batch-visible count is gained by porting it; any gain would be in game
+(geometry pipelines that exist instead of being dropped), and no geometry
+pipeline has ever been seen in the title — #400's author reports none in
+their runs, and the measurement below finds none here.
+
+## Do they matter on screen? (measured in the title)
+
+Before writing an emitter, the two groups were measured in the title. The
+preset was `rx7600-rdna-quality` (Series X, 4K output at 0.67 render scale) on
+the diagnostics build, which prints each batch of frames' draws dropped
+without a host pipeline grouped by shader (`stage hash`) and can keep every
+pipeline the title creates (`VICTORY_PIPELINE_BOOK=1`).
+
+### What the title has ever created
+
+The pipeline book this machine kept for the runs of 2026-11-24 to 11-28
+(`%LOCALAPPDATA%\victory\cache\pipelines\known-pipelines.bin`) holds
+**83,579 pipelines**. Their distinct shaders, by stage:
+
+| Stage | Distinct shaders |
+|---|---|
+| Vertex | 1,167 |
+| Pixel | 8,526 |
+| Compute | 2,734 |
+| Mesh | 6,685 |
+| Geometry | **0** |
+
+Hull, domain and amplification are zero too: the console build's tessellation
+is mesh work. Matching the containers themselves, not the names, gives the two
+groups directly:
+
+| Group | Containers | Ever created by the title |
+|---|---|---|
+| Geometry (the 195) | 195 | **0** |
+| Mesh over 32 KiB (the 71) | 71 | **50** (26 of the 38 program names) |
+
+The 50 mesh containers that are used are real work: ped and skin transforms,
+fire and transmission-fire variants, decals, mirror reflections and the alpha
+prepass. They are asked for, and they draw, because this card creates all 71
+pipelines (Group 1).
+
+### What the frame logs say
+
+A diagnostics run on 2026-11-28 22:04 (630 s, timed out at 640 s) went through
+the start screens and loading into Chapter I ("Gone Fishing", the boat) and
+stayed in the world. Its per-reason drop lines, every few seconds, contain
+only:
+
+| Reason printed | Per frame |
+|---|---|
+| `a stage of the ray-tracing structure builder, which is off` | up to ~900 |
+| `refused [compute 39f0e9aeb156a61c]` | ~1 |
+| `being made` | start-up only |
+
+No geometry or mesh shader appears among the reasons. Across the 84 frame
+lines with 1,000+ draws in that run, draws dropped without a host pipeline are
+66 at the least, 130 at the median and 921 at most per frame, all of it the two
+reasons above. All 48 logs of 2026-11-28 hold **no** `shader does not
+translate` line at all and no `stage="geometry"`: by then every shader the
+title asked for translated.
+
+A second run on 2026-11-28 23:19 (this worktree's own diagnostics build, 700 s
+from boot, pipeline book on) repeated it across 88 world frame lines: no
+translation failure, no geometry or mesh reason among the drops, 59 at the
+least, 83 at the median and 333 at most per frame, and the book's shader
+counts were identical before and after it — 19,112 shaders, still none
+geometry.
+
+### What it looks like
+
+The 450-second screenshot (`logs\shot-abold1-2.png` on this machine) is the
+Chapter I boat: both characters, the outboard, water, the shoreline with grass
+and trees, the HUD. Nothing in it is attributable to either group, and the
+300-second frame is the mission's own map (`GONE FISHING`), not a missing
+surface. The only passes absent by design in these measurements are the
+ray-tracing structure builder's. The second run's 540-second screenshot
+(`logs\shot-geom-540.png`) shows the same boat under way across the water.
+
+### What this means
+
+- **The 195 geometry programs are never asked for.** Porting #400 would change
+  nothing on screen in these scenes, and it cannot raise the batch count:
+  #400's summary still prints `195 stopped at GS emit` because the batch cannot
+  pair the halves.
+- **The 71 mesh programs are asked for and already draw.** The 32 KiB check
+  refuses them in the batch; this driver does not. #397 would only matter on a
+  driver that enforces the cap.
+- The scenes measured are the start screens, loading and Chapter I, plus every
+  session the book recorded. A scene not yet reached could still create a
+  geometry pipeline; nothing recorded on this machine does.
 
 ## What was tried and is not the answer
 
@@ -170,18 +258,21 @@ runs.
 
 None. No translator change was made in this pass, and two independent runs of
 the full pack print the same per-program outcomes (25,623 validated), so every
-program that validated before still does.
+program that validated before still does. In the title, the runs above see no
+geometry or mesh shader among their dropped draws.
 
 ## Still needed
 
-- **In-game verification of anything here.** No game was launched (offline
-  only), so nothing about the picture is claimed.
-- **The 71 mesh programs** need #397 (or an equivalent linked packing) ported
-  and then exercised in the title; until then they draw on this driver but are
-  not "translated and validated" by the batch.
-- **The 195 geometry programs** need the #400 stack, the largest remaining
-  shader work in the tree; it pairs the halves at pipeline creation, so the
-  batch cannot measure it at all.
+- **Wider scene coverage.** The measured runs cover the start screens,
+  loading and Chapter I, plus everything the pipeline book recorded; a scene
+  not yet reached could still create a geometry pipeline. Nothing recorded on
+  this machine does.
+- **The 71 mesh programs** are asked for here (50 of the 71 containers) and all
+  71 draw on this card. #397 would only matter on a driver that enforces the
+  32 KiB cap, and it cannot be measured offline because the pair is known only
+  at pipeline creation.
+- **The 195 geometry programs** are unused in the measured scenes: #400 would
+  change nothing on screen, and it would not raise the batch count either.
 
 ## Reproduce
 
@@ -200,3 +291,10 @@ VICTORY_DXIL=D:/projectz-deps/dxc/dxil.dll VICTORY_HOST_RDNA=1 \
 hashed label contains the 16 hex digits), and `VICTORY_EMIT_DUMP=<dir>` (outside
 the repository) writes each emitted shader; `VICTORY_FAIL_DUMP` and
 `VICTORY_DUMP_MATCH=<dir>;<text>` take containers for inspection.
+
+The title's own record can be read without the game: `known-pipelines.bin` is a
+sequence of a `u32` length, then 16 key bytes, a `u8` stage count, that many
+`(u8 stage, 32-byte hash)` pairs, a graphics flag and its state;
+`known-shaders.bin` is `u8 stage, 32-byte hash, u32 length, container`. Stage
+numbers are 0 vertex, 1 pixel, 2 domain, 3 hull, 4 geometry, 5 compute,
+6 amplification, 7 mesh.
