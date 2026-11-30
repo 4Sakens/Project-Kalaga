@@ -1742,10 +1742,39 @@ lines carry `without_upscale`, `ui_lost`, `ui_early`, `inputs_not_kept` and
 `FidelityFX frame generation: N frames shown in ... (X fps displayed)` is the
 proxy's own present count, generated frames included.
 
-### Measured (2026-11-30)
+### What runs so far (2026-11-30): no generated frame yet
 
-Pending the booking's runs (the queue is shared); this section is filled from
-`logs/measure-framegen.log` and the captures in `logs/framegen-run/`.
+The port is built and unit-tested, but it has not put a generated frame on
+screen, and this section says so rather than a number. Diag build `ca97c1e`
+(the patch below), the quality preset (`VICTORY_FSR_4K=quality`, 4K output at
+2/3), configs `logs/rdna-config.framegen{,-fsr,-notearing,-fence,-debug}.toml`
+over a copy of the saves (`logs/pc-data-framegen`), all through the game-slot
+queue:
+
+| run | switches | result |
+|---|---|---|
+| FSR 4K alone, 150 s (twice) | `VICTORY_FSR_4K=quality` | the title ran; 13 presents, boot-time shader translation, the run ended at its timeout, no crash |
+| FSR 4K + frame generation, 36 s (twice) | `+VICTORY_FRAMEGEN=1` | the title aborted 36 s in, both times at the same place: `0xC0000005` at `victory-image+0x2215c35`, which is the image's own deliberate abort path (`mov dword ptr [0], 0; int3`), not a random fault |
+
+The abort happens while the title is still translating its boot pipelines,
+before its first upscale dispatch: no generator context was created, no
+`frames shown in` line was written, so the proxy's present count never
+advanced and no frame was generated. The only difference from the FSR-only
+runs is that the presenter's swap chain is FidelityFX's proxy
+(`provider="3.1.7"`), created on the title's queue. The frames it had
+presented (3) were presented through the proxy; the title then aborted about
+30 s later, the shape of its own watchdog.
+
+That leaves displayed fps, frame-time p50/p99 and the motion captures (boat
+wake, HUD, subtitles, camera turns) unmeasured: there is nothing to measure.
+`VICTORY_FRAMEGEN` stays off by default, so no run that does not ask for it is
+affected — the FSR 4K runs above are the same build and preset without it.
+
+What the next run has to separate: the proxy's own presentation thread against
+the title's watchdog (a plain flip swap chain without `ALLOW_TEARING`, the
+fence-wait pacing, and the D3D12 debug layer's message are queued as
+`logs/probe-framegen3.sh`). Until one of those runs reaches gameplay, this is
+an experimental, opt-in port, not a measured frame generator.
 
 ## Allocation churn: what a frame creates, and the 25 ms a warm pool takes off it (rdna 0147, 2026-11-30)
 

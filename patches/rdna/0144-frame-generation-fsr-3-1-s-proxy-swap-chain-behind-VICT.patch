@@ -1,4 +1,4 @@
-From dfa89218a3b907dcca3365ce5ad1f9b4bb945aa0 Mon Sep 17 00:00:00 2001
+From ee00462a3e623a7bf4fbe873c44ec8799542ab53 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Mon, 30 Nov 2026 16:47:51 -0500
 Subject: [PATCH] Frame generation: FSR 3.1's proxy swap chain, fed by the
@@ -21,13 +21,13 @@ and no EMA of ours (the FSR 3.1.7 provider times the pair).
  apps/victory/src/run.rs                      |    8 +-
  crates/victory-gpu/src/draw.rs               |   67 +
  crates/victory-gpu/src/external.rs           |   43 +
- crates/victory-gpu/src/framegen.rs           | 1699 ++++++++++++++++++
+ crates/victory-gpu/src/framegen.rs           | 1700 ++++++++++++++++++
  crates/victory-gpu/src/host.rs               |   74 +-
  crates/victory-gpu/src/lib.rs                |    3 +
  crates/victory-gpu/src/pipeline/host.rs      |   16 +
  crates/victory-gpu/src/resource.rs           |    9 +
  crates/victory-hle/src/modules/fidelityfx.rs |  118 +-
- 9 files changed, 2012 insertions(+), 25 deletions(-)
+ 9 files changed, 2013 insertions(+), 25 deletions(-)
  create mode 100644 crates/victory-gpu/src/framegen.rs
 
 diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
@@ -197,10 +197,10 @@ index 25b4803..08470dc 100644
  /// The producer recorded its output on the host's command list.
 diff --git a/crates/victory-gpu/src/framegen.rs b/crates/victory-gpu/src/framegen.rs
 new file mode 100644
-index 0000000..571493f
+index 0000000..6d6b703
 --- /dev/null
 +++ b/crates/victory-gpu/src/framegen.rs
-@@ -0,0 +1,1699 @@
+@@ -0,0 +1,1700 @@
 +//! AMD FidelityFX frame generation for frames the title upscales
 +//! (`VICTORY_FRAMEGEN=1` beside `VICTORY_FSR_4K` and
 +//! `VICTORY_FIDELITYFX_DIR`). The title asks for no frame generation; the
@@ -1568,19 +1568,20 @@ index 0000000..571493f
 +            }
 +            self.ui_registered = ui.is_some();
 +        }
-+        if !drop && !self.ui_seen {
-+            // Nothing tells the HUD from the frame yet: a generated frame
-+            // would smear it. Present the real one and let the next frame's
-+            // full-screen UI draw be captured (the capture needs `ARMED`;
-+            // VICTORY_FRAMEGEN_UI=0 generates anyway).
-+            UI_LOST.fetch_add(1, Ordering::Relaxed);
-+            ARMED.store(true, Ordering::Release);
-+            return false;
-+        }
 +        let Some(input) = input else {
 +            WITHOUT.fetch_add(1, Ordering::Relaxed);
 +            return false;
 +        };
++        if !drop && !self.ui_seen {
++            // The upscale that would be generated for has no UI layer yet:
++            // a generated frame would smear the HUD still in its colour.
++            // Present the real one and let the next frame's full-screen UI
++            // draw be captured (the capture needs `ARMED`; without an
++            // upscale nothing is generated, so none is armed for).
++            UI_LOST.fetch_add(1, Ordering::Relaxed);
++            ARMED.store(true, Ordering::Release);
++            return false;
++        }
 +        if drop && self.generator.is_none() {
 +            self.inputs = Some(input);
 +            return false;

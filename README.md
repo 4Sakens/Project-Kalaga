@@ -86,12 +86,20 @@ Windows settings (AFMF frame generation, Anti-Lag, page file):
 
 ### Frame generation (opt-in, `VICTORY_FRAMEGEN`)
 
-The rdna runtime can insert AMD FSR 3.1 generated frames between the title's
-own, so the screen shows about twice the frames the title renders. It is off
-by default and needs the title's upscale to be ours (`VICTORY_FSR_4K`): that
+The rdna runtime is being taught to insert AMD FSR 3.1 generated frames
+between the title's own, for about twice the frames on screen. It is off by
+default and needs the title's upscale to be ours (`VICTORY_FSR_4K`): that
 dispatch is where the depth, motion vectors and camera come from. The
 launcher's preset does both, and its `--framegen` switch turns it on for any
 preset:
+
+> **Status, 2026-11-30: no generated frame yet.** The port builds, its unit
+> tests pass, and `VICTORY_FSR_4K` alone runs; with `VICTORY_FRAMEGEN=1` on
+> top the title aborts 36 s into boot, inside its own abort path, before its
+> first upscale. The proxy swap chain's presence is the only difference, and
+> the run that isolates it is queued. Nothing off this path is affected —
+> see [docs/performance.md](docs/performance.md) ("Frame generation") for the
+> two runs and the offset.
 
 ```powershell
 python -m kalaga launch --preset rx7600-rdna-framegen-6core
