@@ -334,6 +334,18 @@ The fps A/B is run 5 (caps off) against run 6 (caps on), same build and tour.
 - `victory-hle`'s `gameinput`: the stand-in pad presses exactly what the key
   map says (`the_pad_presses_what_the_key_map_says`), so a prompt and the
   input layer cannot disagree.
+- `kalaga/promptmovie.py` (`tests/test_promptmovie.py`): the archive scan finds
+  a movie by the sprites it exports, at any offset; the meta round-trips; a
+  key map file's first keys replace the defaults (and it says what it cannot
+  draw); `build` keeps the title's non-drawing tags and the same length; the
+  sprites drawn back differ from their pictures by under 1 %; `prepare` writes
+  the movie and its meta; and the table equals `keymap.rs`'s `default_map`
+  (read from the checkout, skipped where there is none).
+- `crates/victory-hle/src/modules/promptmovie.rs`: `VICTORY_PC_PROMPT_MOVIE`
+  names a file, `1`/`true` means the movie beside the runtime and `off`/`0` is
+  off; the meta must name a real stream; a read is matched by archive, offset
+  and inflated size, and not by a different one; a replacement must be the
+  length of the stream it replaces.
 - `crates/victory-gpu/src/keycaps.rs`: a synthetic prompt draw (a disc drawn
   twice, its letter, the text after it) becomes one cap in the disc's own
   rectangle, with the right label; a disc drawn once (fill and ring in one

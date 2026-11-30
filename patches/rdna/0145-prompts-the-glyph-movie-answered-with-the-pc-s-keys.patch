@@ -1,4 +1,4 @@
-From c584f16629f5ef9face565f99a8067dcb9732f36 Mon Sep 17 00:00:00 2001
+From 723ba895577426996d1141d6142efb5e85c55b24 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Mon, 30 Nov 2026 16:58:48 -0500
 Subject: [PATCH] prompts: the title's glyph movie answered with this PC's keys
@@ -16,16 +16,16 @@ A pad as the last device used gets the title's own movie back.
 
 The movie and its .meta (the archive, the offset and the inflated size) sit
 beside victory.exe. VICTORY_PC_PROMPT_MOVIE names another file, and off (or
-0) turns the answer off; unset, it is on when VICTORY_KBM_GTA is. A read of
-a same-sized stream at another offset warns once, which is what a game
-update that moves the movie looks like. The key caps are deliberately left
-alone: a served movie has no Xbox discs for them to redraw, and if the title
-rejects a replacement its prompts still get the caps.
+0, false, no) turns the answer off; unset, it is on when VICTORY_KBM_GTA is.
+A read of a same-sized stream at another offset warns once, which is what a
+game update that moves the movie looks like. The key caps are deliberately
+left alone: a served movie has no Xbox discs for them to redraw, and if the
+title rejects a replacement its prompts still get the caps.
 ---
  crates/victory-hle/src/modules/dstorage.rs    |  31 +-
  crates/victory-hle/src/modules/mod.rs         |   1 +
- crates/victory-hle/src/modules/promptmovie.rs | 370 ++++++++++++++++++
- 3 files changed, 401 insertions(+), 1 deletion(-)
+ crates/victory-hle/src/modules/promptmovie.rs | 378 ++++++++++++++++++
+ 3 files changed, 409 insertions(+), 1 deletion(-)
  create mode 100644 crates/victory-hle/src/modules/promptmovie.rs
 
 diff --git a/crates/victory-hle/src/modules/dstorage.rs b/crates/victory-hle/src/modules/dstorage.rs
@@ -105,10 +105,10 @@ index 4aba794..94735c1 100644
  pub mod storage;
 diff --git a/crates/victory-hle/src/modules/promptmovie.rs b/crates/victory-hle/src/modules/promptmovie.rs
 new file mode 100644
-index 0000000..79c869b
+index 0000000..098c296
 --- /dev/null
 +++ b/crates/victory-hle/src/modules/promptmovie.rs
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,378 @@
 +//! PC key and mouse prompts by replacing the title's button glyph movie.
 +//!
 +//! The title draws every prompt from one Scaleform movie, `input_icons.gfx`,
@@ -180,9 +180,15 @@ index 0000000..79c869b
 +
 +fn source(value: Option<std::ffi::OsString>) -> Source {
 +    match value {
-+        Some(v) if v == "off" || v == "0" => Source::Off,
 +        Some(v) if v.is_empty() => Source::Search,
 +        Some(v) if flag(&v.to_string_lossy()) => Source::Search,
++        Some(v) if matches!(
++            v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
++            "off" | "0" | "false" | "no"
++        ) =>
++        {
++            Source::Off
++        }
 +        Some(v) => Source::File(PathBuf::from(v)),
 +        None => {
 +            if std::env::var("VICTORY_KBM_GTA").is_ok_and(|v| flag(&v)) {
@@ -442,6 +448,8 @@ index 0000000..79c869b
 +    fn a_variable_names_a_file_or_turns_the_set_off() {
 +        assert_eq!(source(Some("".into())), Source::Search);
 +        assert_eq!(source(Some("1".into())), Source::Search, "=1 means on, not a file named 1");
++        assert_eq!(source(Some("OFF".into())), Source::Off, "off is off in any case");
++        assert_eq!(source(Some(" 0 ".into())), Source::Off);
 +        assert_eq!(source(Some("true".into())), Source::Search);
 +        assert_eq!(source(Some("off".into())), Source::Off);
 +        assert_eq!(source(Some("0".into())), Source::Off);
