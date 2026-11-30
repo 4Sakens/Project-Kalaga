@@ -1769,13 +1769,15 @@ the same pooling fix for the same reason; read for design, no code taken.
 What this patch adds (`crates/victory-gpu/src/churn.rs`, `host.rs`,
 `texback.rs`, `ab.rs`, `crates/victory-hle/src/modules/xmem.rs`):
 
-* **the counts** (`VICTORY_CHURN=1`): `CreateCommittedResource` by kind
-  (upload, read-back, shared, card-visible, UAV), `CreateHeap`,
-  `CreatePlacedResource`, `Map`/`Unmap`, releases, the pools' takes/gives, the
-  title's `XMemMapPhysicalPages`(Scatter) calls, pages, no-ops and
-  milliseconds, and the milliseconds inside the creates — a sentence and a
-  machine line (`churn counts:`) once a second, the latter read by
-  `scripts/churnreport.py`;
+* **the counts** (`VICTORY_CHURN=1`): the host's upload and read-back buffers
+  (two of the tree's `CreateCommittedResource` sites: `host::upload_buffer`,
+  `Host::read_back_buffer`), their `Map`/`Unmap`, releases, the pools'
+  takes/gives/let-goes, the title's `XMemMapPhysicalPages`(Scatter) calls,
+  pages, no-ops and milliseconds, and the milliseconds inside the creates — a
+  sentence and a machine line (`churn counts:`) once a second, the latter read
+  by `scripts/churnreport.py`. Heaps, placed resources and the shared/card/UAV
+  kinds have counters and fields but no site reports yet; a 0 for them is
+  "not instrumented", and the module's doc says so;
 * **two size-class pools** (`VICTORY_UPLOAD_POOL`, `VICTORY_READBACK_POOL`),
   warm floor two a class, 64 MB cap, a buffer filed at its class and given
   back only when the list that held it is dropped, after the wait; the fence
@@ -1795,9 +1797,9 @@ submission number it was given back under and is not handed out until the
 completion counter has reached it.
 
 Measured at Chapter I's boat (six runs in one booking, diag build,
-`docs/performance.md`'s "Allocation churn" section): a frame commits 21-22
-resources, 19 of them read-backs, and maps/unmaps about as many, 25-66 ms of
-kernel time on the threads that record texture read-backs; the read-back pool
+`docs/performance.md`'s "Allocation churn" section): a frame makes 21-22 host
+upload and read-back buffers, 19 of them read-backs, and maps/unmaps about as
+many, 25-66 ms of kernel time on the threads that record texture read-backs; the read-back pool
 serves 98.7% of 40,112 asks from 17-26 kept buffers and turns 27-28 ms of
 creation into 2; the upload pool serves none of its 7,567 asks as filed; the
 title's remaps are a loading cost (1,884,914 calls, 192 s, 0 already in place).

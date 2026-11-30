@@ -1,4 +1,4 @@
-From 0f7802df7d5e3ced07d7a256a3d335bdb011d71d Mon Sep 17 00:00:00 2001
+From 72aab3d8adc3633239a289f04fcb627be329a775 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Mon, 30 Nov 2026 16:57:13 -0500
 Subject: [PATCH] allocation churn: what a frame creates, warm pools for
@@ -8,9 +8,13 @@ A frame at Chapter I's boat is card-bound, but the host still creates and
 frees D3D12 resources every frame: a read-back buffer for every texture the
 title reads on the CPU, an upload buffer per copy, and Map/Unmap for both.
 
-- `churn`: counts committed resources by kind, heaps, placed resources,
-  Map/Unmap, pool takes/gives/let-goes and the title's page mappings with
-  their no-ops and milliseconds, per report period (`VICTORY_CHURN=1`).
+- `churn`: counts the host's upload and read-back buffers (two of the tree's
+  CreateCommittedResource sites: host::upload_buffer and read_back_buffer),
+  their Map/Unmap, releases, the pools' takes/gives/let-goes, and the title's
+  page mappings with their no-ops and milliseconds, per report period
+  (`VICTORY_CHURN=1`). The other kinds, heaps and placed resources have their
+  counters and report fields but no site reports yet, and the module says so:
+  their 0 is "not instrumented".
 - `VICTORY_UPLOAD_POOL` / `VICTORY_READBACK_POOL`: size-class pools with
   warm floors and a byte cap. Buffers are given back only when the list is
   reset or dropped (after the wait) and a pool hands one out only when the
@@ -21,25 +25,25 @@ title reads on the CPU, an upload buffer per copy, and Map/Unmap for both.
   one lock, not one XMemMapPhysicalPages call a page.
 
 All four switches are off by default. Measured at the boat (6 runs, one
-booking): 21-22 committed resources a frame and 25-66 ms inside the creates;
-the read-back pool serves 98.7% of 40,112 asks and turns 27-28 ms a frame of
-creation into 2; the upload pool serves none as filed; 0 of 1,884,914
-XMemMapPhysicalPages calls were already in place. No frame time moved, so no
-switch is in the preset. RAZDA4A-XEN's changelog and eikkapine/victory-amd
-ecd57c1d measured the same pooling on the same problem; the fences here are
-ours.
+booking): 21-22 host upload + read-back buffers a frame, 19 of them
+read-backs, and 25-66 ms inside the creates; the read-back pool serves 98.7%
+of 40,112 asks and turns 27-28 ms a frame of creation into 2; the upload pool
+serves none as filed; 0 of 1,884,914 XMemMapPhysicalPages calls were already
+in place. No frame time moved, so no switch is in the preset. RAZDA4A-XEN's
+changelog and eikkapine/victory-amd ecd57c1d measured the same pooling on the
+same problem; the fences here are ours.
 ---
  crates/victory-gpu/src/ab.rs           |  22 +-
- crates/victory-gpu/src/churn.rs        | 806 +++++++++++++++++++++++++
+ crates/victory-gpu/src/churn.rs        | 820 +++++++++++++++++++++++++
  crates/victory-gpu/src/host.rs         |  66 +-
  crates/victory-gpu/src/lib.rs          |   1 +
  crates/victory-gpu/src/texback.rs      |   9 +
  crates/victory-hle/src/modules/xmem.rs |  62 +-
- 6 files changed, 945 insertions(+), 21 deletions(-)
+ 6 files changed, 959 insertions(+), 21 deletions(-)
  create mode 100644 crates/victory-gpu/src/churn.rs
 
 diff --git a/crates/victory-gpu/src/ab.rs b/crates/victory-gpu/src/ab.rs
-index 56922e4..b6733b2 100644
+index 56922e4f..b6733b20 100644
 --- a/crates/victory-gpu/src/ab.rs
 +++ b/crates/victory-gpu/src/ab.rs
 @@ -55,14 +55,20 @@ struct Phase {
@@ -93,10 +97,10 @@ index 56922e4..b6733b2 100644
  }
 diff --git a/crates/victory-gpu/src/churn.rs b/crates/victory-gpu/src/churn.rs
 new file mode 100644
-index 0000000..319adeb
+index 00000000..a92a7a47
 --- /dev/null
 +++ b/crates/victory-gpu/src/churn.rs
-@@ -0,0 +1,806 @@
+@@ -0,0 +1,820 @@
 +//! Allocation churn: what the host creates, maps and lets go, and the pools
 +//! that cut it.
 +//!
@@ -123,6 +127,14 @@ index 0000000..319adeb
 +//! The pools are off unless their switch names them (`VICTORY_UPLOAD_POOL`,
 +//! `VICTORY_READBACK_POOL`), and are A/B-able in a diagnostics build with
 +//! `VICTORY_AB=<seconds>,VICTORY_UPLOAD_POOL` like any other switch.
++//!
++//! What is wired today: [`made`] is called by `Host::upload_buffer` and
++//! `Host::read_back_buffer` only — two of this tree's many
++//! `CreateCommittedResource` sites — so the report's "upload" and "read-back"
++//! are a measurement and its "shared", "card" and "uav" are not. The same
++//! goes for heaps and placed resources: their counters ([`made_heap`],
++//! [`made_placed`]) exist and the report prints them, but no site calls them
++//! yet, so a 0 there means "not instrumented", not "none made".
 +//!
 +//! A pooled buffer is given back only once the submission that reads it has
 +//! finished: the host lists hand theirs back when they are reset or dropped,
@@ -223,19 +235,25 @@ index 0000000..319adeb
 +}
 +
 +/// A committed resource of `kind` (`UPLOAD`..`UAV`) of `bytes` was made, in
-+/// `ns` nanoseconds.
++/// `ns` nanoseconds. Only `UPLOAD` and `READ_BACK` are called today
++/// (`host::upload_buffer`, `Host::read_back_buffer`); the other kinds are
++/// declared for the sites that would report them.
 +pub(crate) fn made(kind: usize, bytes: u64, ns: u64) {
 +    CREATED[kind].fetch_add(1, Relaxed);
 +    CREATED_BYTES[kind].fetch_add(bytes, Relaxed);
 +    CREATED_NS[kind].fetch_add(ns, Relaxed);
 +}
 +
-+/// A heap or a placed resource was made, in `ns` nanoseconds.
++/// A heap or a placed resource was made, in `ns` nanoseconds. Nothing calls
++/// this yet: the report's heaps count is not a measurement until the
++/// `CreateHeap` sites do.
 +pub(crate) fn made_heap(ns: u64) {
 +    HEAPS.fetch_add(1, Relaxed);
 +    HEAP_NS.fetch_add(ns, Relaxed);
 +}
 +
++/// A placed resource was made. Nothing calls this yet: the report's placed
++/// count is not a measurement until the `CreatePlacedResource` sites do.
 +pub(crate) fn made_placed() {
 +    PLACED.fetch_add(1, Relaxed);
 +}
@@ -734,7 +752,7 @@ index 0000000..319adeb
 +        SCATTER.ns.swap(0, Relaxed),
 +    ];
 +    tracing::info!(
-+        "allocation churn per frame (VICTORY_CHURN=1): committed resources {:.1} in all ({}) and {:.1} heaps {:.2} ms, {:.1} placed; \
++        "allocation churn per frame (VICTORY_CHURN=1): host upload + read-back buffers {:.1} a frame ({}), and {:.1} heaps {:.2} ms, {:.1} placed (heaps and placed resources are not instrumented yet: no site reports); \
 +         {:.1} Map, {:.1} Unmap; pools {} (upload {} kept, read-back {} kept): {:.1} taken {:.1} MB, {:.1} given back, {:.1} let go {:.1} MB; \
 +         title mappings: XMemMapPhysicalPages {:.1} calls ({:.1} already in place, {:.1} pages of {:.0}) {:.2} ms, \
 +         Scatter {:.1} calls ({:.1} with pages in place, {:.1} of {:.0}) {:.2} ms",
@@ -904,7 +922,7 @@ index 0000000..319adeb
 +    }
 +}
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index ce31fa9..6119713 100644
+index ce31fa94..61197131 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
 @@ -2217,6 +2217,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
@@ -1068,7 +1086,7 @@ index ce31fa9..6119713 100644
              crate::draw::indirect_profile_line(frames);
              card_clock_line(frames, ms);
 diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
-index b5d9b2b..b22abd4 100644
+index b5d9b2b6..b22abd43 100644
 --- a/crates/victory-gpu/src/lib.rs
 +++ b/crates/victory-gpu/src/lib.rs
 @@ -17,6 +17,7 @@
@@ -1080,7 +1098,7 @@ index b5d9b2b..b22abd4 100644
  mod lightprobe;
  #[cfg(windows)]
 diff --git a/crates/victory-gpu/src/texback.rs b/crates/victory-gpu/src/texback.rs
-index 6bcd824..a822fb9 100644
+index 6bcd824c..a822fb95 100644
 --- a/crates/victory-gpu/src/texback.rs
 +++ b/crates/victory-gpu/src/texback.rs
 @@ -138,6 +138,12 @@ impl Back {
@@ -1119,7 +1137,7 @@ index 6bcd824..a822fb9 100644
          if !back.ticket.valid.load(Ordering::Acquire) {
              let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
 diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
-index 4792031..27f458f 100644
+index 4792031e..27f458fa 100644
 --- a/crates/victory-hle/src/modules/xmem.rs
 +++ b/crates/victory-hle/src/modules/xmem.rs
 @@ -1245,6 +1245,7 @@ pub extern "system" fn XMemMapPhysicalPages(

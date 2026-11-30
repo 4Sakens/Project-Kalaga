@@ -1968,7 +1968,7 @@ and neither is in the preset.
 
 | switch | default | what it does |
 |---|---|---|
-| `VICTORY_CHURN=1` | off | one `churn counts:` line a second: committed resources by kind, heaps, placed, Map/Unmap, releases, pool takes/gives, `XMemMapPhysicalPages`(Scatter) calls, no-ops and ms, ms inside the creates |
+| `VICTORY_CHURN=1` | off | one `churn counts:` line a second: the host's upload and read-back buffers, their Map/Unmap and releases, pool takes/gives, `XMemMapPhysicalPages`(Scatter) calls, no-ops and ms, ms inside the creates (heaps, placed and the other kinds are fields with no site yet) |
 | `VICTORY_UPLOAD_POOL=1` | off | upload buffers from a size-class pool, warm floor 2 a class, 64 MB cap |
 | `VICTORY_READBACK_POOL=1` | off | read-back buffers from the same pool |
 | `VICTORY_MAP_SKIP=1` | off | a remap of pages already in place is skipped |
@@ -1980,8 +1980,8 @@ No switch is added to `rx7600-rdna-quality`: nothing here moved the frame.
 
 ### What is proven, and what is next
 
-- Proven: a frame at the boat creates 21-22 committed resources (19 of them
-  read-backs) and maps/unmaps about as many, 25-66 ms of kernel time spread
+- Proven: a frame at the boat makes 21-22 host upload and read-back buffers
+  (19 of them read-backs) and maps/unmaps about as many, 25-66 ms of kernel time spread
   over the threads that record texture read-backs; the read-back pool serves
   98.7% of them from 17-26 kept buffers (5-6 MB) and takes 25 ms a frame off
   that account; the upload pool serves none of its asks as filed; the title's
