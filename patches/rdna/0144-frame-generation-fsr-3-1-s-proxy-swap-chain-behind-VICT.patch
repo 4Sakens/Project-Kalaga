@@ -1,4 +1,4 @@
-From 59d3971d921afb9b7691da2c5ae1ab034c6175e7 Mon Sep 17 00:00:00 2001
+From dfa89218a3b907dcca3365ce5ad1f9b4bb945aa0 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Mon, 30 Nov 2026 16:47:51 -0500
 Subject: [PATCH] Frame generation: FSR 3.1's proxy swap chain, fed by the
@@ -10,20 +10,24 @@ FidelityFX path (VICTORY_FSR_4K): it hands FSR the upscale's colour, depth,
 motion vectors and constants, the colour before the UI layer as the HUD-less
 frame, and the UI layer itself, so the HUD is laid over every generated
 frame. Without the SDK DLLs, without an upscale, or after a failed present it
-falls back to the plain swap chain. Ported by hand from SlaktarnVI's
-framegen.rs and framegen/inputs.rs (FSR 3.1.6/3.1.7), with RAZDA4A-XEN's
-HUD-less 3-slot capture, tearing swap chain and EMA pacing ideas.
+falls back to the plain swap chain.
+
+Ported by hand from Slaktarn700/SlaktarnVI's framegen.rs, framegen/inputs.rs,
+camera.rs and depth.rs (GPL-3.0), with crossducking/RAZDA4A-XEN's changelog
+ideas: a HUD-less colour captured beside the frame, the tearing swap chain,
+VICTORY_FIDELITYFX_FRAMEGEN / VICTORY_FRAMEGEN_HUDLESS / VICTORY_FRAMEGEN_AHEAD,
+and no EMA of ours (the FSR 3.1.7 provider times the pair).
 ---
  apps/victory/src/run.rs                      |    8 +-
  crates/victory-gpu/src/draw.rs               |   67 +
  crates/victory-gpu/src/external.rs           |   43 +
- crates/victory-gpu/src/framegen.rs           | 1690 ++++++++++++++++++
+ crates/victory-gpu/src/framegen.rs           | 1699 ++++++++++++++++++
  crates/victory-gpu/src/host.rs               |   74 +-
  crates/victory-gpu/src/lib.rs                |    3 +
  crates/victory-gpu/src/pipeline/host.rs      |   16 +
  crates/victory-gpu/src/resource.rs           |    9 +
  crates/victory-hle/src/modules/fidelityfx.rs |  118 +-
- 9 files changed, 2003 insertions(+), 25 deletions(-)
+ 9 files changed, 2012 insertions(+), 25 deletions(-)
  create mode 100644 crates/victory-gpu/src/framegen.rs
 
 diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
@@ -193,10 +197,10 @@ index 25b4803..08470dc 100644
  /// The producer recorded its output on the host's command list.
 diff --git a/crates/victory-gpu/src/framegen.rs b/crates/victory-gpu/src/framegen.rs
 new file mode 100644
-index 0000000..75c3878
+index 0000000..571493f
 --- /dev/null
 +++ b/crates/victory-gpu/src/framegen.rs
-@@ -0,0 +1,1690 @@
+@@ -0,0 +1,1699 @@
 +//! AMD FidelityFX frame generation for frames the title upscales
 +//! (`VICTORY_FRAMEGEN=1` beside `VICTORY_FSR_4K` and
 +//! `VICTORY_FIDELITYFX_DIR`). The title asks for no frame generation; the
@@ -790,9 +794,23 @@ index 0000000..75c3878
 +    sent: u32,
 +}
 +
++/// How many presents a kept layer may wait for its present
++/// (`VICTORY_FRAMEGEN_AHEAD`, 1 to 4; 2 by default: the copies are about
++/// 32 MB each at 4K).
++fn ahead_depth() -> u32 {
++    static DEPTH: OnceLock<u32> = OnceLock::new();
++    *DEPTH.get_or_init(|| {
++        std::env::var("VICTORY_FRAMEGEN_AHEAD")
++            .ok()
++            .and_then(|v| v.parse::<u32>().ok())
++            .map(|v| v.clamp(1, 4))
++            .unwrap_or(2)
++    })
++}
++
 +impl Ahead {
 +    fn recorded(&mut self) {
-+        self.pending = (self.pending + 1).min(2);
++        self.pending = (self.pending + 1).min(ahead_depth());
 +    }
 +
 +    fn submitted(&mut self) {
@@ -1009,16 +1027,6 @@ index 0000000..75c3878
 +
 +fn take_before_ui(size: [u32; 2], drop: bool) -> Option<ID3D12Resource> {
 +    take_layer(&BEFORE_UI, size, drop).0
-+}
-+
-+/// A present without generated frames: what it would have taken is dropped
-+/// with `drop`, else left. Whether its UI was left out of its frame.
-+fn pass_layers(drop: bool) -> bool {
-+    count_early();
-+    if let Some(k) = BEFORE_UI.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-+        k.ahead.pass(drop);
-+    }
-+    UI_LAYER.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|k| k.ahead.pass(drop))
 +}
 +
 +/// The proxy's wait for its queued frames, timed into `WAITED_US`.
@@ -1424,6 +1432,9 @@ index 0000000..75c3878
 +        }
 +        self.armed = false;
 +        ARMED.store(false, Ordering::Release);
++        // A frame after this draws its own UI, so a generated one must wait
++        // for the next layer capture (else it would interpolate the HUD).
++        self.ui_seen = false;
 +    }
 +
 +    fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2]) -> Configure {
@@ -1559,9 +1570,11 @@ index 0000000..75c3878
 +        }
 +        if !drop && !self.ui_seen {
 +            // Nothing tells the HUD from the frame yet: a generated frame
-+            // would smear it. Present the real one until the full-screen UI
-+            // draw has been found (VICTORY_FRAMEGEN_UI=0 generates anyway).
++            // would smear it. Present the real one and let the next frame's
++            // full-screen UI draw be captured (the capture needs `ARMED`;
++            // VICTORY_FRAMEGEN_UI=0 generates anyway).
 +            UI_LOST.fetch_add(1, Ordering::Relaxed);
++            ARMED.store(true, Ordering::Release);
 +            return false;
 +        }
 +        let Some(input) = input else {
