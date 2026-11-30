@@ -1755,8 +1755,8 @@ queue:
 
 | run | switches | result |
 |---|---|---|
-| FSR 4K alone, 150 s (twice) | `VICTORY_FSR_4K=quality` | the title ran; 13 presents, boot-time shader translation, the run ended at its timeout, no crash |
-| FSR 4K + frame generation, 2 min (twice) | `+VICTORY_FRAMEGEN=1` | the title aborted at `victory-image+0x2215c35` (its own abort path: `mov dword ptr [0], 0; int3`) **30.7 s after the third present** |
+| FSR 4K alone, 150 s | `VICTORY_FSR_4K=quality` | the title ran; 13 presents, boot-time shader translation, the run ended at its timeout, no crash |
+| FSR 4K + frame generation, 75 s (twice) | `+VICTORY_FRAMEGEN=1` | the title aborted at `victory-image+0x2215c35` (its own abort path: `mov dword ptr [0], 0; int3`) **30.7 s after the third present** |
 | the same, plain flip swap chain (`VICTORY_TEARING=0`) | `+VICTORY_FRAMEGEN=1` | the same abort, same offset |
 | the same, fence-wait pacing | `+VICTORY_FRAMEGEN=1`, `VICTORY_FRAMEGEN_FENCE_WAIT=1` | the same abort, same offset |
 | the same, D3D12 debug layer | `+VICTORY_FRAMEGEN=1`, `VICTORY_D3D12_DEBUG=1` | the same abort, same offset (the debug layer is not installed on this machine: the host warns and continues) |
@@ -1768,10 +1768,10 @@ aborted: the fourth present is where it stops, either blocked in the proxy's
 own presentation or returning something the title treats as fatal. The abort
 is before the title's first upscale dispatch, so no generator context was
 created and no `frames shown in` line was written; no frame was generated.
-The host now logs each of the first presents through the proxy and its
-result (`FidelityFX frame generation: presenting through the proxy` /
-`the proxy's present returned`), so the next run tells a block (the second
-line missing for frame 5) from an error (the line with a status).
+The cheapest next step is one instrumented run: log each of the first
+presents through the proxy and its result, so a block (the present never
+returning) is told from an error (a failed HRESULT). That line decides
+whether to fix the present call or the window/pacing around it.
 
 That leaves displayed fps, frame-time p50/p99 and the motion captures (boat
 wake, HUD, subtitles, camera turns) unmeasured: there is nothing to measure.

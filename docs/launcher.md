@@ -129,7 +129,9 @@ launch, forces `console = 'series-x'`, and stages AMD's two FidelityFX SDK
 release (`kalaga/fidelityfx.py`, kept in `deps/fidelityfx/`, git-ignored). The
 preset `rx7600-rdna-framegen-6core` is the same thing in preset form. Without
 the DLLs or without `VICTORY_FSR_4K`, the runtime presents as before (one line
-says why); `docs/performance.md` has the switches and the measurements.
+says why); `docs/performance.md` has the switches and what the game runs
+showed (as of 2026-11-30: no generated frame yet, the title aborts under the
+proxy swap chain).
  On exit it prints the code in hex, the last lines
 of the runtime's `crashes.log`, and a hint for the common Windows/D3D12 failure
 codes.
