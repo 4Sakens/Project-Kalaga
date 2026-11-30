@@ -1454,6 +1454,17 @@ the derivatives are built from (mips, normals, triangle edges) can differ.
 | `helper_lane_tests` (the triangle-edge test, un-ignored) | `emit/helper_lane_tests.rs`, un-ignored; a device below 6.7 skips the draw |
 | `helper_lane_cache.rs` | `crates/victory-gpu/tests/helper_lane_cache.rs` |
 
+**What it does on this PC.** The RX 7600 reports shader model 6.7, so the
+switch's default is the new form; the triangle-edge test runs instead of
+skipping and gives the same pair as upstream: with the old form, 8 of 136
+pixels read their neighbour 0 instead of its key on the hardware and 18 on
+WARP (`first (0, 0): neighbour 0 instead of 4`); with the new form, 0 and 0.
+The first run of the port skipped this test: `helper_lanes_on` compared the
+device's model against `0x670`, while `D3D_SHADER_MODEL` spells 6.7 `0x67`,
+so the wave over helper lanes was never asked for and the switch was inert
+everywhere. The skip is what showed it; with `0x67` the run above is what
+this PC does.
+
 **Switch: `VICTORY_HELPER_LANES`** - on by default where the device reports
 shader model 6.7, `=0` for the old form. The device's model and the setting
 are both in the shader cache's key, so the two forms' translations are kept
@@ -1481,12 +1492,9 @@ and read-only, and its next check reports nothing written). It fails if
 
 **Status: rdna 0138 (#3749) and 0139 (#2549).** `cargo test -p victory-shader
 -p victory-gpu --target x86_64-pc-windows-gnu` passes (337 + 483 + the new
-integration test). The triangle-edge test runs on this PC's RX 7600 and
-passes: the card reports shader model 6.7, `dxval` 1.6 accepts the 6.7
-module, and the neighbours at the edge are all right (upstream's before was
-8 of 136 on a Radeon 780M and 18 on WARP). **The in-game before/after is
-queued, not run**: `correct` (45 min) joined the game-slot queue at 20:51
-behind four bookings, expected around 01:40; the runner is
+integration test, exit 0). **The in-game before/after is queued, not run**:
+`correct` (45 min) joined the game-slot queue at 20:51 behind four bookings,
+expected after midnight; the runner is
 `logs/measure-helperlanes.sh` (pictures at 90/150/240/330/450 s in the game:
 the opening cutscene's faces and hands, water and foliage edges, then the
 boat), with `logs/rdna-config.correct-{off,on}.toml`. **No fps figure is

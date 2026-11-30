@@ -1,4 +1,4 @@
-From c17d0d2f4056fcb47e130222efe7837679e194ce Mon Sep 17 00:00:00 2001
+From 96599dc2f151b46f6b0a47d6d3cfe81e66c8a315 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Sun, 29 Nov 2026 20:52:51 -0500
 Subject: [PATCH 1/2] Shaders: pixel wave operations include helper lanes where
@@ -14,32 +14,36 @@ the driver allows and reset the GPU), and what the derivatives are built
 from - mips, normals, triangle edges - can differ.
 
 A device that reports 6.7 (probed at host creation, asked for 6.7 and then
-6.6) translates pixel shaders with wave operations as SM 6.7 with the
-entry attribute waveops-include-helper-lanes: dx.version 1.7, ps_6_7, the
-attribute group 5 written only into the modules that use it, dx.valver
-left at 1.6 (the container's parts are validator 1.6's). first_lane and
-the v_readfirstlane shortcut then give a helper the first lane's value, as
-the console's loop served it.
+6.6, and read as D3D_SHADER_MODEL's byte: 0x67) translates pixel shaders
+with wave operations as SM 6.7 with the entry attribute
+waveops-include-helper-lanes: dx.version 1.7, ps_6_7, the attribute group
+5 written only into the modules that use it, dx.valver left at 1.6 (the
+container's parts are validator 1.6's). first_lane and the
+v_readfirstlane shortcut then give a helper the first lane's value, as the
+console's loop served it.
 
 VICTORY_HELPER_LANES=0 keeps the old form. The device's shader model and
 the setting are both in the shader cache's key (host_settings now has six
 values; the entry key also lists the switch), so the two forms'
-translations are kept apart.
+translations are kept apart: the cache test warms the host first, because
+opening it is what tells the translator the model.
 
 Ported by hand from Marvisak/VIctory#3749 (a rebase of #2373 with #3571's
-test); the triangle-edge test is un-ignored and runs on this PC's RX 7600,
-and a cache test proves the two forms do not share entries.
+test). The un-ignored triangle-edge test now runs on this PC's RX 7600 and
+shows the upstream pair: 8 of 136 pixels read their neighbour 0 instead
+of its key with the old form on the hardware, 18 on WARP; 0 and 0 with the
+new form.
 ---
  crates/victory-gpu/src/host.rs                |  12 +
  crates/victory-gpu/src/shader_cache.rs        |   3 +-
- crates/victory-gpu/tests/helper_lane_cache.rs | 119 ++++++++
+ crates/victory-gpu/tests/helper_lane_cache.rs | 124 ++++++++
  crates/victory-shader/src/emit/bitcode.rs     |  28 +-
  .../src/emit/helper_lane_tests.rs             | 269 ++++++++++++++++++
- crates/victory-shader/src/emit/host.rs        |  39 ++-
+ crates/victory-shader/src/emit/host.rs        |  40 ++-
  crates/victory-shader/src/emit/lower.rs       |  24 +-
- crates/victory-shader/src/emit/mod.rs         |  77 +++++
+ crates/victory-shader/src/emit/mod.rs         |  78 +++++
  crates/victory-shader/src/emit/shader.rs      |  24 +-
- 9 files changed, 570 insertions(+), 25 deletions(-)
+ 9 files changed, 577 insertions(+), 25 deletions(-)
  create mode 100644 crates/victory-gpu/tests/helper_lane_cache.rs
  create mode 100644 crates/victory-shader/src/emit/helper_lane_tests.rs
 
@@ -89,10 +93,10 @@ index 8c1ba12..1344665 100644
          Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
 diff --git a/crates/victory-gpu/tests/helper_lane_cache.rs b/crates/victory-gpu/tests/helper_lane_cache.rs
 new file mode 100644
-index 0000000..c0bcca5
+index 0000000..ec0dc3c
 --- /dev/null
 +++ b/crates/victory-gpu/tests/helper_lane_cache.rs
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,124 @@
 +//! Regression for warming and reusing the same pixel shader under different
 +//! host capabilities: a translation made with the wave operations over
 +//! helper lanes (shader model 6.7) is not served to a host without them.
@@ -195,6 +199,11 @@ index 0000000..c0bcca5
 +    let dir = tempfile::tempdir().unwrap();
 +    use_shader_cache(dir.path().to_path_buf());
 +    let input = pixel_shader();
++    // The first build() opens the host, and opening it tells the translator
++    // what the device supports (its shader model, and so whether pixel wave
++    // operations include helper lanes). Warm that here, so the settings the
++    // loop below asks for are the ones its translations are made with.
++    let _ = host_shader(&input);
 +    // Twice each way: the third and fourth calls must not be served the
 +    // other setting's entry (the model and the bytes say which was served).
 +    for (helper_lanes, expected_model) in
@@ -271,7 +280,7 @@ index 18e0a31..3b2eb13 100644
          w.exit();
 diff --git a/crates/victory-shader/src/emit/helper_lane_tests.rs b/crates/victory-shader/src/emit/helper_lane_tests.rs
 new file mode 100644
-index 0000000..aaa2a6e
+index 0000000..fa947f2
 --- /dev/null
 +++ b/crates/victory-shader/src/emit/helper_lane_tests.rs
 @@ -0,0 +1,269 @@
@@ -470,7 +479,7 @@ index 0000000..aaa2a6e
 +            };
 +            // The program asks for shader model 6.7: a device that runs 6.6
 +            // alone cannot make it.
-+            if super::host_shader_model() < 0x670 {
++            if super::host_shader_model() < 0x67 {
 +                eprintln!("no SM 6.7 {label} device; skipped");
 +                continue;
 +            }
@@ -545,10 +554,10 @@ index 0000000..aaa2a6e
 +    assert!(failures.is_empty(), "{}", failures.join("; "));
 +}
 diff --git a/crates/victory-shader/src/emit/host.rs b/crates/victory-shader/src/emit/host.rs
-index f539aa5..16b12cd 100644
+index f539aa5..e76f4de 100644
 --- a/crates/victory-shader/src/emit/host.rs
 +++ b/crates/victory-shader/src/emit/host.rs
-@@ -247,19 +247,31 @@ fn adapter_desc(device: &ID3D12Device) -> windows::core::Result<DXGI_ADAPTER_DES
+@@ -247,19 +247,32 @@ fn adapter_desc(device: &ID3D12Device) -> windows::core::Result<DXGI_ADAPTER_DES
      }
  }
  
@@ -563,7 +572,8 @@ index f539aa5..16b12cd 100644
 -            (&raw mut sm).cast(),
 -            size_of_val(&sm) as u32,
 -        )?;
-+/// The device's highest shader model (`0x670` is 6.7). 6.7 is asked for
++/// The device's highest shader model (`0x67` is 6.7, `0x66` is 6.6).
++/// 6.7 is asked for
 +/// first (an older runtime refuses a model it does not know), then 6.6.
 +pub fn device_shader_model(device: &ID3D12Device) -> u32 {
 +    fn ask(device: &ID3D12Device, want: u32) -> Option<u32> {
@@ -592,7 +602,7 @@ index f539aa5..16b12cd 100644
  }
  
  /// Create the device used by the runtime and offline pipeline checks.
-@@ -368,6 +380,9 @@ impl Host {
+@@ -368,6 +381,9 @@ impl Host {
              if sm.0 < D3D_SHADER_MODEL_6_6.0 {
                  return Err(format!("the device supports SM {:#x} only", sm.0));
              }
@@ -652,7 +662,7 @@ index bff0754..c8ebf3e 100644
                      self.s.m.select(c, helper, d, first)
                  } else {
 diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
-index b4645a9..6674149 100644
+index b4645a9..3d703e7 100644
 --- a/crates/victory-shader/src/emit/mod.rs
 +++ b/crates/victory-shader/src/emit/mod.rs
 @@ -89,6 +89,8 @@ mod diff_tests;
@@ -664,17 +674,18 @@ index b4645a9..6674149 100644
  mod intersect_tests;
  #[cfg(all(windows, any(test, feature = "host")))]
  pub mod host;
-@@ -192,6 +194,81 @@ pub fn group_sync() -> u8 {
+@@ -192,6 +194,82 @@ pub fn group_sync() -> u8 {
      })
  }
  
 +static HOST_SHADER_MODEL: std::sync::atomic::AtomicU32 =
-+    std::sync::atomic::AtomicU32::new(0x660);
++    std::sync::atomic::AtomicU32::new(0x66);
 +static HELPER_LANE_WAVES: std::sync::atomic::AtomicBool =
 +    std::sync::atomic::AtomicBool::new(false);
 +
 +/// Tells the translator the highest shader model the host device reports
-+/// (`D3D_SHADER_MODEL`: `0x670` is 6.7). 6.6 until a device has said.
++/// (`D3D_SHADER_MODEL`: `0x67` is 6.7, `0x66` is 6.6). 6.6 until a
++/// device has said.
 +///
 +/// Part of the translation: the shader cache keys on it ([`host_settings`]).
 +pub fn set_host_shader_model(model: u32) {
@@ -696,7 +707,7 @@ index b4645a9..6674149 100644
 +/// Whether a device that reports `model` gets wave operations over helper
 +/// lanes: it runs shader model 6.7 and the switch is on.
 +pub fn helper_lanes_on(model: u32) -> bool {
-+    model >= 0x670 && helper_lanes_switch()
++    model >= 0x67 && helper_lanes_switch()
 +}
 +
 +/// Tells translation that the host runs shader model 6.7: a pixel shader
