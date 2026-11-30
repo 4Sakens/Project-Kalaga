@@ -325,7 +325,11 @@ PRESETS: dict[str, Preset] = {
             # VICTORY_PC_KEYCAPS: the prompts show the keyboard's and the
             # mouse's own keys while the keyboard layer is on (docs/pc-prompts.md).
                  **_SMALL_CULL, **_WINDOW_SHAPE, "VICTORY_ASK_GAP_KB": "1024",
-                 "VICTORY_PC_KEYCAPS": "1"},
+                 "VICTORY_PC_KEYCAPS": "1",
+            # VICTORY_RESIDENCY_PRIORITY=0: this PC's 32 GB is over the 24 GiB
+            # gate, so the feature would switch itself on unproven (measured
+            # even: docs/performance.md, rdna 0141). Ask for it with 1.
+                 "VICTORY_RESIDENCY_PRIORITY": "0"},
         ),
         Preset(
             name="rx7600-rdna-balanced",

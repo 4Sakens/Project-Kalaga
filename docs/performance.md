@@ -1373,3 +1373,76 @@ five `bench:` lines' fps - five fixed windows of the same 900 frames of the
 same scene - and the spread is only "shrunk" if that range is small against
 those numbers; the per-run card busy % and preparing ms say whether a run
 that is still off had another process or a cold cache behind it.
+
+## Residency: render targets keep their place on the card when Windows pages (rdna 0141, 2026-11-29)
+
+Windows moves a process's memory off a card that is over its DXGI budget. With
+every residency priority left normal it moved render targets with everything
+else, and a render target is read and written again every frame: at the boat the
+card is **886-1,900 MB over a 6,028-6,477 MB budget** while the PC's memory
+shared with the card holds 6.3-6.6 GB.
+
+trustno1-coder/VIctory-NVIDIA #1944 (by RomanFama592) asks for
+`D3D12_RESIDENCY_PRIORITY_HIGH` on the memory the frame's draws cannot do
+without: committed render targets, depth and UAV memory in the card's own
+memory. Windows then pages textures first, which the title fills and can make
+again.
+
+### The switch
+
+- `VICTORY_RESIDENCY_PRIORITY=1`: high, always. `=0`: never, all normal (the
+  behaviour before this patch). Unset: high when the PC has
+  `VICTORY_RESIDENCY_PRIORITY_MIN_RAM` (24 GiB) or more, normal under it.
+- **The RAM gate is upstream's, kept.** What the card can no longer hold goes to
+  the PC's memory, and on the 16 GB laptop of #1944 the priority was followed by
+  a device removal; from 24 GiB the pages the targets push off the card fit.
+
+The priority is given when a resource is made (`host::prioritise`, called at the
+top of `host::resident`), counted, and the memory line (rdna 0113) now ends with
+`high residency priority given to N objects`, so a log says whether the path
+acted. A hint only: no byte reads or writes differently. Two unit tests hold the
+two rules (`host::batch::memory_the_card_writes_is_kept_first`,
+`host::batch::the_residency_priority_needs_ram_unless_asked`); `cargo test -p
+victory-gpu` = 458 passed.
+
+Upstream's change has a heap half too (`prioritise_target_heap`, for aliased
+render targets). This tree has no `alias_rt.rs` and makes no aliased targets, so
+that half has no counterpart and was not ported. #1944's *other* second half --
+refusing a texture's first upload past the budget -- is already rdna 0108
+(`VICTORY_ROOM_REAL=1`) here, and was left to its own measurement.
+
+### Measured: A/B/A/B/A/B at Chapter I's boat
+
+One booking, one build (`--diag`, worktree `D:\VIctory-RDNA-residency`), one
+save (`logs/pc-data-residency`), the `rx7600-rdna-quality` preset; only
+`VICTORY_RESIDENCY_PRIORITY` changed, off then on, three times, each run 600 s
+(`logs/measure-residency.sh`, numbers `logs/measure-residency.log`, reader
+`scripts/residencyreport.py`). A warm-up on the on-config ran first and is not
+part of the pairs.
+
+| run | switch | fps, last 25 | fps, whole run | preparing ms | draws | card over budget | prioritised | removals |
+|---|---|---|---|---|---|---|---|---|
+| warm | on | 6.80 | 6.80 | 116.7 | 3,932 | 1,301 MB | 2,989 | 0 |
+| off1 | off | 6.70 | 7.35 | 118.8 | 3,879 | 1,386 MB | 0 | 0 |
+| on1 | on | 7.80 | 7.95 | 102.9 | 3,980 | 886 MB | 2,947 | 0 |
+| off2 | off | 6.90 | 6.90 | 122.4 | 3,852 | 1,208 MB | 0 | 0 |
+| on2 | on | 6.20 | 6.20 | 130.9 | 3,771 | 1,377 MB | 2,989 | 0 |
+| off3 | off | 5.90 | 5.70 | 134.6 | 3,714 | 1,202 MB | 0 | 0 |
+| on3 | on | 6.10 | 6.20 | 133.4 | 3,916 | 1,900 MB | 3,058 | 0 |
+
+The path acted in every on-run (2,947-3,058 objects, zero in the off-runs) and
+no device was removed in any of the seven. The pairs are **+0.60, -0.70, +0.50
+fps** on the rule's median (+0.13 mean, +2 %), inside the scene's own spread:
+the off-runs alone walk 7.35 -> 6.90 -> 5.70 fps over 40 minutes as the machine
+warms, and the on-run always came second in its pair, i.e. against it. **No gain
+is shown, and the switch claims none.** The picture is unchanged: the boat
+frames caught on both sides (`logs/shot-on1-2.png`, `shot-off2-2.png`,
+`shot-on2-2.png`, `shot-on3-2.png`) are the same scene with every texture in
+place -- water, sky, the hull's plates, the bridge -- and no run shows a grey,
+blurry or missing texture.
+
+**Status: rdna 0141, `VICTORY_RESIDENCY_PRIORITY=0` in
+`rx7600-rdna-quality`,** so this PC (32 GB of RAM, over the 24 GiB upstream
+turns it on at) plays exactly as before. Upstream measured 3.4 -> 14.9 fps on an
+RTX 4060 Ti 8 GB; on this RX 7600, at 0.9-1.9 GB over budget, the hint changes
+nothing measurable, and that is what it is judged by here.

@@ -1502,3 +1502,38 @@ claimed**: handoff rule 6 measures with `scripts/bench.py`, which needs the
 runtime's `VICTORY_BENCH`/`VICTORY_INPUT_REPLAY` and this branch has neither,
 and the old median-of-25 method spanned 5.6-8.5 fps on one build. Nothing on
 screen has been looked at yet, and `rx7600-rdna-quality` is unchanged.
+
+## Residency: render targets keep their place when Windows pages (rdna 0141, 2026-11-29)
+
+trustno1-coder/VIctory-NVIDIA #1944 by RomanFama592, first half, ported by
+hand: committed render targets, depth and UAV memory in the card's own memory
+get `D3D12_RESIDENCY_PRIORITY_HIGH` (`host::prioritise`, at the top of
+`host::resident`), so a card over its DXGI budget pages the textures the title
+fills instead of the targets every frame reads and writes again.
+
+| what | where |
+|---|---|
+| `VICTORY_RESIDENCY_PRIORITY=1` high, `=0` normal, unset: high from `..._MIN_RAM` (24 GiB) | `host::residency_priority_wanted` |
+| the resources: render-target, depth and UAV flags in a default (or L1 custom) heap | `host::residency_priority` |
+| the count, on the memory line (rdna 0113) | `copystat::log_memory` |
+| tests | `host::batch::memory_the_card_writes_is_kept_first`, `host::batch::the_residency_priority_needs_ram_unless_asked` |
+
+**Not ported, because this tree has nothing for them to change:** upstream's
+`prioritise_target_heap` (it raises the heap of an aliased render target; this
+tree has no `alias_rt.rs` and no aliased targets), and #1944's second half that
+refuses a texture's first upload past the budget -- that is rdna 0108
+(`VICTORY_ROOM_REAL=1`) here already.
+
+**Measured, and it is not a gain on this card** (`docs/performance.md`,
+"Residency: render targets keep their place on the card when Windows pages"):
+A/B/A/B/A/B at Chapter I's boat, 600 s a run, one build and one save, the
+quality preset. The priority reached 2,947-3,058 objects with 0 device removals,
+and the pairs were **+0.60, -0.70, +0.50 fps** (mean +2 %), inside the scene's
+own 7.35 -> 5.70 fps drift over the 40 minutes; the picture is unchanged.
+Upstream's 3.4 -> 14.9 fps was an RTX 4060 Ti 8 GB; on this RX 7600 at 0.9-1.9
+GB over a 6.4 GB budget the hint changes nothing measurable.
+
+**Status: rdna 0141, `VICTORY_RESIDENCY_PRIORITY=0` in
+`rx7600-rdna-quality`** (this PC has 32 GB of RAM, over the 24 GiB upstream
+turns it on at, so the preset has to say so). Off on every preset until a card
+or a scene shows it worth a frame.
