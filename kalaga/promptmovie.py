@@ -45,7 +45,8 @@ MOVIE_NAME = "pc_prompt_glyphs.gfx"
 META_NAME = MOVIE_NAME + ".meta"
 DEFAULT_ARCHIVE = "data.rpf"
 # The zlib headers a stream can start with (RFC 1950: CMF 0x78, FLG without preset dictionary).
-ZLIB_HEADERS = (b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda")
+# The bytes that can follow a zlib stream's 0x78 (RFC 1950: FLG without a preset dictionary).
+ZLIB_FLAGS = frozenset((0x01, 0x5E, 0x9C, 0xDA))
 
 # What each of the pad's inputs shows by default: the first key of its row in
 # `crates/victory-gpu/src/keymap.rs`'s `default_map`, and this project's key map is the only reason
@@ -235,9 +236,10 @@ def find_movie(archive, offset=None, size=None):
         return offset, read_stream(archive, offset, size)
     wanted = set(promptgfx.GLYPHS)
     with open(archive, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-        for header in ZLIB_HEADERS:
-            at = mm.find(header)
-            while at != -1:
+        # One pass over the archive: every 0x78 whose next byte is a zlib FLG (a stream's start).
+        at = mm.find(b"x")
+        while at != -1:
+            if at + 1 < len(mm) and mm[at + 1] in ZLIB_FLAGS:
                 data = b""
                 try:
                     data = zlib.decompressobj().decompress(mm[at : at + (1 << 16)], 1 << 20)
@@ -247,7 +249,7 @@ def find_movie(archive, offset=None, size=None):
                     names = _exports(data)
                     if names and set(names.values()) == wanted:
                         return at, data
-                at = mm.find(header, at + 1)
+            at = mm.find(b"x", at + 1)
     raise PromptMovieError(
         "%s has no zlib stream exporting the 38 input_icons.Main_Button sprites: not this title's"
         " movie, or an archive this tool does not know (pass --offset and --size)" % archive

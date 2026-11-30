@@ -124,10 +124,13 @@ that is what a game update that moves the movie looks like, and the fix is to
 run `kalaga prepare` again.
 
 Measured on this PC (2026-11-30): the title's request is one DirectStorage zlib
-read of `data.rpf` at `0x117d7000`, 9,644 bytes stored, 28,148 inflated
-(`logs/prompts-probe-dstorage.tsv`); it arrives 21.9 s after the first streaming
-read, 9,534 reads in, while the boot and legal screens are up — before the
-account picker, which is the first screen with a prompt on it.
+read of `data.rpf` at `0x117d7000`, 9,644 bytes stored, 28,148 inflated. On the
+run that proved it (`logs/victory-20261130-175220.log`) the runtime had the
+movie loaded 5 s after opening the archive and the title read it 4 s after
+that, 9 s after the process started — before any screen with a prompt on it. A
+cold probe (`logs/prompts-probe-dstorage.tsv`) measured the same read 21.9 s
+after the first streaming read and 9,534 reads in: the wait is the boot's, not
+the movie's.
 
 ### What it cannot do
 
@@ -353,8 +356,8 @@ older method over any of them.
 
 | Screen | The movie's caps | Evidence |
 | --- | --- | --- |
-| Pause menu, the bar (every tab) | **yes** | `frame-2600` to `frame-7000` (34 captures): `PHOTO STUDIO [SPACE] SELECT [ENTER] BACK [R]` |
-| Account picker | not captured | the capture folder was created after frames 150-1200 had passed; the tour's keys went to the pause menu instead |
+| Pause menu, the bar (every tab) | **yes** | every capture from frame 2000 to 8192 (35 of them): `PHOTO STUDIO [SPACE] SELECT [ENTER] BACK [R]` |
+| Account picker | not captured | the capture folder was created 2.5 min into the run, so frames 150-1900 were lost; the tour's keys went to the pause menu instead |
 | Start screen, setup wizard | not captured | same |
 | Settings and the Controls page | not captured | the tour never left the pause menu; its key script assumed the picker's flow |
 | The boat tutorial (`RT` accelerate) | not captured | the world was never reached |
