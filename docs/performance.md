@@ -1110,6 +1110,37 @@ with 1,000+ draws), preparing time, the card's busy share, the residency line,
 the window account and the promotions, and pictures are taken at 300 s and
 450 s in each run to check that nothing is missing, doubled or flickering.
 
+### What the A/B made of it
+
+**Not measured yet: the shared game slot has not given the campaign a booking
+that ran.** The account and the placement are built and unit-tested; the
+campaign is written and back in the queue (the game-slot estimate for the
+booking was 85 minutes behind `prepare`, `correct` and `bench`, so the numbers
+land after those runs, not in this pass).
+
+What is settled without the game:
+
+- the patch compiles (`cargo check -p victory-gpu --features diagnostics`, diag
+  build of `victory.exe`), and the suite is 535 passed, 1 failed -- the failure
+  is `timeline::report::tests::real_waits_are_recorded_with_who_ended_them`,
+  which fails on the bare base too (patch 0113) -- with 39 ignored;
+- `mod hot_tests` pins the five rules the correctness rests on: the rank by
+  bytes read x draws (and that a window filled past the ceiling is never
+  picked), the budget line (`window_line` = budget + the cap), promotion once
+  per window, and that a window put on the card starts with every page
+  uncopied, so its first refresh takes the whole bound range from title
+  memory;
+- the series applies in order: 0130 -> 0132 -> 0133 -> 0135.
+
+**Status: rdna 0132, both switches off by default.** No number in this section
+is a measurement yet. When the booking runs, `logs/measure-pcie.log` carries the
+six runs, `scripts/pciereport.py <log>` the per-run numbers (fps median of the
+last 25 frame lines with 1,000+ draws, preparing ms, card busy, the residency
+line, the window account, the promotions) and
+`logs/pcie-{a1,b1,a2,b2,a3,b3}-shot{1,2}.png` the pictures taken 300 s and
+450 s into each run; the table and the verdict belong here.
+
+
 ## The card's render targets: the inventory, and what the console asks (2026-11-29)
 
 "The card's memory" left the largest number unattributed: **the host copies of

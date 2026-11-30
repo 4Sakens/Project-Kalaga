@@ -1537,3 +1537,42 @@ GB over a 6.4 GB budget the hint changes nothing measurable.
 `rx7600-rdna-quality`** (this PC has 32 GB of RAM, over the 24 GiB upstream
 turns it on at, so the preset has to say so). Off on every preset until a card
 or a scene shows it worth a frame.
+## The windows the card reads every frame: a budget line and a hot cap (rdna 0132, not a port, 2026-11-29)
+
+Not from an upstream tree: this PC's account of what the card reads over the
+bus, and the switch that keeps the hot, rarely-written windows in its own
+memory. What changed on this tree:
+
+- `Shadow` keeps a per-window account: binds, bytes read, bytes filled and the
+  bytes the host rewrote between two frame lines, counted in `refresh` and in a
+  new `update` wrapper, and printed from the frame line through
+  `crate::shadow::hot_account` (`VICTORY_WINDOW_HOT=1`). The rank is bytes read
+  x draws, the bound length being an upper bound on what a draw may read.
+- `VICTORY_CARD_WINDOWS_HOT_MB` gives the hot, rarely-written windows
+  (`VICTORY_WINDOW_HOT_KB`, `VICTORY_WINDOW_HOT_FILL_KB` as the ceilings) a cap
+  of their own. They go on the card through the existing `Shadow::card`
+  copy-on-change path: at creation from a 60-account hint, by promotion of a
+  live window (refused while a descriptor slot views its buffer) and back by
+  demotion when a window turns out to be rewritten. **A window put on the card
+  starts with no page taken**, so its first refresh takes every page of the
+  bound range from title memory: a card side is never a frame of stale
+  vertices.
+- `window_room_for` and `window_mapped_for` take **budget + the switch's own
+  cap** as their line, instead of four fifths of the budget, so the cold
+  (`VICTORY_CARD_WINDOWS_MB`) and hot caps work on a card that is over its
+  budget; they log once, with the numbers, when they refuse.
+- `VICTORY_WINDOWS_BAR_MB`, the `D3D12_HEAP_TYPE_GPU_UPLOAD` path that would
+  let the CPU fill a window in card memory, checks once that the heap exists
+  and falls back to the copy path: this PC reports `card memory the CPU maps
+  supported=false`.
+
+The diff is `patches/rdna/0132-windows-what-the-card-reads-of-each-and-the-hot-ones.patch`
+(one commit, `victory-gpu` only: `shadow.rs` and three lines in `host.rs`), the
+design and the method are in `docs/performance.md` ("The windows the card
+reads: which are hot..."), and the five unit tests are `shadow::hot_tests`.
+Both switches are off by default.
+
+**Status: rdna 0132, built (diag) and unit-tested; the A/B/A/B/A/B on the boat
+is queued on the shared game slot and had not run when this was written. There
+is no number yet; `logs/measure-pcie.log` and `scripts/pciereport.py` will
+carry it, and `docs/performance.md` gets the table.**

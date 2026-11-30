@@ -1,0 +1,632 @@
+From 8fed6efe951b4fbc6a182aab0d42b0f5ad100c8e Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sun, 29 Nov 2026 17:30:07 -0500
+Subject: [PATCH] windows: what the card reads of each, and the hot ones on the
+ card
+
+The 1,577 MB of windows outside buffers are vertex, index and constant
+data the card reads from the PC's memory every frame, and the two
+switches that would move them (VICTORY_CARD_WINDOWS_MB, and the
+resizable BAR's VICTORY_WINDOWS_BAR_MB) refused everything while the
+process was over its WDDM budget: the room test asked a fifth of the
+budget free.
+
+The account (VICTORY_WINDOW_HOT=1) counts, per window, the draws that
+bound a range of it, the bytes they bound and the bytes the host copied
+into it from title memory, and the frame line prints them ranked by
+bytes read x draws. The placement (VICTORY_CARD_WINDOWS_HOT_MB) puts the
+windows that account found hot and rarely rewritten in the card's
+memory, copied on change, under a small cap of their own that is spent
+while the card is over its budget too; a window that turns out to be
+rewritten every frame goes back. A window made where the last accounts
+saw one hot goes to the card at once. The room tests now take a line of
+budget plus the windows' own cap instead of a wall, so the cold switch
+starts working as soon as the card is within its cap of the budget, and
+VICTORY_WINDOWS_BAR_MB says once that this PC has no
+D3D12_HEAP_TYPE_GPU_UPLOAD and falls back to the copy path.
+
+A window put on the card starts with no page taken, so its first
+refresh takes all of them from title memory and puts every byte up
+before the draws that read it; the selection and that invariant have
+unit tests. No fps is claimed yet: the A/B/A/B/A/B run is queued.
+---
+ crates/victory-gpu/src/host.rs   |   3 +
+ crates/victory-gpu/src/shadow.rs | 520 ++++++++++++++++++++++++++++++-
+ 2 files changed, 518 insertions(+), 5 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index ce31fa9..64f141c 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -10325,6 +10325,9 @@ impl Meter {
+                     placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
+                     objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
+                 );
++                // The windows the card reads, and the hot ones on the card
++                // (`VICTORY_WINDOW_HOT`, `VICTORY_CARD_WINDOWS_HOT_MB`).
++                crate::shadow::hot_account(frames);
+                 #[cfg(feature = "diagnostics")]
+                 {
+                     let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index a93823f..ea2bdab 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -107,6 +107,9 @@ pub(crate) struct Shadow {
+     card: Option<Card>,
+     /// A window of title memory outside buffers, not a title buffer's copy.
+     window: bool,
++    /// What the card read of it and what the host rewrote into it since the
++    /// account was last read ([`hot_account`]).
++    hot: Hotness,
+     /// Of a copy with two sides: only the dwords the title changed go up,
+     /// as with [`send_changed`] ([`by_address`]).
+     changes_only: std::sync::atomic::AtomicBool,
+@@ -556,8 +559,20 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+         return None;
+     }
+     let host = host()?;
++    // A resizable BAR: `D3D12_HEAP_TYPE_GPU_UPLOAD`. Said once, because a
++    // switch that asks for what the PC does not have does nothing at all.
++    if !host.mapped_card_memory() {
++        static SAID: std::sync::Once = std::sync::Once::new();
++        SAID.call_once(|| {
++            tracing::info!(
++                "VICTORY_WINDOWS_BAR_MB is set, but this PC has no card memory the CPU maps (D3D12_HEAP_TYPE_GPU_UPLOAD): \
++                 windows stay in the PC's memory and go up by copy"
++            );
++        });
++        return None;
++    }
+     if let Some([budget, used, ..]) = host.video_memory()
+-        && used + size > budget / 10 * 8
++        && used + size > window_line(budget, most)
+     {
+         return None;
+     }
+@@ -592,9 +607,404 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
+     if !host.card_ready() {
+         return None;
+     }
+-    if let Some([budget, used, ..]) = host.video_memory()
+-        && used + size > budget / 10 * 8
++    if let Some([budget, used, ..]) = host.video_memory() {
++        let line = window_line(budget, most);
++        if used + size > line {
++            // Said, with the numbers it was decided by: the card's budget
++            // line moves, and this is where a run says why nothing went up.
++            static REFUSED: AtomicU64 = AtomicU64::new(0);
++            let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
++            if n <= 8 || n.is_multiple_of(64) {
++                tracing::info!(
++                    "no window on the card of {} KiB: the card has {} MB in use of a budget of {} MB, and windows may take it to {} MB; \
++                     {} refused so far, frame {}",
++                    size >> 10,
++                    used >> 20,
++                    budget >> 20,
++                    line >> 20,
++                    n,
++                    crate::frame::current()
++                );
++            }
++            return None;
++        }
++    }
++    if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
++        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
++        return None;
++    }
++    let buffer = host.uav_buffer(size);
++    if buffer.is_none() {
++        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
++    }
++    buffer
++}
++
++/// What the card reads of a window and what the host rewrites into it since
++/// the account was last read ([`hot_account`]): the draws that bound it, the
++/// bytes they bound, and the bytes the host copied into it from title
++/// memory. Only counted while windows are accounted ([`hot_counting`]): a
++/// window nobody counts for stays zero.
++#[derive(Default)]
++struct Hotness {
++    binds: AtomicU64,
++    read: AtomicU64,
++    filled: AtomicU64,
++    /// Accounts in a row that found it rewritten every frame while it was
++    /// on the card: two put it back in the PC's memory.
++    over: AtomicU8,
++}
++
++/// Whether the windows the card reads are accounted
++/// (`VICTORY_WINDOW_HOT=1`): the frame line then says, per window, the
++/// bytes the card read of it, the draws that read them and the bytes the
++/// host rewrote into it, ranked by bytes read x draws.
++fn hot_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_HOT").is_some_and(|v| v == "1"))
++}
++
++/// The most bytes of windows outside buffers the account found hot may hold
++/// in the card's memory (`VICTORY_CARD_WINDOWS_HOT_MB`; 0, the default,
++/// none): a small budget of their own, spent while the card is near or over
++/// its budget as well, because what it moves is what shaders read out of the
++/// PC's memory every frame. Unlike [`window_card_most`], nothing is asked of
++/// the card's free room: this cap is the whole test, and the most such
++/// windows may take the card past its budget by.
++fn window_card_hot_most() -> u64 {
++    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MOST.get_or_init(|| {
++        std::env::var("VICTORY_CARD_WINDOWS_HOT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
++    })
++}
++
++/// Whether windows are accounted: the frame line's report, or the hot ones'
++/// placement, needs it.
++fn hot_counting() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| hot_on() || window_card_hot_most() > 0)
++}
++
++/// The least bytes a frame a window must be read to count as hot
++/// (`VICTORY_WINDOW_HOT_KB`; 512 KiB).
++fn hot_least() -> u64 {
++    static LEAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *LEAST.get_or_init(|| {
++        std::env::var("VICTORY_WINDOW_HOT_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512) << 10
++    })
++}
++
++/// The most bytes a frame the host may rewrite into a window and it still
++/// counts as rarely written (`VICTORY_WINDOW_HOT_FILL_KB`; 128 KiB): a
++/// window the title fills every frame is one whose card side would be
++/// copied over the bus every frame, so it stays in the PC's memory.
++fn hot_most_fill() -> u64 {
++    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MOST.get_or_init(|| {
++        std::env::var("VICTORY_WINDOW_HOT_FILL_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(128) << 10
++    })
++}
++
++/// A window as one account saw it, per frame.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct HotRow {
++    start: u64,
++    len: u64,
++    /// Draws that bound a range of it.
++    binds: u64,
++    /// The bytes those binds asked for.
++    read: u64,
++    /// The bytes the host copied into it from title memory.
++    filled: u64,
++    on_card: bool,
++}
++
++/// The windows to put in the card's memory ([`window_card_hot_most`]),
++/// hottest first while their bytes fit `room`: read at least `least` bytes a
++/// frame, filled at most `most` bytes a frame, and each once.
++///
++/// Ranked by bytes read x draws, as the account is read: a window read once
++/// a frame for 4 MiB and one read four times for 1 MiB both cost the card
++/// 4 MiB, but the second is the one whose record, count and constants
++/// change four times, and the account's rank prefers it.
++fn hot_pick(rows: &[HotRow], room: u64, least: u64, most: u64) -> Vec<(u64, u64)> {
++    let mut pick: Vec<&HotRow> = rows
++        .iter()
++        .filter(|r| !r.on_card && r.binds > 0 && r.read >= least && r.filled <= most)
++        .collect();
++    pick.sort_by_key(|r| (std::cmp::Reverse(r.read.saturating_mul(r.binds)), std::cmp::Reverse(r.read), r.start));
++    let mut out: Vec<(u64, u64)> = Vec::new();
++    let mut left = room;
++    for row in pick {
++        if row.len > left || out.contains(&(row.start, row.len)) {
++            // (The room left is for a smaller window further down; one
++            // window is put on the card once.)
++            continue;
++        }
++        left -= row.len;
++        out.push((row.start, row.len));
++    }
++    out
++}
++
++/// The card's use a window's card side may be made under: its budget plus
++/// the windows' own cap ([`window_card_most`], [`window_card_hot_most`]),
++/// which is the most windows may take the card over its budget by. It used
++/// to be four fifths of the budget with nothing else asked, which on this
++/// PC (1,335 MB over budget) refused every window, whatever their cap: a
++/// line rather than a wall is what makes the switches budget-aware.
++fn window_line(budget: u64, most: u64) -> u64 {
++    budget.saturating_add(most)
++}
++
++/// At which windows (start, bytes) the last accounts saw the card read a lot
++/// and the host write little: the window a bind makes there next goes to the
++/// card at once ([`hot_window_room_for`]), instead of after a rebuild
++/// ([`hot_rebuild`]), which a descriptor slot or a list in the air holds off.
++static HOT_HINTS: Mutex<BTreeMap<(u64, u64), Hint>> = Mutex::new(BTreeMap::new());
++
++/// How many accounts a window's hotness outlives its not being seen.
++const HINT_ACCOUNTS: u64 = 60;
++
++#[derive(Clone, Copy, Default)]
++struct Hint {
++    /// Accounts in a row that found it hot, up to two.
++    hot: u8,
++    /// The account this hint was last seen at.
++    seen: u64,
++}
++
++/// Whether the last accounts found the window at `key` hot and rarely
++/// rewritten ([`HOT_HINTS`]).
++fn hot_hint(key: (u64, u64)) -> bool {
++    HOT_HINTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|h| h.hot >= 1)
++}
++
++/// Reads the window account ([`Hotness`]) and, with
++/// [`VICTORY_CARD_WINDOWS_HOT_MB`], puts the windows it found hot in the
++/// card's memory, copies on change, and takes back the ones the title
++/// rewrites every frame. Called from the frame line, after a present: no list
++/// is being recorded then.
++pub(crate) fn hot_account(frames: f64) {
++    if !hot_counting() {
++        return;
++    }
++    let frames = frames.max(1.0);
++    static ACCOUNTS: AtomicU64 = AtomicU64::new(0);
++    static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++    let account = ACCOUNTS.fetch_add(1, Ordering::Relaxed) + 1;
++    let (least, most) = (hot_least(), hot_most_fill());
++    let cap = window_card_hot_most();
++    let per = |n: u64| (n as f64 / frames) as u64;
++    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
++    let mut rows: Vec<HotRow> = Vec::new();
++    let mut over: Vec<(u64, u64)> = Vec::new();
++    let (mut bytes, mut card_bytes, mut card_n) = (0u64, 0u64, 0u64);
++    for (&(start, len), shadow) in map.iter() {
++        if !shadow.window || shadow.place.is_some() {
++            continue;
++        }
++        bytes += len;
++        let binds = shadow.hot.binds.swap(0, Ordering::Relaxed);
++        let read = shadow.hot.read.swap(0, Ordering::Relaxed);
++        let filled = shadow.hot.filled.swap(0, Ordering::Relaxed);
++        let on_card = shadow.card.is_some() || shadow.mapped;
++        if on_card {
++            card_bytes += len;
++            card_n += 1;
++            // Rewritten every frame on the card: back to the PC's memory.
++            if most > 0 && per(filled) > most.saturating_mul(4) {
++                if shadow.hot.over.fetch_add(1, Ordering::Relaxed) + 1 >= 2 {
++                    over.push((start, len));
++                }
++            } else {
++                shadow.hot.over.store(0, Ordering::Relaxed);
++            }
++        }
++        if binds == 0 && read == 0 && filled == 0 {
++            continue;
++        }
++        rows.push(HotRow {
++            start,
++            len,
++            binds: per(binds),
++            read: per(read),
++            filled: per(filled),
++            on_card,
++        });
++    }
+     {
++        let mut hints = HOT_HINTS.lock().unwrap_or_else(|e| e.into_inner());
++        for row in &rows {
++            let hint = hints.entry((row.start, row.len)).or_default();
++            hint.seen = account;
++            let hot = row.binds > 0 && row.read >= least && row.filled <= most;
++            hint.hot = if hot { (hint.hot + 1).min(2) } else { 0 };
++        }
++        if account % 16 == 0 {
++            hints.retain(|_, h| h.seen + HINT_ACCOUNTS >= account);
++        }
++    }
++    if hot_on() {
++        let (read, filled, binds) =
++            rows.iter().fold((0u64, 0u64, 0u64), |(r, f, b), row| (r + row.read, f + row.filled, b + row.binds));
++        let mut hottest = rows.clone();
++        hottest.sort_by_key(|r| (std::cmp::Reverse(r.read.saturating_mul(r.binds)), std::cmp::Reverse(r.read), r.start));
++        let top: Vec<String> = hottest
++            .iter()
++            .take(8)
++            .map(|r| {
++                format!(
++                    "{:#x}+{} KiB: {} MB read in {} draws, {} KiB filled, {}",
++                    r.start,
++                    r.len >> 10,
++                    r.read >> 20,
++                    r.binds,
++                    r.filled >> 10,
++                    if r.on_card { "card" } else { "PC" }
++                )
++            })
++            .collect();
++        tracing::info!(
++            "windows the card reads per frame: {} alive ({} MB, {} of them on the card in {} MB); {} were read: {} MB in {} draws, {} MB filled; \
++             the hottest by bytes read x draws: {}",
++            map.len(),
++            bytes >> 20,
++            card_n,
++            card_bytes >> 20,
++            rows.len(),
++            read >> 20,
++            binds,
++            filled >> 20,
++            top.join("; ")
++        );
++    }
++    if cap > 0 {
++        let mut new: Vec<Arc<Shadow>> = Vec::new();
++        let room = cap.saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed));
++        for key in hot_pick(&rows, room, least, most) {
++            let Some(old) = map.get(&key).cloned() else {
++                continue;
++            };
++            // A descriptor slot shows the buffer it was made with until the
++            // title writes the slot again, so a window a slot views stays as
++            // it is. A list in the air is no such thing: it bound the old
++            // buffer and reads the bytes it was prepared with from it, and
++            // its own hold keeps that buffer alive.
++            if crate::host::references(&old.buffer) > 1 {
++                STATS[2].fetch_add(1, Ordering::Relaxed);
++                continue;
++            }
++            match hot_rebuild(&mut map, key, &old, true) {
++                Some(shadow) => {
++                    STATS[0].fetch_add(1, Ordering::Relaxed);
++                    STATS[3].fetch_add(key.1, Ordering::Relaxed);
++                    new.push(shadow);
++                }
++                None => {
++                    STATS[1].fetch_add(1, Ordering::Relaxed);
++                }
++            }
++        }
++        for key in over {
++            let Some(old) = map.get(&key).cloned() else {
++                continue;
++            };
++            if crate::host::references(&old.buffer) > 1 {
++                continue;
++            }
++            hot_rebuild(&mut map, key, &old, false);
++        }
++        // Away from the windows' lock, which `loose` takes too: the table of
++        // the copies in the card's memory is `card_dirty`'s. The map holds
++        // each of them, so the weak entries stay good.
++        drop(map);
++        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
++        for shadow in &new {
++            carded.push(Arc::downgrade(shadow));
++        }
++        drop(carded);
++        tracing::info!(
++            "windows on the card, hot: {} promoted ({} MB), {} refused for room, {} held by a list or a slot at the account; {} MB of a cap of {} MB in all",
++            STATS[0].load(Ordering::Relaxed),
++            STATS[3].load(Ordering::Relaxed) >> 20,
++            STATS[1].load(Ordering::Relaxed),
++            STATS[2].load(Ordering::Relaxed),
++            WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
++            cap >> 20
++        );
++    }
++}
++
++/// Rebuilds the window at `key` with (`carded`) or without a side in the
++/// card's memory, from `old`, which nothing else may hold then: a descriptor
++/// slot made before a rebuild shows the buffer it was made with, and a list
++/// in the air reads the bytes it was prepared with from the one it bound.
++///
++/// The new copy has no page taken, so its first refresh takes all of them
++/// from title memory, and every byte it took goes to the card's side before
++/// the draws that read it: a window on the card is never a frame of stale
++/// vertices.
++fn hot_rebuild(
++    map: &mut BTreeMap<(u64, u64), Arc<Shadow>>,
++    key: (u64, u64),
++    old: &Arc<Shadow>,
++    carded: bool,
++) -> Option<Arc<Shadow>> {
++    let host = host()?;
++    let (start, len) = key;
++    // The card's side first, so that a cap with no room left costs no copy.
++    let on_card = if carded { Some(hot_window_room_for(len)?) } else { None };
++    // What the CPU's side holds now: the new copy's first refresh confirms
++    // all of it from title memory, and until then the bytes are these.
++    let Some(held) = host.shared_buffer(len) else {
++        if on_card.is_some() {
++            WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
++        }
++        return None;
++    };
++    // SAFETY: `old.data` maps `len` bytes of a live buffer.
++    unsafe { std::ptr::copy_nonoverlapping(old.data.cast_const(), held.1, len as usize) };
++    let shadow = if let Some(on_card) = on_card {
++        crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card, hot"));
++        crate::host::name(&held.0, || format!("title memory {start:#x}+{len:#x}, the CPU's side, hot"));
++        // SAFETY: a live buffer.
++        let gpu = unsafe { on_card.GetGPUVirtualAddress() };
++        let mut shadow = Shadow::new(on_card, held.1, gpu, start, len);
++        shadow.window = true;
++        shadow.card = Some(Card {
++            staging: held.0,
++            before: Mutex::default(),
++            dirty: Mutex::default(),
++            sent: Mutex::default(),
++            touched: Default::default(),
++            size: len,
++        });
++        shadow
++    } else {
++        crate::host::name(&held.0, || format!("title memory {start:#x}+{len:#x}, back from the card"));
++        // SAFETY: a live buffer.
++        let gpu = unsafe { held.0.GetGPUVirtualAddress() };
++        let mut shadow = Shadow::new(held.0, held.1, gpu, start, len);
++        shadow.window = true;
++        shadow
++    };
++    let shadow = Arc::new(shadow);
++    map.insert(key, shadow.clone());
++    Some(shadow)
++}
++
++/// A buffer in the card's memory for a window of `size` bytes the account
++/// found hot, if the hot windows' cap has room ([`window_card_hot_most`]).
++/// No budget test: the cap is the most they may take the card past its
++/// budget by, and it is spent while the card is over it too.
++fn hot_window_room_for(size: u64) -> Option<ID3D12Resource> {
++    let most = window_card_hot_most();
++    if most == 0 || !cards() {
++        return None;
++    }
++    let host = host()?;
++    if !host.card_ready() {
+         return None;
+     }
+     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+@@ -3707,6 +4117,10 @@ impl Shadow {
+     /// and keeps the copy alive until the list is reset.
+     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+         let len = len.min(self.start + self.len - address);
++        if self.window && hot_counting() {
++            self.hot.binds.fetch_add(1, Ordering::Relaxed);
++            self.hot.read.fetch_add(len, Ordering::Relaxed);
++        }
+         list.defer_refresh(self, address as usize, len as usize);
+     }
+ 
+@@ -3747,6 +4161,7 @@ impl Shadow {
+             },
+             card: None,
+             window: false,
++            hot: Hotness::default(),
+             changes_only: Default::default(),
+             mapped: false,
+             place: None,
+@@ -4505,6 +4920,16 @@ impl Shadow {
+     /// since it was last copied (all of it if the memory is not
+     /// write-watched). Returns the bytes copied.
+     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
++        let bytes = self.update_inner(address, len);
++        if self.window && bytes > 0 && hot_counting() {
++            self.hot.filled.fetch_add(bytes as u64, Ordering::Relaxed);
++        }
++        bytes
++    }
++
++    /// [`Shadow::update`]'s work: what the host rewrote into the copy, which
++    /// is what a window's hotness is weighed against.
++    fn update_inner(&self, address: usize, len: usize) -> usize {
+         // In place: the card reads title memory itself.
+         if self.place.is_some() {
+             return 0;
+@@ -6201,8 +6626,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
+     let (buffer, data) = host()?.shared_buffer(len)?;
+     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+     // With room for windows on the card (`window_card_most`): shaders get a
+-    // buffer there, and the one just made is the CPU's side.
+-    let (buffer, card) = match window_card_for(len) {
++    // buffer there, and the one just made is the CPU's side. A window the
++    // account found hot and rarely rewritten, at this place, goes there
++    // under the hot windows' own cap (`window_card_hot_most`), which asks
++    // nothing of the card's free room.
++    let on_card = window_card_for(len)
++        .or_else(|| (window_card_hot_most() > 0 && hot_hint((start, len))).then(|| hot_window_room_for(len)).flatten());
++    let (buffer, card) = match on_card {
+         Some(on_card) => {
+             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
+             let card = Card {
+@@ -6509,3 +6939,83 @@ pub(crate) fn near(va: u64) -> String {
+     }
+     text
+ }
++
++
++#[cfg(test)]
++mod hot_tests {
++    use super::*;
++
++    fn row(start: u64, len: u64, binds: u64, read: u64, filled: u64, on_card: bool) -> HotRow {
++        HotRow { start, len, binds, read, filled, on_card }
++    }
++
++    /// Ranked by bytes read x draws, hottest first; a window the title
++    /// rewrites every frame stays in the PC's memory however hot it is, and
++    /// one already on the card is not put there twice.
++    #[test]
++    fn the_hottest_windows_go_first_and_the_ones_written_every_frame_stay() {
++        let rows = [
++            row(0x1000, 1 << 20, 2, 4 << 20, 0, false),
++            row(0x9000, 2 << 20, 1, 2 << 20, 1 << 20, false),
++            row(0x2000, 1 << 20, 8, 8 << 20, 64 << 10, false),
++            row(0x3000, 512 << 10, 1, 600 << 10, 0, false),
++            row(0x4000, 1 << 20, 1, 8 << 20, 0, true),
++        ];
++        // 2 MiB of room: the two hottest by bytes read x draws, and neither
++        // the one filled every frame nor the one already there.
++        assert_eq!(hot_pick(&rows, 2 << 20, 512 << 10, 256 << 10), [(0x2000, 1 << 20), (0x1000, 1 << 20)]);
++    }
++
++    /// A window bigger than the room left is passed over for a smaller one
++    /// further down the list, not the other way round.
++    #[test]
++    fn a_window_that_does_not_fit_is_passed_over_for_one_that_does() {
++        let rows = [
++            row(0x1000, 4 << 20, 1, 8 << 20, 0, false),
++            row(0x9000, 1 << 20, 1, 4 << 20, 0, false),
++        ];
++        assert_eq!(hot_pick(&rows, 2 << 20, 512 << 10, 256 << 10), [(0x9000, 1 << 20)]);
++    }
++
++    /// One window is put on the card once, though the account may name it
++    /// twice (two walks of the same map).
++    #[test]
++    fn a_window_is_taken_once_however_many_rows_name_it() {
++        let rows = [
++            row(0x1000, 1 << 20, 4, 4 << 20, 0, false),
++            row(0x1000, 1 << 20, 4, 4 << 20, 0, false),
++        ];
++        assert_eq!(hot_pick(&rows, 4 << 20, 512 << 10, 256 << 10), [(0x1000, 1 << 20)]);
++    }
++
++    /// The card's budget is a line windows may cross by their own cap, not a
++    /// wall a fifth of the budget in front of it: on this PC, 1,335 MB over,
++    /// the wall refused every window whatever its cap.
++    #[test]
++    fn the_budget_is_a_line_the_windows_may_cross_by_their_own_cap() {
++        let budget = 6432u64 << 20;
++        let cap = 384u64 << 20;
++        let line = window_line(budget, cap);
++        assert_eq!(line - budget, cap);
++        assert!(budget - (100 << 20) + (128 << 20) <= line, "under the budget, a window goes");
++        assert!(budget + (256 << 20) + (128 << 20) <= line, "over it by less than the cap, it goes too");
++        assert!(budget + (400 << 20) + (128 << 20) > line, "past the cap it does not");
++    }
++
++    /// A window put on the card has no page taken: its first refresh takes
++    /// every page from title memory, and each byte it took goes to the card's
++    /// side before the draw that reads it. A stale card side is wrong
++    /// vertices, so this is the invariant the placement rests on.
++    #[test]
++    fn a_window_put_on_the_card_starts_untaken_and_every_change_goes_up() {
++        let mut bytes = vec![7u8; 2 * PAGE];
++        let shadow = Shadow::unbacked(0x1000, bytes.as_mut_ptr(), 2 * PAGE as u64, true);
++        assert!(shadow.copied.read().unwrap().pages.iter().all(|&at| at == 0), "a new window has taken no page yet");
++        // Two touches of the CPU's side go up as one range before the draw.
++        shadow.resend(0, 64);
++        shadow.resend(64, 256);
++        assert_eq!(shadow.take_dirty(), [(0, 256)]);
++        assert!(shadow.take_dirty().is_empty(), "nothing left to send");
++        std::mem::forget(shadow);
++    }
++}
+-- 
+2.56.0.windows.2
+
