@@ -1639,11 +1639,12 @@ both arms, same preset, no missing or stale texture, no geometry left out.
 
 ## Frame generation: FSR 3.1's second frame, from the title's own upscale (rdna 0144, 2026-11-30)
 
-The runtime can now put a generated frame between the ones the title makes
-(`VICTORY_FRAMEGEN=1`, off by default). AMD's FidelityFX frame generation
-runs as a proxy swap chain in the presenter: the title still renders,
-streams and reacts at its own rate, and the screen receives about two frames
-for each one it makes.
+The runtime has an opt-in path for a generated frame between the ones the
+title makes (`VICTORY_FRAMEGEN=1`, off by default). **It has not put one on
+screen yet** — the title aborts under the proxy swap chain, see "What runs so
+far" below. AMD's FidelityFX frame generation runs as a proxy swap chain in
+the presenter: the title still renders, streams and reacts at its own rate,
+and the screen is meant to receive about two frames for each one it makes.
 
 ### What it needs, and why the switches travel together
 
@@ -1693,9 +1694,10 @@ says "FSR 3.1 by itself on cards that are not RX 9000").
   as the HUD-less colour, the layer is copied to an RGBA8 texture, the draw
   is left out of the frame, and the layer goes to the proxy
   (`RegisterUiResource`) to be composited over both the real and the
-  generated frame. Subtitles, the minimap, health and menus therefore reach
-  every displayed frame as the title drew them. A present that cannot
-  generate still registers the layer, so its HUD is not lost either.
+  generated frame. Subtitles, the minimap, health and menus are meant to
+  reach every displayed frame as the title drew them; no frame has been
+  displayed yet, so this is the design, not an observation. A present that
+  cannot generate still registers the layer, so its HUD is not lost either.
 - **The frame before the UI is the generated frame's colour.** The presenter
   also keeps the back buffer before its own diagnostics panel is drawn
   (`VICTORY_FRAMEGEN_HUDLESS=0` turns both off), so that panel is not
@@ -1754,16 +1756,22 @@ queue:
 | run | switches | result |
 |---|---|---|
 | FSR 4K alone, 150 s (twice) | `VICTORY_FSR_4K=quality` | the title ran; 13 presents, boot-time shader translation, the run ended at its timeout, no crash |
-| FSR 4K + frame generation, 36 s (twice) | `+VICTORY_FRAMEGEN=1` | the title aborted 36 s in, both times at the same place: `0xC0000005` at `victory-image+0x2215c35`, which is the image's own deliberate abort path (`mov dword ptr [0], 0; int3`), not a random fault |
+| FSR 4K + frame generation, 2 min (twice) | `+VICTORY_FRAMEGEN=1` | the title aborted at `victory-image+0x2215c35` (its own abort path: `mov dword ptr [0], 0; int3`) **30.7 s after the third present** |
+| the same, plain flip swap chain (`VICTORY_TEARING=0`) | `+VICTORY_FRAMEGEN=1` | the same abort, same offset |
+| the same, fence-wait pacing | `+VICTORY_FRAMEGEN=1`, `VICTORY_FRAMEGEN_FENCE_WAIT=1` | the same abort, same offset |
+| the same, D3D12 debug layer | `+VICTORY_FRAMEGEN=1`, `VICTORY_D3D12_DEBUG=1` | the same abort, same offset (the debug layer is not installed on this machine: the host warns and continues) |
 
-The abort happens while the title is still translating its boot pipelines,
-before its first upscale dispatch: no generator context was created, no
-`frames shown in` line was written, so the proxy's present count never
-advanced and no frame was generated. The only difference from the FSR-only
-runs is that the presenter's swap chain is FidelityFX's proxy
-(`provider="3.1.7"`), created on the title's queue. The frames it had
-presented (3) were presented through the proxy; the title then aborted about
-30 s later, the shape of its own watchdog.
+So tearing, pacing and the debug layer are ruled out; the proxy's presence
+alone is enough. Every run presented three frames through the proxy
+(1, 2, 4), then the title went 30.7 s without a present and its watchdog
+aborted: the fourth present is where it stops, either blocked in the proxy's
+own presentation or returning something the title treats as fatal. The abort
+is before the title's first upscale dispatch, so no generator context was
+created and no `frames shown in` line was written; no frame was generated.
+The host now logs each of the first presents through the proxy and its
+result (`FidelityFX frame generation: presenting through the proxy` /
+`the proxy's present returned`), so the next run tells a block (the second
+line missing for frame 5) from an error (the line with a status).
 
 That leaves displayed fps, frame-time p50/p99 and the motion captures (boat
 wake, HUD, subtitles, camera turns) unmeasured: there is nothing to measure.
@@ -1810,13 +1818,21 @@ the `churn counts:` line `VICTORY_CHURN=1` writes once a second, and the
 reader is `scripts/churnreport.py`; its output for this booking is
 `logs/churn-report.txt`.
 
-Two caveats, both in the numbers' favour. Every one of the six runs overlapped
-another agent's `cargo`/`rustc` (the runner's `cargo_max` says 4-21 compiler
-processes at the worst moment), so the absolute medians are noisier than a
-quiet-PC booking's — but both arms of every A/B pair sat in the same run, under
-the same load. And a run's `A/B phase` line *names the switches the phase that
-just ended ran with* (the runtime prints `was`, then changes the bits), so each
-phase's numbers are the counts periods before its line.
+Three caveats. Every one of the six runs overlapped another agent's
+`cargo`/`rustc` (the runner's `cargo_max` says 4-21 compiler processes at the
+worst moment), so the absolute medians are noisier than a quiet-PC booking's —
+that is noise, and it cuts both ways: it could hide a small win as easily as
+invent one. Both arms of every A/B pair sat in the same run, which is what the
+pairs below use them for. The binary these logs come from was built before two
+logging-only fields were added to the patch (a `released` count, and the pool
+miss breakdown): every number here is from lines that binary wrote, and
+neither added field changes behaviour. And a run's `A/B phase` line *names the
+switches the phase that just ended ran with* (the runtime prints `was`, then
+changes the bits), so each phase's numbers are the counts periods before its
+line. The captures (`logs/shot-churn-*-{1,2}.png`) are taken at 5 and 20 world
+frame lines, which landed in different moments of the opening — a cutscene, a
+fade, the boat — so they show the title rendering in every arm but do not
+compare one frame between arms; the phases are what compares.
 
 ### What a frame creates
 
@@ -1835,19 +1851,27 @@ frame, so the same boat):
 | ms inside the creates (all threads) | 65.9 | 27.5 |
 | fps / preparing / draws | 6.90 / 120.7 / 3,944 | 6.90 / 119.1 / 3,849 |
 
+The milliseconds are the creates and their `Map` together (`created_ms`);
+`Map`/`Unmap` are counted but not timed apart, and no heap was made to time.
+
 The read-backs are the churn: 18.9-19.6 a frame, each a committed READBACK
-resource made and released by `texback::record` for a texture the title reads
-on the CPU. The creates cost 25-66 ms a frame across the threads that record
-them. Nothing placed, no heap made: the descriptors and staging this tree
+resource, made on the threads that record the title's read-backs (the list's
+own `read_back_buffer`, `texback`'s texture read-backs among its callers) and
+released when the list's `Deferred` is dropped. The creates cost 25-66 ms a
+frame across the threads that record them. Releases are one per resource, so
+22.07 and 20.81 a frame: in the base runs the pools kept nothing (`pool_given`
+0). The patch's `released` count — added after the measured binary — prints
+what is let go *without* a pool; a pooled run's resources go to the pool
+instead, and the pool's own let-goes are counted apart. Nothing placed, no heap made: the descriptors and staging this tree
 already pools stay pooled.
 
 The title's own mappings are not a gameplay cost: at the boat `base 1` made
 0.57 `XMemMapPhysicalPages` calls a frame and `base 2` 0.50 (0.8-0.9 ms). They
 are a *loading* cost. Over the six runs, all of them: **1,884,914 calls,
 2,501,294 pages, 192 s** inside `XMemMapPhysicalPages`, and **1,306 scatter
-calls over 157,212 pages, 22 s** (16.9 ms a call, 0.14 ms a page) — and in the
-first minute of a run, while the world streams in, 59-83 calls and 3-24 ms
-a frame. **Not one call, of either kind, asked for pages already in place**
+calls over 157,212 pages, 22 s** (16.9 ms a call, 0.14 ms a page) — and in a
+run's first 90-second phase, while the world streams in, 59-83 calls and
+3-24 ms a frame. **Not one call, of either kind, asked for pages already in place**
 (`xmem_noops` 0, `scatter_skipped` 0 across all 1.88M calls). The title's
 remaps are always moves to where the pages are not.
 
@@ -1867,11 +1891,15 @@ At the boat, the read-back pool serves almost every ask: **21,329 hits against
 243 misses** in `pool1` (kept 4.7 MB, 17 buffers) and **18,783 against 267** in
 `pool2` (kept 6.2 MB, 26 buffers) — 98.7% of the asks, no kernel call, no map.
 The upload pool never served one: **0 hits in 3,982 asks** (`pool1`) and
-**0 in 3,585** (`pool2`), 8-12 MB kept and never taken. The pool files a buffer
-at the bytes it was asked for, so a later ask of the same class that is a byte
-bigger misses; and a texture's upload is one-shot by nature. Making a pooled
-upload at its class's size is the next thing to try; it is not in this patch,
-and at the boat the upload side is 2-4 creates a frame, not the 19 read-backs.
+**0 in 3,585** (`pool2`), 8-12 MB kept and never taken. The code's reason: the
+pool files a buffer at the bytes it was asked for, so a later ask of the same
+class that is a byte bigger misses; and a texture's upload is one-shot by
+nature. Which of the two dominates is what the patch's miss breakdown
+(`misses_class`) would say, and that breakdown was added after the measured
+binary — so here it is the code's reason, not a measured split. Making a
+pooled upload at its class's size is the next thing to try; it is not in this
+patch, and at the boat the upload side is 2-4 creates a frame, not the 19
+read-backs.
 
 The effect on the count is the whole of the read-back churn. Phase 3 (both
 pools) against phase 4 (nothing) of the same run, same scene:
@@ -1897,7 +1925,7 @@ Phase 3 against phase 4 of every run (same run, adjacent phases, the same
 | map, `map1` | 133.6 | 130.9 | 228.1 | 223.4 | 118.2 | 114.7 | 7.30 | 7.30 |
 | map, `map2` | 144.7 | 143.7 | 241.2 | 249.0 | 119.5 | 121.1 | 6.50 | 6.80 |
 
-The pools remove 24-25 committed resources and 25 ms of `CreateCommittedResource`
+The pools remove 18-19 committed resources and 25 ms of `CreateCommittedResource`
 a frame, and the frame time does not notice: +0.1 and +0.3 ms on the pool pairs
 (in the *worse* direction), p99 within 12 ms either way, fps within 0.1. The
 same for the map switches (+1.0 and +2.7 ms, both in the worse direction; 0.0 and -0.3 fps). That is the honest result: **at the boat, this churn is not on
@@ -1917,8 +1945,8 @@ for are already where they are asked to be; `VICTORY_MAP_SCATTER=1` makes
 one `XMemMapPhysicalPages` call a page, even when the title's mapping seems
 quick. Both are off by default.
 
-Measured: **0 of 1,884,914 calls were already in place**, in either mode, and
-0 of 157,212 scattered pages were skipped. The skip has nothing to skip in this
+Measured: **0 of 1,884,914 `XMemMapPhysicalPages` calls were already in
+place**, in either mode, and 0 of 157,212 scattered pages were skipped. The skip has nothing to skip in this
 title's Chapter I boat, and the batching has almost no work to batch there
 (0-1 scatter calls a frame in the world, 34-103 pages, against 22 s of the
 six runs' 1,306 calls in the loading bursts). So neither can pay at the boat,

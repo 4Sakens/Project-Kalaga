@@ -1,5 +1,7 @@
 """The churn report reads what the build logged, and nothing else."""
 
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,6 +59,49 @@ class ChurnReportTests(unittest.TestCase):
         self.assertEqual(len(report["frames"]), 1)
         self.assertEqual(report["frames"][0]["preparing"], 105.2)
         self.assertEqual(report["frames"][0]["draws"], 3940)
+
+    def test_a_phase_row_carries_the_periods_before_its_own_line(self):
+        # The runtime prints a phase's line when the phase ends, naming the
+        # switches that phase ran with: the counts before the line are its.
+        phases = [
+            dict(at="2026-11-30T21:40:00.000000Z", number=0, bits=0, on=[], frames=120,
+                 mean=120.0, median=120.0, p90=140.0, p99=180.0, draws=3900),
+            dict(at="2026-11-30T21:41:30.000000Z", number=1, bits=1, on=["VICTORY_UPLOAD_POOL"],
+                 frames=118, mean=100.0, median=96.0, p90=110.0, p99=130.0, draws=3900),
+        ]
+        periods = [
+            {"at": "2026-11-30T21:39:30.000000Z", "frames": 2, "committed": 10.0},
+            {"at": "2026-11-30T21:41:00.000000Z", "frames": 2, "committed": 40.0},
+        ]
+        report = {"path": Path("x.log"), "periods": periods, "frames": [], "phases": phases}
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            churnreport.show_phases(report)
+        rows = {
+            line.split()[0]: line
+            for line in printed.getvalue().splitlines()
+            if line.strip().startswith(("0:", "1:"))
+        }
+        self.assertIn("5.00", rows["0:"], "10 committed over 2 frames, in phase 0")
+        self.assertIn("20.00", rows["1:"], "40 committed over 2 frames, in phase 1")
+
+    def test_the_frame_window_is_the_last_twenty_five_world_lines(self):
+        frames = [
+            {
+                "at": f"2026-11-30T21:40:{second:02d}.000000Z",
+                "fps": float(second + 1),
+                "ms": 1000.0 / (second + 1),
+                "preparing": 100.0,
+                "draws": 3900,
+            }
+            for second in range(30)
+        ]
+        report = {"path": Path("x.log"), "periods": [], "frames": frames, "phases": []}
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            churnreport.show_frames(report)
+        # 6.0 to 30.0, not 1.0 to 30.0 (median 18, not 15.5).
+        self.assertIn("fps 18.00", printed.getvalue())
 
     def test_a_log_without_the_switch_reads_as_empty(self):
         report = churnreport.read(log_with("nothing of ours here"))
