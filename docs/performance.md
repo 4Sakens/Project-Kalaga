@@ -847,3 +847,265 @@ two lists, which needs a validity check per list. The copies themselves cannot
 go while the view's format differs from the source's; that would be a shader
 translation change, not a port. 1,185-1,193 buffer views a frame still need no
 copy at all. **Not attempted; no fps claimed.**
+
+## Texture memory: the 1,556 MB with no texel, and small mips when full (2026-11-29)
+
+The residency line (rdna 0113; "The card's memory: 1.3 GB over budget" above)
+puts the card **1,335 MB over its 6,432 MB budget**, and says that
+**1,556 MB of the 2,880 MB of texture block memory holds no texel**. The line
+splits that number: whole free blocks, which the pool's spare rule can give
+back at once, and free pieces scattered through used blocks ("fragmentation"),
+which only a move of textures gives back. `crate::pool` cuts every host copy of
+a texture the title fills from 64 MiB blocks. A piece is given back when the
+last reference to its host copy goes (an object of ours the texture holds says
+so); a copy a descriptor slot or a pending list holds is not given back, and at
+the boat nearly every copy was held by one of the two.
+
+Three changes, one switch each (rdna 0135):
+
+### `VICTORY_TEXTURE_FIT`: size classes and the tightest hole
+
+Pieces were cut at the size asked and given back at the size of the ask that
+made them, in the first block with a hole. Two asks of 1,760,000 and 1,800,000
+bytes therefore left holes neither could use again, and the blocks filled with
+slivers: the 1,556 MB.
+
+- **1** (recommended): the ask is rounded up to a class, the next 1/16 of the
+  power of two above it (4 KiB floor), and the piece is
+  cut from the hole that leaves the least over, across every block that may be
+  used. A piece given back is then the size the next ask of its kind rounds
+  to, and the tightest fit leaves slivers too small to matter.
+- **2**: the tightest hole, at the size asked (no rounding).
+- unset/**0**: as before.
+
+The class arithmetic and the placement are unit-tested
+(`pool::tests::classes_round_up_to_a_sixteenth_of_a_power_of_two`,
+`best_fit_takes_the_hole_that_leaves_the_least`): a class is its own class
+(so a freed piece is taken again by the next ask of its kind), the largest
+rounding is at most 12.5 % (6.25 % in the middle of a power; a 4 KiB ask
+rounds to 4 KiB, and a 1,026-4,096 byte ask by at most 512 bytes), and of two
+holes the one leaving 10 bytes is taken before the one leaving 20.
+
+### `VICTORY_TEXTURE_REPACK`: drain the emptiest block
+
+While the card is over its budget (the residency line's own test), once a
+second:
+
+1. the pool picks the block with the least in it, if at most 32 MiB of it is
+   taken, and marks it **draining**: no piece is cut from it until the drain is
+   over, so the copies made meanwhile land in other blocks' free pieces;
+2. every host copy in it that the title fills, that the host never wrote
+   (a render target's pixels exist in its copy alone and cannot be made again),
+   that nothing used for 2 s, and that **no pending list holds**
+   (`references(&host.texture) == 1`) is taken out, as `promote_from_pc` takes
+   one; its descriptor slots are made due again
+   (`descriptor::host::reupload`) and the next texture pass makes the copy in
+   another block;
+3. the old copies are retired behind the submissions that were running when
+   they were made (`host::retire`), so a list that recorded one is safe; the
+   old pieces rest 2.5 s, as every piece does, and then join.
+
+When the block is whole free the pool's spare rule (2 blocks; the
+`VICTORY_SPARE_SCALE` cap is the VRAM residency chat's, not this work's) lets it
+go. At most 16 MiB of copies move a second, so a drain takes a few passes; the
+log's `repack:` trail says how many moved and how the block count changed.
+
+### `VICTORY_SMALL_WHEN_FULL`: small mips, not a black or wrong texture
+
+Port of trustno1-coder/VIctory-NVIDIA #2493, adapted to this tree (which
+already clamps a view to the levels its host copy has: `from_base`'s
+`own_mips`, from the held-levels work). While the card has no room, a texture
+that cannot be admitted whole is made from its **small levels** and its slot
+shows it — blurred, not the neutral texture (black surfaces indoors) or the one
+it showed before (wrong textures, the whole world in long sessions):
+
+- the level it begins at (`resource::small_base`) is the first level whose
+  levels from it on take at most `VICTORY_SMALL_COPY_KB` (256 KiB by default)
+  of the console layout, at a level the host can have as level 0 (2D, one
+  layer, whole block-compressed blocks);
+- `small_room` keeps small copies being made while the card, less the free part
+  of the texture blocks, is under 97 % of its budget — counted without that
+  part the card stood at 99 % with 1.7 GB free in the blocks and not one copy
+  was made (#2493, run lt3);
+- with room again, `grow_small` lets up to 64 MiB of them a pass grow back:
+  the small copy is replaced by one with the levels its views ask for
+  (`want_level`'s path: the old copy serves the slots until the new upload has
+  run), so a texture that fit when the world loaded is whole again later.
+
+The mip arithmetic is unit-tested
+(`resource::tests::a_small_copy_keeps_only_the_small_levels`): a 2048x2048 BC7
+chain (a byte a texel) within 256 KiB starts at level 3 (64 KiB on), never at
+level 0, at a level `base_level` accepts; 64 KiB starts it higher; a texture of
+one level is not cut. The descriptor side already clamps a view of a 4-level
+copy that asks for 12 to the 4 it has.
+
+### Measured: one block freed, the rest within the scene's own spread
+
+Same diag build (`cd593e6`, the patch below), switches only, one game at a
+time through the game-slot queue booking `texmem`, at the boat (Chapter I);
+median of the last 25 frame lines with 1,000+ draws. Configs
+`logs/rdna-config.texmem-{base,on}.toml` (copies of the quality preset plus the
+three switches; `on` ran `VICTORY_TEXTURE_FIT=1` for the first two runs and
+`=2` for the rest, changed in place at 18:49), runner
+`logs/measure-texmem.sh`, raw numbers `logs/measure-texmem.log`, game logs
+`logs/victory-20261129-{175158,180409,181508,182705,183819,184924,190025,191122,192232}.log`,
+pictures `logs/texmem-base1-shot1.png`, `logs/texmem-on2-shot{1,2}.png` and
+`logs/texmem-on3-shot1.png`.
+
+The residency line's texture part: blocks, of them in no texture (whole free
+blocks in brackets), card over budget.
+
+| Run | switches | fps | ms | draws | blocks MB | in no texture | over budget |
+|---|---|---|---|---|---|---|---|
+| base1 | off | 7.60 | 107.2 | 3,684 | 2,688 (42 blocks) | 1,310 (48.7 %) | 1,050 / 6,491 |
+| on1a | 1,1,1 (classes) | 7.00 | 118.6 | 4,131 | 2,880 (45) | 1,511 (52.5 %) | 1,219 / 6,639 |
+| on1b | 1,1,1 (classes) | 8.10 | 101.8 | 3,909 | 2,816 (44) | 1,477 (52.5 %) | 943 / 6,668 |
+| base2a | off | 5.60 | 135.9 | 3,924 | 2,816 (44) | 1,447 (51.4 %) | 1,070 / 6,495 |
+| base2b | off | 5.60 | 141.5 | 3,892 | 2,880 (45) | 1,511 (52.5 %) | 1,946 / 5,803 |
+| on2 | 2,1,1 (exact) | 7.00 | 119.1 | 3,912 | 2,816 (44) | 1,436 (51.0 %) | 1,149 / 6,520 |
+| base3 | off | 7.10 | 115.3 | 3,867 | 3,200 (50) | 1,851 (57.8 %) | 1,596 / 6,524 |
+| on3a (dirty) | 2,1,1 (exact) | 6.60 | 124.3 | 3,915 | 2,624 (41) | 1,262 (48.1 %) | 987 / 6,504 |
+| on3b (dirty) | 2,1,1 (exact) | 6.80 | 117.9 | 3,932 | 2,816 (44) | 1,448 (51.4 %) | 1,220 / 6,476 |
+
+Every run has both whole free blocks free (2 blocks, 128 MB) — the spare rule
+releases them at once, and the drain only frees the third.
+
+- **One block freed at matched work.** At 3,892-3,924 draws the base holds 45
+  blocks with 1,447-1,511 MB in no texture; `on2` (exact best fit + drain)
+  holds 44 with 1,436 MB — one 64 MiB block back and 11-75 MB less in no
+  texture, and the drain moved 473 idle copies (34 MB) out of the blocks that
+  were full. The classes (`FIT=1`) held 44 blocks too but with 1,477 MB in no
+  texture at 3,909 draws: rounding a 5.8 MB mip 0 up to 6.3 MB is not worth
+  it in this scene, which is why `FIT=2` is the mode this page keeps.
+- **The last pair is wider, and it is the one that cannot be trusted.** The
+  last baseline run (`base3`, 3,867 draws) held 50 blocks with 1,851 MB in no
+  texture; the two `on3` runs, interrupted by another worktree's game, held 41
+  blocks (2,624 MB, 1,262 MB in no texture) at 3,915 draws and 44 (2,816 MB)
+  at 3,932: 576 MB fewer blocks in the first, 384 in the second, at the most
+  draws of the campaign. Both `on3` runs are `dirty=1`, and the baseline arm
+  alone spans 42-50 blocks (2,688 MB at `base1`'s 3,684 draws up to `base3`'s
+  3,200 at 3,867), which is as wide as the gap between the arms. So the
+  direction is right — the exact fit and the drain keep the count at the low
+  end — but neither pair is tight enough to claim more than the one block of
+  `on2`.
+- **fps is the scene's, not the switch's.** The clean pair is 7.10 (`base3`)
+  and 7.00 (`on2`); across the campaign the baseline gave 5.60-7.60 and the
+  switch runs 6.60-8.10 at 3,867-4,131 draws. The spread of one arm (5.60-7.60
+  fps, 35 %) is wider than any difference between arms: nothing in this run
+  says the switches cost or save a frame.
+- **The small levels never fired at the boat**: 0 made small, 0 grown (115
+  `small levels` lines, all `0`). The title's stream at the boat leaves the
+  pool room for everything it asks for — the block waste is the pieces, not
+  admission — so #2493's path needs a scene that fills the card (city,
+  interiors) to show; the arithmetic is unit-tested, the game side is not
+  proven.
+- **`VICTORY_SMALL_WHEN_FULL` stays off by default, and none of the three is
+  in `rx7600-rdna-quality`**: the drain frees one block at the boat (a fair
+  cost for a pass of 473 copy moves), the exact best fit is a wash, and the
+  small levels could not be measured here. The next measurement is the city
+  with `FIT=2` and `VICTORY_SMALL_WHEN_FULL=1` against `FIT=0`, at 10 minutes
+  a run, watching `small levels ... since the start` and `device removals`.
+
+Other worktrees' `victory.exe` runs counted as `dirty` for most of the
+campaign: two `translate` jobs early (18:04-18:08, base1 and on1a), and other
+chats' games for both `on3` runs (the render-target chat's `D:\\VIctory-RDNA-rtmem`
+launched at 19:33:39, just as the retry ended). The runs are marked by their
+`dirty=1` in `logs/measure-texmem.log`: `on2` and `base3` are the clean pair. No device removal in any run; one "no
+room" line in each (the card is over budget from the start).
+
+## The windows the card reads: which are hot, and putting the hot ones on the card (2026-11-29)
+
+The account above says what is in the PC's memory and read over the bus every
+frame: 1,577 MB of windows outside buffers, the title's own vertex, index and
+constant data. The two switches that would move them (`VICTORY_CARD_WINDOWS_MB`
+and the resizable BAR's `VICTORY_WINDOWS_BAR_MB`) did nothing on this PC: both
+asked a fifth of the card's budget free, and the process runs 1.3 GB over it,
+so every window was refused. Two questions follow, and this section answers the
+first from the code and the second from a run: **which** windows are hot, and
+does moving only those pay?
+
+### The account: per window, what the card reads and what the host rewrites
+
+`VICTORY_WINDOW_HOT=1` counts, for every window outside buffers, between two
+frame lines:
+
+| Counted | Where | What it is |
+|---|---|---|
+| binds | `Shadow::refresh` | draws (and dispatches) that bound a range of the window |
+| read | `Shadow::refresh` | the bytes those binds asked for, summed: the bound range's length per bind, the most the card can read of it that frame |
+| filled | `Shadow::update` | the bytes the host copied into it from title memory, as the write watch found the title's writes |
+
+The frame line prints the windows ranked by **bytes read x draws**, with the
+eight hottest named:
+
+```text
+windows the card reads per frame: N alive (M MB, K of them on the card in C MB);
+  R were read: X MB in D draws, Y MB filled; the hottest by bytes read x draws:
+  0x...: 4 MB read in 12 draws, 0 KiB filled, PC; ...
+```
+
+The bound length is an upper bound on what a draw reads -- a vertex buffer
+view is bound whole, and the vertex cache reads less of it -- so the rank is a
+rank of what the card may touch, not a count of transactions.
+
+### The placement: the hot, rarely-written ones in the card's memory
+
+`VICTORY_CARD_WINDOWS_HOT_MB=N` gives those windows a small cap of their own,
+and it is spent **while the card is over its budget too**: what it moves is
+read over the bus every frame, and the cap is the most these windows may take
+the card past its budget by. A window goes there only if the account found it
+read at least `VICTORY_WINDOW_HOT_KB` (default 512 KiB) a frame and filled at
+most `VICTORY_WINDOW_HOT_FILL_KB` (default 128 KiB) a frame: a window the title
+rewrites every frame would cost a copy over the bus every frame, which is what
+it costs today, only with more steps.
+
+There are three ways onto the card, all with the same correctness rule:
+
+- **At creation**, where the last accounts saw a window hot and rarely written
+  (a hint, kept for 60 accounts). It is made with a card side and a CPU side
+  from its first bind.
+- **Promotion** of a window that is already hot: it is rebuilt under the same
+  key with a card side, while no descriptor slot views its buffer (a slot shows
+  the buffer it was made with until the title writes the slot again). A list in
+  the air is safe here: it bound the old buffer, reads the bytes it was
+  prepared with from it, and its own hold keeps that buffer alive.
+- **Demotion**: a window on the card that turns out to be filled more than four
+  times the ceiling, twice in a row, goes back to the PC's memory.
+
+Copy on change is the existing card-copy path (`Shadow::card`): the CPU's side
+takes title memory as before, the ranges that changed in it go up before the
+next submission (`Host::card_before`), and no snapshot or compare is made of a
+window, because shaders do not write windows. The rule that makes it safe is
+that **a window put on the card starts with no page taken**: its first refresh
+takes every page of the bound range from title memory, and every byte it took
+goes to the card's side before the draw that reads it. A card side is never a
+frame of stale vertices, which would be wrong geometry.
+
+Moving a window does not shrink the PC's memory: the CPU's side stays, because
+that is what the title's writes land in. The hot cap buys bus reads, not VRAM.
+
+### The budget: a line, not a wall
+
+`window_room_for` and `window_mapped_for` asked a fifth of the card's budget
+free, and on a PC 1,335 MB over it that refused every window, whatever their
+cap. They now place while the card's use stays under **budget + the windows'
+own cap** (the cold switch: `VICTORY_CARD_WINDOWS_MB`) or **budget + the hot
+cap** (the hot one), and say once, with the numbers, when they refuse.
+
+`VICTORY_WINDOWS_BAR_MB` is the only path that would let the CPU fill a window
+in card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`, a resizable BAR). This PC has no
+such heap -- `card memory the CPU maps supported=false` in both runs of
+2026-11-29 16:27 and 16:38 -- so the switch logs that once and falls back to
+the copy path automatically; with a BIOS setting and a driver that offer it,
+the same switch places windows in BAR memory instead.
+
+### What the A/B measures
+
+One diag build (`D:\VIctory-RDNA-pcie`, branch `pcie`), switch only, same
+preset and save (Chapter I, the boat), one game at a time through the game-slot
+queue: A is the account alone, B is the account plus
+`VICTORY_CARD_WINDOWS_HOT_MB=384`, interleaved A/B/A/B/A/B in one booking.
+`scripts/pciereport.py` reads each log's fps (median of the last 25 frame lines
+with 1,000+ draws), preparing time, the card's busy share, the residency line,
+the window account and the promotions, and pictures are taken at 300 s and
+450 s in each run to check that nothing is missing, doubled or flickering.

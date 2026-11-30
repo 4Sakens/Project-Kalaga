@@ -681,7 +681,8 @@ bytes are the same and the PC's memory for them is not.
 
 Status: **builds and its tests pass, but it was never run on the card.**
 `cargo test -p victory-gpu` 449 passed, `-p victory-hle` 174 passed; the
-diagnostics build of the worktree is at `D:dna-mem`. The three-load
+diagnostics build of the worktree is at `D:
+dna-mem`. The three-load
 before/after was not run: every slot that evening was taken by the other
 agents' runs (`docs/agent-handoff.md`), and two game processes on this PC cannot
 both be measured. So the default is on by design and arithmetic, not by
@@ -857,6 +858,62 @@ untouched because nothing is drawn (no measurement was taken, and none is
 claimed). The hook is compiled only into the diagnostics build
 (`#[cfg(feature = "diagnostics")]`), so the build players run carries no
 code from it and no switch. No preset changed.
+
+## The pad's prompts: the PC's own key caps (2026-11-29)
+
+rdna 0128 (Kalaga's own) is the step 0104 left open: every prompt shows the
+keyboard's and the mouse's key, drawn by the title's own pipeline, as the title
+would have drawn it.
+
+**Which button, resolved.** 0104 could not name a letter from the constant
+buffer's payload: the letter inside a disc is drawn smaller than the line's
+text and its payload matches no text letter. The *outline* does match: the same
+button's letter is the same mesh at every size, so its local box and its vertex
+count are a stable name (`keycaps::fingerprint`, FNV-1a over the count and the
+box at 0.25 of a unit), and a button drawn as more than one ribbon is one name
+again (`keycaps::outline_hash`, FNV-1a over the sorted pieces). A table names
+them: `VICTORY_GLYPHS=<file>` adds to it without a rebuild (`<hash> = <PAD>` a
+line, the hash as `VICTORY_KEYCAPS_LOG=1` prints it), and
+`logs/keycaps-glyphs.py` turns a UI dump into a sheet of every prompt's outline
+for naming them.
+
+**The cap replaces the disc.** A prompt draw is decoded at draw time
+(`crates/victory-gpu/src/keycaps.rs`): its indices are grouped into runs of one
+record slot; the disc is the round batch (a circle in pixels — its NDC width
+over `9/16` is its height) with the button's letter inside it; the cap takes the
+disc's own rectangle and the disc's record (its colour, its `add`/`mult`, the
+vertex `COLOR1.w` that fades it). The draw is then issued as the title's own
+kept index ranges plus one `DrawInstanced` of the cap, with the same pipeline:
+no new pipeline state, no shader, nothing in the title's memory written.
+
+**The cap's shape.** A rounded rectangle whose height is the disc's and whose
+width is the key's label (a word grows it sideways) or the disc's for the
+mouse. The label is our own condensed stroke font in `keycaps.rs` (no game art);
+the mouse draws its own body with the left, the right or the middle button
+filled, an arrow for the wheel, or the motion mark for the look. A cap wider
+than its disc moves the text after it right, on its line, by re-uploading that
+draw's vertices with the glyphs shifted — the title's memory is never written.
+
+**One table for both sides.** `victory-gpu::keymap` is read by the input layer
+that feeds the title (`victory-hle`'s GameInput stand-in) and by the prompts, so
+a rebind changes both; `VICTORY_KEYMAP=<file>` rebinds it. The prompts follow
+the last device used: the PC's keys while the keyboard or mouse is in use, the
+pad's own buttons when a pad is (`VICTORY_PC_KEYCAPS=0` pins the pad's,
+`VICTORY_SAW_PAD` in a diagnostics run is a pad for a stretch of a run).
+
+**Verified:** run 4 (4K output, 68 captures) shows the caps on the account
+picker (`ACCOUNT PICKER [F] PLAYER [ENTER]`), on the pause menu's bar (`PHOTO
+STUDIO [X] SELECT [ENTER] BACK [B]` — the X and B discs were still the title's
+until their outlines were named in the next run) and on the `CHANGE CONTROL
+SCHEME?` dialog (`YES [ENTER] NO [B]`). The first capture caught what the unit
+tests could not: a wide cap centred on its disc grew back over the word before
+it (`ENTER` over `PLAYER`'s `R`), because the legend's words are draws of their
+own and nothing on the cap's line was measured; the cap now starts at its
+disc's left edge and grows right only, into its own draw's next glyph or the
+screen's edge, and its label shrinks to the width it gets (**patch 0130**, 13
+keycaps tests). Not yet verified: the fps A/B (runs 5 and 6, same build and
+tour, queued), the settings page's own prompts (frames 3585-4008; the capture
+list now reaches 5300) and the 1080p output (run 7).
 
 ## Twenty-second pass: CPU time, a frame's refreshes phase by phase (2026-11-29)
 
@@ -1127,17 +1184,18 @@ on remap; conflicts in watch.rs - worth a dedicated port).
 
 ## Backlog item A, up12: five sibling-tree ports, built, tested and measured (2026-11-29)
 
-Five commits that had been left unbuilt on branch `up12` (worktree
-`D:\VIctory-RDNA-up12`, `kalaga-prs` `b9efb7a` plus them) are now built with
-the GNU toolchain, tested, measured and exported as rdna 0123-0127:
+Five commits left unbuilt on branch `up12` (worktree `D:\VIctory-RDNA-up12`,
+based on `kalaga-prs` `b9efb7a`) were built with the GNU toolchain
+(`python -m kalaga build --diag`), tested, and exported as the next free
+numbers:
 
 | # | Port | What it changes | Switch |
 |---|---|---|---|
 | 0123 | trustno1-coder/VIctory-NVIDIA `532127a7` (after TaynanGT/Vice-Tay `3c83a339`; NVIDIA #71) | `s_min_i32`/`s_max_i32` set SCC to their comparison, not to whether the result is zero: a select or branch behind them could take the wrong side. Shader cache key bumped (`kalaga-sminmax-scc-1`) | always |
 | 0124 | Marvisak/VIctory #3817 (lucaseddd; `engine.rs` and `site_patch.rs` from ToLIManl/VIctory-Hydra `85e7e07`, GPL-3.0) | byte-verified engine patches: `VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`, `VICTORY_VEHICLE_LOD_BIAS`, `VICTORY_LOW_SHADOWS`, `VICTORY_LOW_VOLUMETRIC`; every site compared byte for byte first, all off unless set | all opt-in |
 | 0125 | DexNom/VIctory #205 | `v_mad_u64_u32`'s carry computed on the dwords: as one i64 compare, AMD's DXIL compiler answers the carry wrong where the addend shares a register with the second factor (124 of 324 cases on an RX 7900 XT; WARP is right) | always |
-| 0126 | Marvisak/VIctory #3805, hand port | 16-bit integer stage IO keeps its bits: VS/MS exports and PS flat inputs are widened/masked as integers instead of going through `legacyF16ToF32` and back, which changes half patterns that are NaNs or denormals. Float16 attributes unchanged. The tree's flat-input path is laid out differently, so this is a hand port (the synthetic test file is not in this tree) | always |
-| 0127 | Marvisak/VIctory #3715 | Sampler LOD bounds follow RDNA2: a static sampler with an inverted range keeps `MIN_LOD`, and a runtime sampler with no mip filter reads LOD 0 (the console ignores its LOD fields). The two hardware tests need helpers this tree lacks; the unit tests are in | always |
+| 0126 | Marvisak/VIctory #3805, hand port | 16-bit integer stage IO keeps its bits: VS/MS exports and PS flat inputs are widened/masked as integers instead of going through `legacyF16ToF32` and back, which changes half patterns that are NaNs or denormals; float16 attributes unchanged. The tree's flat-input path is laid out differently, so this is a hand port (the synthetic test file is not in this tree) | always |
+| 0127 | Marvisak/VIctory #3715 | Sampler LOD bounds follow RDNA2: a static sampler with an inverted range keeps `MIN_LOD`, and a runtime sampler with no mip filter reads LOD 0 (the console ignores its LOD fields there). The two hardware tests need helpers this tree lacks; the unit tests are in | always |
 
 **Build and tests.** `cargo +1.98.1-x86_64-pc-windows-gnu test --no-fail-fast
 -p victory-shader -p victory-loader -p victory-gpu --target
@@ -1146,68 +1204,51 @@ x86_64-pc-windows-gnu`: victory-gpu **456 passed**, 38 ignored; victory-shader
 integration **1 passed**. The `load_probe` integration test fails with
 "building hle-probe failed": the fixture's `build.rs` hands the linker MSVC-only
 `/DELAYLOAD:` and `delayimp`, which GNU `ld` cannot use. It fails the same way
-on `kalaga-prs` (`b9efb7a`) in a separate worktree, so it is pre-existing and
-unrelated to these ports.
+on `kalaga-prs` (`b9efb7a`, separate worktree), so it is pre-existing and
+unrelated to these ports. The five patches re-apply to `b9efb7a` with `git am`
+and reproduce the `up12` tree byte for byte.
 
-The five sites 0124 writes were also compared byte for byte with the retail
-image before any run: all five match game_scarlett_master.exe 1.0.2.1
-(`logs/pecheck.py`, RVA to file offset through the PE sections): small-object
-cull `+0x2243651`, LOD scale `+0x224360a`, vehicle LOD bias `+0x2243720`,
-shadow resolution `+0x1ce8bb0`, volumetric resolution `+0x1c9bea0`.
+**Measured** (Chapter I, the boat; diagnostics builds; one game at a time
+through the game-slot queue; median of the last 25 frame lines with 1,000+
+draws; config snapshots `logs/up12-run-*.toml`, runner `logs/measure-up12e.sh`):
 
-**Measured** (Chapter I, the boat, diagnostics build, `rx7600-rdna-quality`
-Series X at 4K output drawn at 0.67, one game at a time through the game-slot
-queue; median of the last 25 frame lines with 1,000+ draws; config copies
-`logs/rdna-config.cull-off.toml`, `cull-on.toml` and `upbase.toml`, runner
-`logs/measure-up12part2.sh`):
-
-| Run | Build | Switch | prepare | fps | draws/frame |
+| Run (13:00-14:07) | Build | `VICTORY_SMALL_CULL` | fps | ms/frame | draws/frame |
 |---|---|---|---|---|---|
-| warm-up, 09:56 | up12 | none | 79.9 ms | 8.30 | 3,884 |
-| on 2, 10:54 | up12 | `VICTORY_SMALL_CULL=2.0` | 112.2 ms | 6.50 | 3,942 |
-| base 2, 11:04 | `kalaga-prs` `b9efb7a` | none | 125.5 ms | 5.90 | 3,870 |
-| off 1, 12:09 | up12 | none | 89.7 ms | 6.90 | 3,854 |
-| on 1, 12:20 | up12 | `VICTORY_SMALL_CULL=2.0` | 81.7 ms | 8.60 | 3,843 |
-| off 2, 12:31 | up12 | none | 110.3 ms | 6.10 | 3,920 |
-| base 1, 12:42 | `kalaga-prs` `b9efb7a` | none | 105.0 ms | 6.30 | 4,051 |
+| base1 | `kalaga-prs` diag | off | 7.70 | 129 | 3,881 |
+| off1 | up12 diag | off | 6.90 | 145 | 3,896 |
+| on1 | up12 diag | 2.0 | 5.60 | 179 | 3,820 |
+| off2 | up12 diag | off | 8.50 | 117 | 3,817 |
+| on2 | up12 diag | 2.0 | 8.30 | 120 | 3,881 |
 
-The cull runs' logs show the site taking effect: `engine small-object cull
-threshold override (2.00) at title+0x2243651: Done`. The machine is shared:
-`prepare` time is what tells a quiet run from a loaded one (79.9 ms quiet,
-105-126 ms under other agents), and the same build with no switches scored 8.30
-and 6.90 in two such runs. The camera drifts with the frame rate, so
-draws/frame differ a little between runs.
+- **The set against `kalaga-prs`: no drop is visible, and nothing smaller can
+  be claimed.** The two same-build cull-off runs bracket the base run (6.90 and
+  8.50 against 7.70; mean 7.70 against 7.70). The machine's own spread over
+  these 11-minute runs of one build and scene is ±20 % (5.60-8.50; the same
+  pair read 6.50 against 5.90 at 11:00, and the up12 no-switch run at 09:56
+  read 8.30), from other agents' builds and the card's clocks, so a one-pair
+  test cannot resolve anything under ~15 %.
+- **The small-object cull bought nothing here.** `VICTORY_SMALL_CULL=2.0`
+  patched the title (`engine small-object cull threshold override (2.00) at
+  title+0x2243651: Done`) and did not move draws or fps: 3,820 and 3,881 draws
+  with it against 3,817 and 3,896 without; 5.60/8.30 fps with it against
+  6.90/8.50 without. No visible object disappeared in the 300 s and 450 s
+  screenshots (characters' faces and clothes, the water's sparkle, the bridge
+  and its crane, the shore's trees and posts). **It is not in
+  `rx7600-rdna-quality`**: a cull's only cost is distant small objects, and it
+  bought no frames in the one scene it was measured in. The switch stays in
+  0124 for a scene with many small objects.
+- **Picture:** base and up12 screenshots at the same second of the boat look
+  the same — the four always-on fixes are correctness ones (SCC after
+  `s_min`/`s_max`, the `v_mad_u64_u32` carry, 16-bit flat IO bits, sampler LOD
+  bounds) with no visible change here. One `off1` frame (13:17) showed a
+  magenta patch where the bridge's crane stands; the same run's 450 s frame and
+  every other up12 and base frame show it clean, so it is not attributable to
+  these ports and did not repeat.
+- One `on1` run (13:22) was voided: another agent's game started during it (two
+  `victory.exe`); its retry (13:34) is the 5.60 above.
 
-- **The set costs no fps.** off 2 (prep 110 ms) **6.10** against base 1
-  (`kalaga-prs`, prep 105 ms) **6.30**, with base 2 (prep 126 ms) 5.90 and the
-  warm-up 8.30. One run each; the differences are inside this machine's spread,
-  and none of them is a drop.
-- **Small-object cull.** off 1 **6.90** against on 1 **8.60** (prep 90/82 ms),
-  and off 2 **6.10** against on 2 **6.50** (prep 110/112 ms). Both pairs favour
-  the cull, but **draws/frame barely move** (3,843-3,942) and the same build
-  without switches scored 8.30 and 6.90 in two quiet-ish runs, so neither pair
-  is claimed as a measured gain. What is claimed: it does not slow the scene.
-
-**Picture.** Screenshots at 300 s and 450 s of off 1/on 1 and off 2/on 2: the
-boat, both characters and their clothes, the bridge, the treeline, the water
-and its sun glint, and the minimap are all present with the cull on; nothing
-visible disappeared in either pair. On that basis `VICTORY_SMALL_CULL=2.0` is
-in the `rx7600-rdna-quality` preset (rdna 0124 turns it into the engine site
-write; the variable alone does nothing on a build without 0124).
-
-**A second window, same harness (13:00-14:07).** Five more 640 s runs through
-the game-slot queue, same builds and scene: base **7.70** fps at 3,881 draws;
-up12 with no switch **6.90** and **8.50** (3,896 and 3,817 draws); with the
-cull **5.60** and **8.30** (3,820 and 3,881). The spread of one build across
-those runs (5.60-8.50) is wider than any difference between builds, so the set
-still shows no drop and the cull still shows no loss; the cull's pairs here
-read 8.30 against 8.50 and 5.60 against 6.90, i.e. nothing outside noise. One
-on-run was voided by another agent's game starting during it (its 13:34 retry
-is the 5.60); the 300 s and 450 s screenshots again show the boat, characters,
-bridge, treeline, water and minimap intact with the cull on. One `off1` frame
-(13:17) had a magenta patch where the bridge's crane stands; the same run's
-450 s frame and every other up12 and base frame are clean, so it is not
-attributable to these ports and did not repeat.
+**Status: all five exported as 0123-0127, nothing dropped; the cull switch is
+available but not enabled in a preset.**
 
 ## The indirect executions, merged: the windows are the win, one call a run is not (2026-11-29)
 
@@ -1307,3 +1348,43 @@ those for want of a host pipeline — they are off by design, not missing.
 the enumeration and the per-reason drop counts are in `docs/shader-coverage.md`
 ("The pipeline the driver's compiler never finished").
 
+## Texture memory: #2493's small levels, and the allocator's slivers (rdna 0135, 2026-11-29)
+
+Two upstream PRs were named for this work. **trustno1-coder/VIctory-NVIDIA
+#1658 (`VICTORY_SPARE_SCALE`, empty texture blocks capped by the DXGI budget)
+is left to the VRAM residency chat** (its row in `docs/agent-handoff.md` names
+it as a companion of #1944), so no spare-block cap is added here and the two
+works do not overlap. **#2493 (`VICTORY_SMALL_WHEN_FULL`) is ported**, by hand:
+the NVIDIA tree has diverged too far for its diff to apply (its `draw.rs` pass
+and `host.rs` are thousands of lines apart), so the mechanism was rebuilt on
+this tree's own admission path:
+
+| #2493 | here |
+|---|---|
+| `resource::small_base` (first level whose levels take <= 256 KiB) | the same function, on this tree's `texture_layout`/`read_from`/`base_level` |
+| `Hosted.small`, `make_small`, `grow_small`, `small_room`, `SMALL` list | the same, with this tree's `REPLACED`/`unstage`/`grown`/`reupload` path for a replaced copy |
+| `draw.rs` `!first_upload` -> `make_small` | `draw.rs` `heap_textures`: the `!room` branch that used to hold the slot now tries `make_small` before refusing |
+| `from_base(desc, base, levels)` | already here: `from_base(desc, copy.base, own_mips)` clamps to the levels the copy has |
+| the growth call at the top of the pass | the same, 64 MiB a pass; with no room, up to the free part of the blocks less 512 MiB |
+
+What is **not** ported from #2493: its `VICTORY_REUPLOAD_WHEN_FULL` (this tree
+has it already), its small-whole case (a one-level texture under 256 KiB is
+left to wait, `SMALL_WHY[6]`), and its counters' names (this tree logs one
+`textures made from their small levels` line instead).
+
+The other two switches are this tree's own, for the 1,556 MB the residency line
+reports as holding no texel: `VICTORY_TEXTURE_FIT` (size classes and the
+tightest hole, `crate::pool`) and `VICTORY_TEXTURE_REPACK` (drain the emptiest
+block's idle, unheld host copies into the free pieces of the others). Neither
+exists upstream; both are described in `docs/performance.md`.
+
+**Status: rdna 0135, `VICTORY_SMALL_WHEN_FULL` off by default (upstream's
+default too); the A/B/A/B/A/B and its pictures are in `docs/performance.md`.**
+Measured at the boat, one booking, 6 usable runs: the exact fit with the drain
+held 44 blocks where the baseline held 45 at matched draws (one 64 MiB block,
+34 MB of idle copies moved), the size classes were a wash or worse, and fps
+stayed inside the scene's own 5.60-8.10 spread. **The small levels never fired
+at the boat** (0 made small in every run), so #2493's game side is still
+unproven while its mip arithmetic is unit-tested; the switches to try next are
+`FIT=2` and `SMALL=1` in the city, at 10 minutes a run. None of the three is on
+in `rx7600-rdna-quality`.
