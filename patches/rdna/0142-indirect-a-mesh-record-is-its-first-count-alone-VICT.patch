@@ -1,0 +1,88 @@
+From ae3355f1efd4120414b8dfb642e310959b5f2f15 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sun, 29 Nov 2026 19:23:10 -0500
+Subject: [PATCH] indirect: a mesh record is its first count alone
+ (VICTORY_MESH_ONE_DIM, on)
+
+The title's mesh programs are one-dimensional. Most indirect mesh records are
+(n, 1, 1), but those its terrain tessellation counts itself are (n, 0, 0):
+multiplied out they drew nothing while the ground's depth was there, so
+beaches and shores were black. Both the per-execution clamp and the batched
+clamp (VICTORY_INDIRECT_BATCH, on in the presets) now run (x, 1, 1) for a
+record whose first count is not 0; VICTORY_MESH_ONE_DIM=0 restores the old
+behaviour. After Slaktarn700/SlaktarnVI 69902468 (the indirect.rs part) and
+ReTerryDavis/ReVIctory f1654756.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/indirect.rs       | 25 ++++++++++++++++++++++--
+ crates/victory-gpu/src/indirect/batch.rs |  7 +++++--
+ 2 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/crates/victory-gpu/src/indirect.rs b/crates/victory-gpu/src/indirect.rs
+index a868b5f..7a6b63d 100644
+--- a/crates/victory-gpu/src/indirect.rs
++++ b/crates/victory-gpu/src/indirect.rs
+@@ -137,7 +137,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+             g = uint3(0, 0, 0);
+         }
+         asked = g.x;
+-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
++        // The counts after the first mean nothing (`one_dim`).
++        bool one = ONE_DIM && g.x > 0;
++        g = uint3(min(g.x, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
+         cost = g.x * g.y * g.z * 128u;
+         groups = g;
+     }
+@@ -304,10 +306,29 @@ fn rest() -> u32 {
+     u32::from(std::env::var("VICTORY_INDIRECT_REST").map_or(true, |v| v != "0"))
+ }
+ 
++/// Whether an indirect mesh record is its first count alone, run as `(x, 1,
++/// 1)` whatever its other two counts hold (`VICTORY_MESH_ONE_DIM`, on; `0`:
++/// multiplied by them, each at most 1, as before).
++///
++/// The title's mesh programs are one-dimensional, and a direct dispatch of
++/// one has always run so. Most of its indirect records are `(n, 1, 1)`, but
++/// those its terrain tessellation counts itself are `(n, 0, 0)`: multiplied
++/// out they drew nothing, while the depth of the same ground was there, so
++/// beaches and shores were black. After Slaktarn700/SlaktarnVI 69902468 and
++/// ReTerryDavis/ReVIctory f1654756.
++fn one_dim() -> u32 {
++    u32::from(std::env::var("VICTORY_MESH_ONE_DIM").map_or(true, |v| v != "0"))
++}
++
+ /// The clamp compiled from `source` (ours, or in the benchmark the one it
+ /// replaced).
+ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
++    let source = &format!(
++        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{source}",
++        widest(amd(device)),
++        rest(),
++        one_dim()
++    );
+     let mut code: Option<ID3DBlob> = None;
+     let mut errors: Option<ID3DBlob> = None;
+     // SAFETY: the source and names live through the call; out pointers ours.
+diff --git a/crates/victory-gpu/src/indirect/batch.rs b/crates/victory-gpu/src/indirect/batch.rs
+index d4f192d..46c2e10 100644
+--- a/crates/victory-gpu/src/indirect/batch.rs
++++ b/crates/victory-gpu/src/indirect/batch.rs
+@@ -100,8 +100,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+                 record[2] = 0;
+             }
+             asked = record[0];
+-            record[1] = min(record[1], 1u);
+-            record[2] = min(record[2], 1u);
++            // A mesh record is its first count alone (`ONE_DIM`, as in
++            // `super::SOURCE`): the terrain's (n, 0, 0) runs n groups.
++            bool one = ONE_DIM && record[0] > 0;
++            record[1] = one ? 1u : min(record[1], 1u);
++            record[2] = one ? 1u : min(record[2], 1u);
+             cost = record[0] * record[1] * record[2] * 128u;
+         }
+         cost *= job.x >> 16;
+-- 
+2.55.0.windows.5
+

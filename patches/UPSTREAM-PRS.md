@@ -1576,3 +1576,22 @@ Both switches are off by default.
 is queued on the shared game slot and had not run when this was written. There
 is no number yet; `logs/measure-pcie.log` and `scripts/pciereport.py` will
 carry it, and `docs/performance.md` gets the table.**
+
+## The series applies in order again; the shore's ground (rdna 0142, 2026-11-29)
+
+- **The series was broken at 0138 and 0140.** 0135-0141 were each written against the same
+  `kalaga-prs` (through 0130) and each checked alone, never in order with each other. 0136
+  (split joins) and 0138 (helper lanes) both grew `host_settings()`, to 5 and 6 values; 0136
+  and 0140 (bench) both added to the frame line in `host.rs`. 0138 and 0140 are re-exported
+  with both sides kept (`host_settings()` is 7 values: the join limit, the shader model,
+  helper lanes). CI had been red since 99b6dc9. Checked: the whole series 0001-0142 applies
+  to the pinned base in order (119 patches); victory-gpu 500 (with 0141 and 0142), victory-shader 341,
+  victory-hle 181, victory-loader 59 and `translate_host_wave` 2 tests pass.
+- **0142, after Slaktarn700/SlaktarnVI 69902468 (and ReTerryDavis/ReVIctory f1654756).**
+  `VICTORY_MESH_ONE_DIM` (on): an indirect mesh record runs as `(x, 1, 1)` when its first
+  count is not 0. The title's terrain tessellation writes `(n, 0, 0)`; multiplied out they drew
+  nothing while the ground's depth was there, so beaches and shores were black. Fixed in both
+  the per-execution clamp and the batched clamp (`VICTORY_INDIRECT_BATCH`, on in the presets).
+  In game at the boat (one run): no errors, no device removal, picture unchanged, fps inside
+  the scene's spread; the shore is too far from the camera there to see the sand, so the
+  visible effect is not confirmed on this PC yet (their users saw sand and water plants).

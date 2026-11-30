@@ -59,6 +59,13 @@ cannot launch at the same time.
 
 ## Facts that are easy to get wrong (checked)
 
+- **Check the WHOLE series, in order, before you push a patch.** Every chat builds on the
+  same `kalaga-prs`, so two patches can each apply alone and still clash in order: 0138 and
+  0140 broke the series (and CI) on 2026-11-29. Before pushing: apply 0001..yours to the
+  pinned base `c0d38c34` with `git am -3` in number order (all of `patches/rdna` on main plus
+  yours); if one fails, rebase yours onto the series, not onto `kalaga-prs`. CI's "patched"
+  leg does the same check on every push.
+
 - **Scripted keys need the diagnostics build.** `VICTORY_KEYS` (Enter at the account picker),
   captures and dumps are compiled only with the diagnostics feature: build with
   `python -m kalaga build --diag` and set `profile = 'diag'` in your copied config. A release

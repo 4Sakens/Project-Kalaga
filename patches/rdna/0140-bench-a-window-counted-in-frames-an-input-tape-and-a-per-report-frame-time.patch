@@ -1,4 +1,4 @@
-From e866e4be2307b4037bedffb4191985a6c5bdcf74 Mon Sep 17 00:00:00 2001
+From ba1b4cb3f9997a835b65f164e684f5c0f366b106 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Sun, 29 Nov 2026 20:25:58 -0500
 Subject: [PATCH] bench: a window counted in frames, an input tape and a
@@ -440,10 +440,10 @@ index 2b78808..8889fb8 100644
  #[cfg(test)]
  pub(crate) fn test_advance() {
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index ce31fa9..1c984cf 100644
+index f3f4b09..afab9d3 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
-@@ -773,7 +773,7 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
+@@ -776,7 +776,7 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
  /// the clock's own ([`Host::card_sent`]). A thread of the clock waits for
  /// the newest signal and notes the moment the card reached it with nothing
  /// newer sent; the next send ends that idle stretch.
@@ -452,7 +452,7 @@ index ce31fa9..1c984cf 100644
  
  /// Of the thread that holds the submission lock: the microseconds it has
  /// worked so far (preparing, copying back; not its waits for the card), and
-@@ -9956,6 +9956,10 @@ struct Meter {
+@@ -9971,6 +9971,10 @@ struct Meter {
      last_present: windows::core::HRESULT,
      since: std::time::Instant,
      frames: u32,
@@ -463,7 +463,7 @@ index ce31fa9..1c984cf 100644
      frame_times: Option<FrameTimes>,
      #[cfg(feature = "diagnostics")]
      copy_stats_frames: u64,
-@@ -9978,6 +9982,7 @@ impl Meter {
+@@ -9993,6 +9997,7 @@ impl Meter {
              last_present: windows::Win32::Foundation::S_OK,
              since: now,
              frames: 0,
@@ -471,7 +471,7 @@ index ce31fa9..1c984cf 100644
              frame_times: crate::switch::on("VICTORY_FRAME_TIMES").then(FrameTimes::default),
              #[cfg(feature = "diagnostics")]
              copy_stats_frames: 0,
-@@ -10013,11 +10018,16 @@ impl Meter {
+@@ -10028,11 +10033,16 @@ impl Meter {
          #[cfg(feature = "diagnostics")]
          crate::copystat::presented();
          self.frames += 1;
@@ -488,7 +488,7 @@ index ce31fa9..1c984cf 100644
          if let Some(times) = &mut self.frame_times
              && let Some(previous) = times.previous.replace(now)
          {
-@@ -10038,10 +10048,15 @@ impl Meter {
+@@ -10053,10 +10063,15 @@ impl Meter {
          // ([`meter_lines`]), not by the presenting thread, the lane: about
          // 3 ms each second there (run ask-1), and 30 ms each 5 s (lane2-0).
          // Their counters are taken there, a moment after the frames counted.
@@ -507,10 +507,10 @@ index ce31fa9..1c984cf 100644
          #[cfg(feature = "diagnostics")]
          let copy_stats_frames = if five { std::mem::take(&mut self.copy_stats_frames) as f64 } else { 0.0 };
          let frame_times = self.frame_times.as_mut().map(|times| std::mem::take(&mut times.micros));
-@@ -10296,6 +10311,20 @@ impl Meter {
-                         per_frame(6) / 1e3
-                     );
-                 }
+@@ -10343,6 +10358,20 @@ impl Meter {
+                 let builder = crate::pipeline::take_builder_drops() as f64 / frames;
+                 #[cfg(not(feature = "diagnostics"))]
+                 let builder = 0.0;
 +                // What the whole report period held, not just its last
 +                // second: the line's own figures are a ~1 s mean (7 frames at
 +                // 7 fps), which is why one build reads 5.6 to 8.5 fps.
@@ -528,8 +528,8 @@ index ce31fa9..1c984cf 100644
                  tracing::info!(
                      "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                       {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
-@@ -10303,7 +10332,7 @@ impl Meter {
-                      dropped {dropped:.0} without a host pipeline ({making} being made) and \
+@@ -10351,7 +10380,7 @@ impl Meter {
+                      {builder:.0} the ray-tracing structure builder's (off by design) and \
                       {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                       textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
 -                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
@@ -537,8 +537,8 @@ index ce31fa9..1c984cf 100644
                      picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                      picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                      picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
-@@ -10323,7 +10352,8 @@ impl Meter {
-                     ),
+@@ -10372,7 +10401,8 @@ impl Meter {
+                     dropped = (dropped - builder).max(0.0),
                      making = crate::pipeline::making(),
                      placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
 -                    objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
@@ -1143,5 +1143,5 @@ index 0000000..c94eb58
 +    }
 +}
 -- 
-2.56.0.windows.2
+2.55.0.windows.5
 
