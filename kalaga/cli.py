@@ -800,6 +800,37 @@ def cmd_prepare(args) -> int:
     run_env, notes = launch.victory_env(cfg, preset)
     for note in notes:
         print(f"note    : {note}")
+    # The PC key and mouse prompt movie: built over the title's own glyph movie in this PC's
+    # data.rpf, written beside victory.exe where the runtime looks for it (docs/pc-prompts.md).
+    # Not fatal: without it the title keeps its Xbox glyphs.
+    if not args.skip_prompts:
+        from . import promptmovie
+
+        archive = (scan.directory / promptmovie.DEFAULT_ARCHIVE) if scan.directory else None
+        beside = assessment.executable.parent
+        # A VICTORY_KEYMAP file's first keys are what the movie's caps show: build it with the map
+        # the launch would use, not the default one. Unreadable or absent: the default map.
+        keymap, map_file = None, None
+        for value in (run_env.get("VICTORY_KEYMAP"), os.environ.get("VICTORY_KEYMAP")):
+            if value:
+                map_file = value
+                try:
+                    keymap = Path(value).read_text(encoding="utf-8")
+                except OSError as error:
+                    print(f"note    : the prompt movie could not read {value}: {error}")
+                break
+        if args.dry_run:
+            print(f"$ prompt movie: {archive or '(no data.rpf)'} -> {beside / promptmovie.MOVIE_NAME}")
+            if map_file:
+                print(f"$ prompt movie keys: {map_file}")
+        else:
+            try:
+                note = promptmovie.prepare(archive, beside, keymap=keymap)
+            except Exception as error:  # a prompt movie never stops a prepare: the title has its own
+                print(f"note    : the PC prompt movie was not built: {error}")
+            else:
+                print(f"prompt  : {note}")
+                print(f"          {beside}")
     if not preset:
         print("note    : no preset: the cache matches only launches without one too")
     cwd = str(assessment.executable.parent)
@@ -1122,6 +1153,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the preset you will launch with (default: [launch] preset)")
     p.add_argument("--skip-shaders", action="store_true")
     p.add_argument("--skip-warm", action="store_true")
+    p.add_argument("--skip-prompts", action="store_true",
+                   help="do not build the PC key and mouse prompt movie beside victory.exe")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_prepare)
 
