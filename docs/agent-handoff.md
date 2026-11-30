@@ -62,7 +62,7 @@ cannot launch at the same time.
 - **Check the WHOLE series, in order, before you push a patch.** Every chat builds on the
   same `kalaga-prs`, so two patches can each apply alone and still clash in order: 0138 and
   0140 broke the series (and CI) on 2026-11-29. Before pushing: apply 0001..yours to the
-  pinned base `c0d38c34` with `git am -3` in number order (all of `patches/rdna` on main plus
+  pinned base `c0d38c34` with **plain `git am --keep-cr`** (not `-3`: a three-way apply can pass on your machine using file versions only you have, then fail in CI) in number order (all of `patches/rdna` on main plus
   yours); if one fails, rebase yours onto the series, not onto `kalaga-prs`. CI's "patched"
   leg does the same check on every push.
 
