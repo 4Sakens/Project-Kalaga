@@ -1745,9 +1745,10 @@ only runs in diagnostics builds with `VICTORY_RECOMP_SITES` set.
 
 ### What the first measurement taught the meter
 
-Started at `main`, the meter counted the loading screens too: 80 % of 88,538
-faults in one window were Bink Video's decoder writing video frames into a
-buffer a card copy covers (`bink2scarlett.dll`, RVA `0x1c200`-`0x1ca6b`).
+Counting from the moment the process started, the meter measured the loading
+screens too: in the table it kept (`logs/recomp-sites.txt`) 86,887 of 119,571
+faults (72.7 %) were Bink Video's decoder writing video frames into a buffer a
+card copy covers (`bink2scarlett.dll`, offsets `0xc4b1`-`0x1cb8c`).
 The meter now counts only the measured benchmark window's frames when
 `VICTORY_BENCH` asks for one, so the hot list is the scene's and not the
 loading screen's.

@@ -36,8 +36,10 @@ Before this layer, every patch point lived in the module that owned it
 * Each patching module declares its entries (`REPLACED`) and records each one
   it actually installs. Nothing about *how* a site is patched moved.
 * The layer only runs against the known build: `recomp::begin` is given the
-  build `victory_game::identify` returns, and every install on any other build
-  is refused (`docs/agent-handoff.md`, the model of `site_patch.rs`).
+  build `victory_game::identify` returns, and the registry records nothing on
+  any other. That is the bookkeeping gate; what refuses an actual write is
+  each patching module's own byte verification (`site_patch.rs`'s model,
+  `docs/agent-handoff.md`).
 * `crates/victory-core/src/recomp.rs` — the title's functions (its `.pdata`),
   shared by the loader that installs them and the write-watch handler that
   attributes a fault to one. `crates/victory-pe` reads the exception directory
@@ -57,9 +59,11 @@ functions      299257 in the title's exception directory
 Nine entries were active in that run (the quality preset's switches); the
 registry's own catalogue is 24, the rest off with their switches.
 
-Tests: `cargo test -p victory-core -p victory-pe -p victory-loader` (the
-registry's catalogue, the build gate, the `.pdata` reader and the function
-map). Phase 0 changes no behaviour: the same switches patch the same bytes, and
+Tests: `cargo test -p victory-core -p victory-pe -p victory-loader --lib`
+(20, 41 and 63: the registry's catalogue, the build gate, the `.pdata` reader
+and the function map). The loader's `load_probe` integration test does not
+build on this GNU toolchain (`/DELAYLOAD:` handed to `ld`, pre-existing); the
+crate's `--lib` tests are the ones cited. Phase 0 changes no behaviour: the same switches patch the same bytes, and
 the only new output is the load line.
 
 ## Phase 1: the hot list, measured not guessed
@@ -82,18 +86,19 @@ them behind:
   called it.
 
 `scripts/recompsites.py` ranks both (text or `--json`, `--frames` to turn the
-handler nanoseconds into milliseconds a frame).
+own-open nanoseconds into milliseconds a frame).
 
 ### The trap this measurement found first
 
-The first attribution run put 80 % of the faults outside the title's main
-image, in `victory-image-cb71456919aada87.dll` — which the loader's own log
-names **bink2scarlett.dll**, Bink Video's decoder, at RVAs `0x1c200`-`0x1ca6b`.
-The run had counted from the moment the process started, so it was measuring
-the **loading screens' videos**, not the boat: 88,538 faults in that window,
-80 % of them a video decoder writing frames into a buffer a card copy covers.
-Those numbers say nothing about the scene, and a hot list built on them would
-have sent the layer off to replace a video decoder.
+The table the meter kept first (`logs/recomp-sites.txt`, a 150-frame probe
+before the gate existed) counts from the moment the process started: 119,571
+faults, 86,887 of them (72.7 %) in `victory-image-cb71456919aada87.dll` —
+which the loader's own log names **bink2scarlett.dll**, Bink Video's decoder —
+at offsets `0xc4b1`-`0x1cb8c`, busiest around `0x1c355`-`0x1c96b`. It was
+measuring the **loading screens' videos**, not the boat: a video decoder
+writing frames into a buffer a card copy covers. Those numbers say nothing
+about the scene, and a hot list built on them would have sent the layer off to
+replace a video decoder.
 
 The meter now counts only the measured benchmark window when `VICTORY_BENCH`
 asks for one (`bench::counting`); without a window it counts everything, so an
@@ -108,9 +113,9 @@ below), and why the figures quoted here are only the trap's.
 ### Where this stands (2026-11-30)
 
 Built and checked: the registry (Phase 0), the `.pdata` function map, the
-attribution meter with its window gate, the reader and its tests — 488
-`victory-gpu` tests, 63 `victory-loader`, 20 `victory-core`/`victory-pe` and
-165 of the repository's Python tests pass (one `victory-loader` test,
+attribution meter with its window gate, the reader and its tests — 489
+`victory-gpu` tests, 63 `victory-loader`, 20 `victory-core`, 41 `victory-pe`
+and 165 of the repository's Python tests pass (one `victory-loader` test,
 `threads::tests::exit_ends_the_other_threads_first`, failed once under another
 chat's build and passes alone: a flake under load, not this work).
 

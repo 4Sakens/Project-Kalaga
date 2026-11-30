@@ -27,7 +27,7 @@ _spec.loader.exec_module(recompsites)
 # call site.
 SITES = """\
 # victory recomp sites: faulting instructions of the title's, by function,
-# and sampled D3D12.X call sites. f <function start> <function end> <rip rva> <faults> <handler ns> <blocks opened>
+# and sampled D3D12.X call sites. f <function start> <function end> <rip rva> <faults> <own open ns> <blocks opened>
 # c <api> <function start> <function end> <caller rva> <samples>
 # counted: the measured benchmark window only when VICTORY_BENCH asks for one
 # functions 299257; call samples 1 in 16; dropped 0
@@ -89,7 +89,7 @@ class Reader(unittest.TestCase):
         self.assertEqual(len(data["functions"]), 3)
         self.assertEqual(len(data["instructions"]), 4)
         self.assertEqual(data["calls"][0]["api"], "Map")
-        self.assertEqual(data["functions"][0]["handler_ms"], 1_501.75)
+        self.assertEqual(data["functions"][0]["open_ms"], 1_501.75)
 
     def test_an_empty_file_is_an_error_not_an_empty_table(self):
         code, out = self.read("# nothing yet\n")

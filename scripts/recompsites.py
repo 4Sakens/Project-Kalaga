@@ -11,7 +11,7 @@ calls them.  RVAs only; nothing of the title's code is read or written.
 
 What the file holds, one line each:
 
-    f <function start> <function end> <rip rva> <faults> <handler ns> <blocks opened> <module> <offset>
+    f <function start> <function end> <rip rva> <faults> <own open ns> <blocks opened> <module> <offset>
     c <api> <function start> <function end> <caller rva> <samples>
 
 The write-watch handler sees the faulting instruction's address; the loader
@@ -19,7 +19,7 @@ installed the title image's function bounds from its exception directory
 (`.pdata`), so every fault is already grouped by function.  A fault from
 another module (the title's own DLLs, the runtime itself) has no function in
 the title's `.pdata`: it is grouped by its module and offset, never merged into
-one bucket.  `--frames` turns the handler nanoseconds into milliseconds a
+one bucket.  `--frames` turns the own-open nanoseconds into milliseconds a
 frame (the benchmark window's frame count), which is the figure that compares
 with the frame line's "preparing".
 """
@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("file", type=Path, help="the VICTORY_RECOMP_SITES file")
     parser.add_argument("--frames", type=float, default=None,
-                        help="frames the run measured: handler ns become ms a frame")
+                        help="frames the run measured: own-open ns become ms a frame")
     parser.add_argument("--top", type=int, default=20)
     parser.add_argument("--json", action="store_true", help="the ranked tables as JSON")
     args = parser.parse_args(argv)
@@ -103,14 +103,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         out = {
             "functions": [
-                {**describe(key), "faults": row["faults"], "handler_ms": row["ns"] / 1e6,
+                {**describe(key), "faults": row["faults"], "open_ms": row["ns"] / 1e6,
                  "opened": row["opened"], "sites": sorted(row["sites"]),
-                 "handler_ms_per_frame": per_frame(row["ns"]) if per_frame else None}
+                 "open_ms_per_frame": per_frame(row["ns"]) if per_frame else None}
                 for key, row in ranked
             ],
             "instructions": [
                 {"module": m, "offset": o, "function": label(row["function"]),
-                 "faults": row["faults"], "opened": row["opened"], "handler_ms": row["ns"] / 1e6}
+                 "faults": row["faults"], "opened": row["opened"], "open_ms": row["ns"] / 1e6}
                 for (m, o), row in sorted(sites.items(), key=lambda kv: kv[1]["ns"], reverse=True)
             ],
             "calls": [
@@ -128,9 +128,9 @@ def main(argv: list[str] | None = None) -> int:
     for line in header.splitlines():
         print(f"  {line.lstrip('# ').rstrip()}")
     print(f"\nthe title's write-watch faults: {total_faults:,} in {len(sites):,} instructions, "
-          f"{total_opened:,} blocks opened, {total_ns / 1e6:,.1f} ms in the handler"
+          f"{total_opened:,} blocks opened, {total_ns / 1e6:,.1f} ms opening (this thread's own work)"
           + (f" ({per_frame(total_ns):.2f} ms a frame over {args.frames:g} frames)" if per_frame else ""))
-    print("\nby function (handler time; the blocks its faults opened; its instructions):")
+    print("\nby function (its own open time; the blocks its faults opened; its instructions):")
     print(f"  {'function':>26} {'faults':>9} {'opened':>9} {'ms':>9} {'sites':>5}"
           + (f" {'ms/frame':>9}" if per_frame else ""))
     for key, row in ranked[: args.top]:
