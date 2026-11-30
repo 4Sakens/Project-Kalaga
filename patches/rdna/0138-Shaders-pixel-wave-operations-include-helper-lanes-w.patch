@@ -1,0 +1,801 @@
+From c17d0d2f4056fcb47e130222efe7837679e194ce Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sun, 29 Nov 2026 20:52:51 -0500
+Subject: [PATCH 1/2] Shaders: pixel wave operations include helper lanes where
+ the host runs 6.7
+
+The console's whole-quad mode has a pixel program's helper lanes in EXEC,
+so a lane-mask loop that serves one value per pass serves them too, and a
+quad read of a helper's result gives its neighbour's value. The host's
+wave operations leave helper lanes out before shader model 6.7's
+WaveOpsIncludeHelperLanes: a helper whose value no live lane shares is
+never served and runs to the loop limit (upstream: a draw took longer than
+the driver allows and reset the GPU), and what the derivatives are built
+from - mips, normals, triangle edges - can differ.
+
+A device that reports 6.7 (probed at host creation, asked for 6.7 and then
+6.6) translates pixel shaders with wave operations as SM 6.7 with the
+entry attribute waveops-include-helper-lanes: dx.version 1.7, ps_6_7, the
+attribute group 5 written only into the modules that use it, dx.valver
+left at 1.6 (the container's parts are validator 1.6's). first_lane and
+the v_readfirstlane shortcut then give a helper the first lane's value, as
+the console's loop served it.
+
+VICTORY_HELPER_LANES=0 keeps the old form. The device's shader model and
+the setting are both in the shader cache's key (host_settings now has six
+values; the entry key also lists the switch), so the two forms'
+translations are kept apart.
+
+Ported by hand from Marvisak/VIctory#3749 (a rebase of #2373 with #3571's
+test); the triangle-edge test is un-ignored and runs on this PC's RX 7600,
+and a cache test proves the two forms do not share entries.
+---
+ crates/victory-gpu/src/host.rs                |  12 +
+ crates/victory-gpu/src/shader_cache.rs        |   3 +-
+ crates/victory-gpu/tests/helper_lane_cache.rs | 119 ++++++++
+ crates/victory-shader/src/emit/bitcode.rs     |  28 +-
+ .../src/emit/helper_lane_tests.rs             | 269 ++++++++++++++++++
+ crates/victory-shader/src/emit/host.rs        |  39 ++-
+ crates/victory-shader/src/emit/lower.rs       |  24 +-
+ crates/victory-shader/src/emit/mod.rs         |  77 +++++
+ crates/victory-shader/src/emit/shader.rs      |  24 +-
+ 9 files changed, 570 insertions(+), 25 deletions(-)
+ create mode 100644 crates/victory-gpu/tests/helper_lane_cache.rs
+ create mode 100644 crates/victory-shader/src/emit/helper_lane_tests.rs
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index ce31fa9..237316e 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1041,6 +1041,18 @@ fn create() -> windows::core::Result<Host> {
+             crate::tdr::log();
+         }
+         let device = device.ok_or_else(windows::core::Error::empty)?;
++        // What the card can run decides the form of some programs
++        // (shader model 6.7: a pixel shader's wave operations include helper
++        // lanes, as the console's do), before the first shader is translated.
++        let model = victory_shader::emit::host::device_shader_model(&device);
++        let helper_lanes = victory_shader::emit::helper_lanes_on(model);
++        victory_shader::emit::set_host_shader_model(model);
++        victory_shader::emit::set_helper_lane_waves(helper_lanes);
++        tracing::info!(
++            model = format_args!("{model:#x}"),
++            helper_lanes,
++            "host shader model (pixel wave operations over helper lanes)"
++        );
+         let amd_ext = if !warp && victory_shader::emit::hw_bvh_switch() {
+             match victory_shader::emit::host::enable_amd_bvh(&device) {
+                 Some(guard) => {
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index 8c1ba12..1344665 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -120,6 +120,7 @@ fn build() -> [u8; BUILD_LEN] {
+             "VICTORY_LDS_FLAGS",
+             "VICTORY_F16_NEAREST",
+             "VICTORY_HELPER_OWN",
++            "VICTORY_HELPER_LANES",
+             "VICTORY_FIRSTLANE_OWN",
+             "VICTORY_FIRST_HALF",
+             "VICTORY_STRICT_JOINS",
+@@ -190,7 +191,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
+ 
+ /// The translation of a console shader container, from the cache when
+ /// there is one.
+-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
++pub fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+     match CACHE.get() {
+         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+diff --git a/crates/victory-gpu/tests/helper_lane_cache.rs b/crates/victory-gpu/tests/helper_lane_cache.rs
+new file mode 100644
+index 0000000..c0bcca5
+--- /dev/null
++++ b/crates/victory-gpu/tests/helper_lane_cache.rs
+@@ -0,0 +1,119 @@
++//! Regression for warming and reusing the same pixel shader under different
++//! host capabilities: a translation made with the wave operations over
++//! helper lanes (shader model 6.7) is not served to a host without them.
++
++#![cfg(windows)]
++
++use victory_gpu::shader_cache::{host_shader, use_shader_cache};
++use victory_shader::{Container, DxilProgram, FourCC, emit};
++
++fn signature(name: &str, system_value: u32, read_mask: u32) -> Vec<u8> {
++    // One row at register 0. The name follows the eight-word element.
++    let words: [u32; 10] = [1, 8, 0, 40, 0, system_value, 3, 0, 15 | read_mask << 8, 0];
++    let mut bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
++    bytes.extend(name.as_bytes());
++    bytes.push(0);
++    bytes
++}
++
++fn shader_container(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
++    let mut bytes = vec![0; 32 + 4 * parts.len()];
++    bytes[..4].copy_from_slice(b"DXBC");
++    bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
++    bytes[28..32].copy_from_slice(&(parts.len() as u32).to_le_bytes());
++    for (index, (tag, data)) in parts.iter().enumerate() {
++        let slot = 32 + 4 * index;
++        let offset = bytes.len() as u32;
++        bytes[slot..slot + 4].copy_from_slice(&offset.to_le_bytes());
++        bytes.extend(tag.0);
++        bytes.extend((data.len() as u32).to_le_bytes());
++        bytes.extend_from_slice(data);
++    }
++    let size = bytes.len() as u32;
++    bytes[24..28].copy_from_slice(&size.to_le_bytes());
++    bytes
++}
++
++fn pixel_shader() -> Vec<u8> {
++    // A straight-line pixel program that broadcasts the first lane's
++    // position.x and writes it as a color. The code is generated here.
++    let words: [u32; 5] = [
++        0x7e02_0500, // v_readfirstlane_b32 s1, v0
++        0x7e08_0201, // v_mov_b32 v4, s1
++        0xf800_180f,
++        0x0404_0404, // exp mrt0 v4, v4, v4, v4 done vm
++        0xbf81_0000, // s_endpgm
++    ];
++    let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
++
++    let mut payload = vec![0u8; 0x68]; // FSSM stage-offset table
++    payload[..8].copy_from_slice(&6u64.to_le_bytes());
++    for offset in [0x08, 0x10, 0x18, 0x20, 0x28, 0x48, 0x60] {
++        payload[offset..offset + 8].copy_from_slice(&0xdead_beef_dead_beefu64.to_le_bytes());
++    }
++    let record = payload.len();
++    payload[0x30..0x38].copy_from_slice(&(record as u64).to_le_bytes()); // pixel slot
++    let stage = record + 0x54;
++    let patch_table = stage + 0x14c;
++    let code_offset = patch_table + 8 * 404;
++    payload.resize(code_offset, 0);
++    payload[record..record + 8].copy_from_slice(&(code_offset as u64).to_le_bytes());
++    payload[record + 8..record + 16].copy_from_slice(&(code.len() as u64).to_le_bytes());
++    payload[record + 0x50..record + 0x54].copy_from_slice(&(28u32 | (31 << 20)).to_le_bytes());
++    payload[stage + 0x134..stage + 0x138].copy_from_slice(&0x100u32.to_le_bytes());
++    for mrt in 0..8 {
++        let offset = patch_table + mrt * 404;
++        payload[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
++    }
++    payload.extend(code);
++
++    let mut fssm = b"FSSM".to_vec();
++    fssm.extend(0x101u32.to_le_bytes());
++    fssm.extend((payload.len() as u64).to_le_bytes());
++    fssm.extend(payload);
++    let mut buf = vec![0u8; zlib_rs::compress_bound(fssm.len())];
++    let (compressed, rc) =
++        zlib_rs::compress_slice(&mut buf, &fssm, zlib_rs::DeflateConfig::new(6));
++    assert_eq!(rc, zlib_rs::ReturnCode::Ok, "zlib");
++    let mut xbch = b"XBCH".to_vec();
++    xbch.extend(3u32.to_le_bytes());
++    xbch.extend((compressed.len() as u64).to_le_bytes());
++    xbch.extend((fssm.len() as u64).to_le_bytes());
++    xbch.extend_from_slice(compressed);
++
++    let mut dxil = vec![0; 0x18];
++    dxil.extend(b"XDAT");
++    for word in [1u32, 0x24, 0x0d, 0x30, xbch.len() as u32] {
++        dxil.extend(word.to_le_bytes());
++    }
++    dxil.extend(xbch);
++    shader_container(&[
++        (FourCC::DXIL, &dxil),
++        (FourCC::ISG1, &signature("SV_Position", 1, 15)),
++        (FourCC::OSG1, &signature("SV_Target", 64, 0)),
++    ])
++}
++
++/// This integration-test process has its own cache and helper-lane flag.
++#[test]
++fn cached_pixel_shaders_use_the_matching_helper_lane_setting() {
++    let dir = tempfile::tempdir().unwrap();
++    use_shader_cache(dir.path().to_path_buf());
++    let input = pixel_shader();
++    // Twice each way: the third and fourth calls must not be served the
++    // other setting's entry (the model and the bytes say which was served).
++    for (helper_lanes, expected_model) in
++        [(false, (6, 6)), (true, (6, 7)), (false, (6, 6)), (true, (6, 7))]
++    {
++        emit::set_helper_lane_waves(helper_lanes);
++        let expected = emit::translate(&input).unwrap();
++        let cached = host_shader(&input).unwrap();
++        let container = Container::parse(&cached.dxil).unwrap();
++        let program = DxilProgram::parse(container.part(FourCC::DXIL).unwrap().data).unwrap();
++        assert_eq!(
++            program.shader_model, expected_model,
++            "helper lanes: {helper_lanes}"
++        );
++        assert_eq!(cached, expected, "helper lanes: {helper_lanes}");
++    }
++}
+diff --git a/crates/victory-shader/src/emit/bitcode.rs b/crates/victory-shader/src/emit/bitcode.rs
+index 18e0a31..3b2eb13 100644
+--- a/crates/victory-shader/src/emit/bitcode.rs
++++ b/crates/victory-shader/src/emit/bitcode.rs
+@@ -192,8 +192,15 @@ pub(crate) enum Attr {
+     ReadOnly = 3,
+     /// Barriers.
+     NoDuplicate = 4,
++    /// `main` of a pixel shader whose wave operations include helper lanes
++    /// (shader model 6.7).
++    HelperLaneWaves = 5,
+ }
+ 
++/// The string attribute DXC gives an entry point with
++/// `[WaveOpsIncludeHelperLanes]`.
++const HELPER_LANE_WAVES: &str = "waveops-include-helper-lanes";
++
+ struct Func {
+     name: String,
+     ty: Ty,
+@@ -334,6 +341,12 @@ impl Module {
+     }
+ 
+     /// A function declaration (or `main` with `body`), found by name.
++    /// Sets the attribute of function `f`.
++    pub fn set_function_attr(&mut self, f: V, attr: Attr) {
++        let V::Func(i) = f else { panic!("not a function") };
++        self.funcs[i as usize].attr = Some(attr);
++    }
++
+     pub fn function(&mut self, name: &str, ty: Ty, attr: Option<Attr>, body: bool) -> V {
+         if let Some(&i) = self.func_ids.get(name) {
+             return V::Func(i);
+@@ -569,9 +582,22 @@ impl Module {
+             }
+             w.record(3, &r);
+         }
++        // Group 5 only in the modules that use it, so other shaders' bytes
++        // stay as they were: a string attribute without a value (kind 3, its
++        // bytes, then 0).
++        let helper_lanes = self
++            .funcs
++            .iter()
++            .any(|f| f.attr == Some(Attr::HelperLaneWaves));
++        if helper_lanes {
++            let mut r = vec![5, 0xFFFF_FFFF, 3];
++            r.extend(HELPER_LANE_WAVES.bytes().map(u64::from));
++            r.push(0);
++            w.record(3, &r);
++        }
+         w.exit();
+         w.enter(PARAMATTR_BLOCK, 3);
+-        for id in 1..=4 {
++        for id in 1..=if helper_lanes { 5 } else { 4 } {
+             w.record(2, &[id]);
+         }
+         w.exit();
+diff --git a/crates/victory-shader/src/emit/helper_lane_tests.rs b/crates/victory-shader/src/emit/helper_lane_tests.rs
+new file mode 100644
+index 0000000..aaa2a6e
+--- /dev/null
++++ b/crates/victory-shader/src/emit/helper_lane_tests.rs
+@@ -0,0 +1,269 @@
++//! A pixel program's lane-mask loop at a triangle edge: on the console the
++//! helper lanes of whole-quad mode are in EXEC and are served like the
++//! others, so quad reads of their results give the neighbour's value. On
++//! the host, wave operations leave helper lanes out unless the program asks
++//! for them (shader model 6.7's `WaveOpsIncludeHelperLanes`, the switch
++//! `VICTORY_HELPER_LANES`).
++
++use super::container::{SigElement, signature};
++use super::host::{Draw, Host};
++use super::{HostShader, emit};
++use crate::native::{HwStage, NativeProgram, StageIo, Usage, VsInput};
++use crate::{Container, FourCC, io, ir, resource, structure};
++
++const EXEC_LO: u32 = 0x7E;
++const S_ENDPGM: u32 = 0xBF81_0000;
++const fn sop1(op: u32, d: u32, s: u32) -> u32 {
++    0xBE80_0000 | d << 16 | op << 8 | s
++}
++const fn sop2(op: u32, d: u32, a: u32, b: u32) -> u32 {
++    0x8000_0000 | op << 23 | d << 16 | b << 8 | a
++}
++const fn vop1(op: u32, d: u32, s: u32) -> u32 {
++    0x7E00_0000 | d << 17 | op << 9 | s
++}
++const fn vop2(op: u32, d: u32, s0: u32, v1: u32) -> u32 {
++    op << 25 | d << 17 | v1 << 9 | s0
++}
++const fn v(n: u32) -> u32 {
++    256 + n
++}
++
++/// Each pixel's key, `3x + 5y + 1`: distinct within a quad.
++fn key(x: u32, y: u32) -> u32 {
++    3 * x + 5 * y + 1
++}
++
++/// Serves one key per pass (`s_ff1` of EXEC, `v_readlane`, `v_cmpx`),
++/// as a waterfall over a per-lane value does, then reads the x neighbour's
++/// result with DPP `quad_perm:[1,0,3,2]`. Exports (own result, neighbour's
++/// result, own result, key) as floats.
++fn pixel_program(wave64: bool) -> Vec<u32> {
++    // s_mov, s_ff1_i32, s_andn2 on EXEC's 32 or 64 bits.
++    let (mov, ff1, andn2) = if wave64 {
++        (0x04, 0x14, 0x15)
++    } else {
++        (0x03, 0x13, 0x14)
++    };
++    let mut w = vec![
++        vop1(0x07, 2, v(0)),       // v_cvt_u32_f32 v2, v0 (x)
++        vop1(0x07, 3, v(1)),       // v_cvt_u32_f32 v3, v1 (y)
++        vop2(0x0B, 4, 128 + 3, 2), // v_mul_u32_u24 v4, 3, v2
++        vop2(0x0B, 5, 128 + 5, 3), // v_mul_u32_u24 v5, 5, v3
++        vop2(0x25, 4, v(4), 5),    // v_add_nc_u32 v4, v4, v5
++        vop2(0x25, 4, 128 + 1, 4), // v_add_nc_u32 v4, 1, v4
++        vop1(0x01, 5, 128),        // v_mov_b32 v5, 0
++        sop1(mov, 12, EXEC_LO),    // s_mov s12, exec (the whole quads)
++        sop1(mov, 10, EXEC_LO),    // s_mov s10, exec (lanes left)
++        sop1(ff1, 0, EXEC_LO),     // s_ff1_i32 s0, exec
++        0xD760_0001,               // v_readlane_b32 s1, v4, s0
++        0x0000_0104,
++        0x7C00_0000 | 0xD2 << 17 | 4 << 9 | 1, // v_cmpx_eq_u32 s1, v4
++        vop1(0x01, 5, 1),                      // v_mov_b32 v5, s1
++        sop2(andn2, 10, 10, EXEC_LO),          // s_andn2 s10, s10, exec
++        sop1(mov, EXEC_LO, 10),                // s_mov exec, s10
++    ];
++    w.push(0xBF80_0000 | 0x09 << 16 | (-8i32 as u32 & 0xFFFF)); // s_cbranch_execnz (s_ff1)
++    w.extend([
++        sop1(mov, EXEC_LO, 12), // s_mov exec, s12
++        // v_mov_b32 v6, v5 quad_perm:[1,0,3,2] bound_ctrl:1
++        0x7E00_0000 | 6 << 17 | 0x01 << 9 | 0xFA,
++        0xF << 28 | 0xF << 24 | 1 << 19 | 0xB1 << 8 | 5,
++        vop1(0x06, 5, v(5)), // v_cvt_f32_u32 v5, v5
++        vop1(0x06, 6, v(6)), // v_cvt_f32_u32 v6, v6
++        vop1(0x06, 4, v(4)), // v_cvt_f32_u32 v4, v4
++        0xF800_180F,         // exp mrt0 v5, v6, v5, v4 done vm
++        0x0405_0605,
++        S_ENDPGM,
++    ]);
++    w
++}
++
++fn sig(name: &str, kind: u8, interp: u8) -> SigElement {
++    SigElement {
++        name: name.into(),
++        index: 0,
++        kind,
++        comp: 9,
++        interp,
++        row: Some(0),
++        col: 0,
++        cols: 4,
++        usage: 0xF,
++        half: false,
++    }
++}
++
++fn translate(native: &NativeProgram, inputs: &[SigElement], outputs: &[SigElement]) -> HostShader {
++    let isg = signature(inputs, true);
++    let osg = signature(outputs, false);
++    let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg), (FourCC::OSG1, &osg)]);
++    let c = Container::parse(&bytes).expect("container");
++    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).expect("ir");
++    let st = structure::structure(&p).expect("structure");
++    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
++    let io = io::raise(&p, native).expect("io");
++    let h = emit(&c, native, &p, &st, &io, &res).expect("emit");
++    if let Ok(mut val) =
++        super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
++    {
++        val.validate(&mut h.dxil.clone())
++            .expect("DXIL validation failed");
++    }
++    h
++}
++
++/// The keys a lane-mask loop serves reach the helper lanes at a triangle
++/// edge, so a quad read of a helper's result gives its key, as on the
++/// console. Needs a host with shader model 6.7 (wave operations over helper
++/// lanes). Was a defect: the host's ballots left helpers out, so a helper
++/// was never served and its neighbour read 0 (8 of 136 pixels on a Radeon
++/// 780M, RDNA3, and 18 on WARP).
++#[test]
++fn lane_mask_loops_serve_helper_lanes_at_a_triangle_edge() {
++    // A host first: translation may depend on what the device supports.
++    let _ = Host::new(false);
++    // This thread's translation asks for helper lanes, whether or not the
++    // device here can run them (`VICTORY_HELPER_LANES`); the draw itself
++    // needs the 6.7 device and skips without one.
++    super::set_helper_lane_waves_here(Some(true));
++    let vs_code = [0xF800_08CF, 0x0706_0504, S_ENDPGM]; // exp pos0 v4..v7 done
++    let vs_native = NativeProgram {
++        stage: HwStage::Vs,
++        wave64: true,
++        vgprs: 8,
++        layout: Vec::new(),
++        used: Vec::new(),
++        io: StageIo::Vs {
++            inputs: vec![VsInput {
++                usage: Usage::Generic,
++                row: 0,
++                mask: 0xF,
++                vgpr: 4,
++            }],
++            outputs: Vec::new(),
++        },
++        code: vs_code.iter().flat_map(|w| w.to_le_bytes()).collect(),
++    };
++    let vs = translate(
++        &vs_native,
++        &[sig("POSITION", 0, 0)],
++        &[sig("SV_Position", 3, 4)],
++    );
++    // A triangle whose diagonal crosses quads of a 16x16 target.
++    let vertices = [
++        -1.0, -1.0, 0.5, 1.0, //
++        -1.0, 1.1, 0.5, 1.0, //
++        1.1, -1.0, 0.5, 1.0,
++    ];
++    let _one = super::valu_tests::ONE_AT_A_TIME
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let mut failures = Vec::new();
++    let mut ran = false;
++    {
++        let wave64 = true;
++        let ps_native = NativeProgram {
++            stage: HwStage::Ps,
++            wave64,
++            vgprs: 8,
++            layout: Vec::new(),
++            used: Vec::new(),
++            io: StageIo::Ps {
++                inputs: Vec::new(),
++                input_addr: 0x300, // SV_Position.x in v0, .y in v1
++                db_shader_control: 0,
++                patches: Vec::new(),
++            },
++            code: pixel_program(wave64)
++                .iter()
++                .flat_map(|w| w.to_le_bytes())
++                .collect(),
++        };
++        let ps = translate(
++            &ps_native,
++            &[sig("SV_Position", 3, 4)],
++            &[sig("SV_Target", 16, 0)],
++        );
++        for (adapter, warp) in [("hardware", false), ("warp", true)] {
++            let label = format!("wave{} {adapter}", if wave64 { 64 } else { 32 });
++            let Ok(host) = Host::new(warp) else {
++                eprintln!("no SM 6.6 {label} device; skipped");
++                continue;
++            };
++            // The program asks for shader model 6.7: a device that runs 6.6
++            // alone cannot make it.
++            if super::host_shader_model() < 0x670 {
++                eprintln!("no SM 6.7 {label} device; skipped");
++                continue;
++            }
++            ran = true;
++            let (root, pso) = host
++                .pipeline(&vs, &ps)
++                .unwrap_or_else(|e| panic!("{label}: pipeline: {e}"));
++            let pixels = host
++                .draw(
++                    &root,
++                    &pso,
++                    &Draw {
++                        roots: Vec::new(),
++                        textures: &[],
++                        samplers: &[],
++                        vertices: &vertices,
++                        stride: 16,
++                        size: (16, 16),
++                        mesh_groups: 0,
++                    },
++                )
++                .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
++            let (mut covered, mut own, mut neighbour) = (0, 0, 0);
++            let (mut first, mut first_own) = (None, None);
++            for (i, px) in pixels.iter().enumerate() {
++                let (x, y) = (i as u32 % 16, i as u32 / 16);
++                if px[3] != key(x, y) as f32 {
++                    continue; // not covered
++                }
++                covered += 1;
++                let want = [key(x, y) as f32, key(x ^ 1, y) as f32];
++                if px[0] != want[0] {
++                    own += 1;
++                    if first_own.is_none() {
++                        first_own =
++                            Some(format!("({x}, {y}): own {} instead of {}", px[0], want[0]));
++                    }
++                }
++                if px[1] != want[1] {
++                    neighbour += 1;
++                    if first.is_none() {
++                        first = Some(format!(
++                            "({x}, {y}): neighbour {} instead of {}",
++                            px[1], want[1]
++                        ));
++                    }
++                }
++            }
++            eprintln!(
++                "{label}: {covered} pixels, own result wrong {own}, neighbour's wrong {neighbour}{}{}",
++                first_own
++                    .as_deref()
++                    .map(|f| format!(", first {f}"))
++                    .unwrap_or_default(),
++                first
++                    .as_deref()
++                    .map(|f| format!(", first {f}"))
++                    .unwrap_or_default()
++            );
++            assert!(covered > 100, "{label}: only {covered} pixels covered");
++            if own + neighbour > 0 {
++                failures.push(format!(
++                    "{label}: own {own}, neighbour {neighbour} of {covered}"
++                ));
++            }
++        }
++    }
++    if !ran {
++        eprintln!("no SM 6.7 device here: the draw that shows it was skipped");
++        return;
++    }
++    assert!(failures.is_empty(), "{}", failures.join("; "));
++}
+diff --git a/crates/victory-shader/src/emit/host.rs b/crates/victory-shader/src/emit/host.rs
+index f539aa5..16b12cd 100644
+--- a/crates/victory-shader/src/emit/host.rs
++++ b/crates/victory-shader/src/emit/host.rs
+@@ -247,19 +247,31 @@ fn adapter_desc(device: &ID3D12Device) -> windows::core::Result<DXGI_ADAPTER_DES
+     }
+ }
+ 
+-fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL> {
+-    let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+-        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+-    };
+-    // SAFETY: a feature structure of the requested type and size.
+-    unsafe {
+-        device.CheckFeatureSupport(
+-            D3D12_FEATURE_SHADER_MODEL,
+-            (&raw mut sm).cast(),
+-            size_of_val(&sm) as u32,
+-        )?;
++/// The device's highest shader model (`0x670` is 6.7). 6.7 is asked for
++/// first (an older runtime refuses a model it does not know), then 6.6.
++pub fn device_shader_model(device: &ID3D12Device) -> u32 {
++    fn ask(device: &ID3D12Device, want: u32) -> Option<u32> {
++        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
++            HighestShaderModel: D3D_SHADER_MODEL(want as i32),
++        };
++        // SAFETY: a feature structure of the requested type and size.
++        let ok = unsafe {
++            device.CheckFeatureSupport(
++                D3D12_FEATURE_SHADER_MODEL,
++                (&raw mut sm).cast(),
++                size_of_val(&sm) as u32,
++            )
++        }
++        .is_ok();
++        ok.then_some(sm.HighestShaderModel.0 as u32)
+     }
+-    Ok(sm.HighestShaderModel)
++    ask(device, 0x67)
++        .or_else(|| ask(device, D3D_SHADER_MODEL_6_6.0 as u32))
++        .unwrap_or(D3D_SHADER_MODEL_6_6.0 as u32)
++}
++
++fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL> {
++    Ok(D3D_SHADER_MODEL(device_shader_model(device) as i32))
+ }
+ 
+ /// Create the device used by the runtime and offline pipeline checks.
+@@ -368,6 +380,9 @@ impl Host {
+             if sm.0 < D3D_SHADER_MODEL_6_6.0 {
+                 return Err(format!("the device supports SM {:#x} only", sm.0));
+             }
++            // Translation may depend on what the device supports.
++            super::set_host_shader_model(sm.0 as u32);
++            super::set_helper_lane_waves(super::helper_lanes_on(sm.0 as u32));
+             Ok(Host { device })
+         }
+     }
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index bff0754..c8ebf3e 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -1662,10 +1662,19 @@ fn own_bits_on() -> bool {
+ }
+ 
+ /// What the translator was told of the host, for a cache's key: the widest
+-/// wave, the view heap's limit, where the raw twins of its views start, and
+-/// what it writes for the console's own hardware.
+-pub fn host_settings() -> [u32; 4] {
+-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
++/// wave, the view heap's limit, where the raw twins of its views start, what
++/// it writes for the console's own hardware, the device's shader model and
++/// whether pixel wave operations include helper lanes (a 6.7 pixel shader
++/// with them translates differently from the same program without).
++pub fn host_settings() -> [u32; 6] {
++    [
++        host_max_wave(),
++        super::shader::view_heap_limit(),
++        super::shader::raw_views(),
++        host_rdna(),
++        super::host_shader_model(),
++        u32::from(super::helper_lane_waves()),
++    ]
+ }
+ 
+ static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+@@ -5675,7 +5684,10 @@ impl<'a> Lower<'a> {
+     /// along every triangle's edges (upstream #908, the fix of #1733 for this tree's form).
+     fn first_lane(&mut self, x: V, guard: Option<V>) -> (V, V) {
+         let (first, any) = self.first_live_lane(x, guard);
+-        if !self.s.pixel || !super::helper_own() {
++        // Shader model 6.7: the wave operations include helper lanes, so a
++        // helper is served like any lane and reads the first lane's value, as
++        // the console has it read.
++        if !self.s.pixel || super::helper_lane_waves() || !super::helper_own() {
+             return (first, any);
+         }
+         let helper = self.helper_lane();
+@@ -7773,7 +7785,7 @@ impl<'a> Lower<'a> {
+                 self.s.flags |= flags::WAVE_OPS;
+                 let i32t = self.s.t.i32;
+                 let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d]);
+-                d = if self.s.pixel && super::helper_own() {
++                d = if self.s.pixel && !super::helper_lane_waves() && super::helper_own() {
+                     let helper = self.helper_lane();
+                     self.s.m.select(c, helper, d, first)
+                 } else {
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index b4645a9..6674149 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -89,6 +89,8 @@ mod diff_tests;
+ #[cfg(test)]
+ mod fuzz_tests;
+ #[cfg(all(test, windows))]
++mod helper_lane_tests;
++#[cfg(all(test, windows))]
+ mod intersect_tests;
+ #[cfg(all(windows, any(test, feature = "host")))]
+ pub mod host;
+@@ -192,6 +194,81 @@ pub fn group_sync() -> u8 {
+     })
+ }
+ 
++static HOST_SHADER_MODEL: std::sync::atomic::AtomicU32 =
++    std::sync::atomic::AtomicU32::new(0x660);
++static HELPER_LANE_WAVES: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++
++/// Tells the translator the highest shader model the host device reports
++/// (`D3D_SHADER_MODEL`: `0x670` is 6.7). 6.6 until a device has said.
++///
++/// Part of the translation: the shader cache keys on it ([`host_settings`]).
++pub fn set_host_shader_model(model: u32) {
++    HOST_SHADER_MODEL.store(model, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// See [`set_host_shader_model`].
++pub fn host_shader_model() -> u32 {
++    HOST_SHADER_MODEL.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// `VICTORY_HELPER_LANES=0`: pixel shaders keep their wave operations off
++/// the helper lanes, as before shader model 6.7.
++fn helper_lanes_switch() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_LANES").is_none_or(|v| v != "0"))
++}
++
++/// Whether a device that reports `model` gets wave operations over helper
++/// lanes: it runs shader model 6.7 and the switch is on.
++pub fn helper_lanes_on(model: u32) -> bool {
++    model >= 0x670 && helper_lanes_switch()
++}
++
++/// Tells translation that the host runs shader model 6.7: a pixel shader
++/// with wave operations then includes helper lanes in them, as the
++/// console's do (`[WaveOpsIncludeHelperLanes]`, the entry attribute
++/// `waveops-include-helper-lanes`). Without it a loop that serves one
++/// lane's value per pass (`v_readfirstlane`, then the lanes with that value)
++/// never serves a helper lane whose value no live lane shares, and it runs
++/// to the loop limit; a loop over a whole-wave min/max gives it an
++/// unreliable range. The console's whole-quad mode has helper lanes in EXEC,
++/// so its loops serve them too.
++///
++/// Part of the translation, so the shader cache keys on it
++/// ([`host_settings`]) and on the device's shader model.
++pub fn set_helper_lane_waves(on: bool) {
++    HELPER_LANE_WAVES.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// See [`set_helper_lane_waves`].
++pub fn helper_lane_waves() -> bool {
++    #[cfg(test)]
++    if let Some(on) = helper_lane_waves_here() {
++        return on;
++    }
++    HELPER_LANE_WAVES.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++#[cfg(test)]
++thread_local! {
++    /// A test's choice for [`helper_lane_waves`], for its thread only: other
++    /// tests translate pixel shaders while a host is open.
++    static HELPER_LANE_WAVES_HERE: std::cell::Cell<Option<bool>> =
++        const { std::cell::Cell::new(None) };
++}
++
++#[cfg(test)]
++fn helper_lane_waves_here() -> Option<bool> {
++    HELPER_LANE_WAVES_HERE.with(std::cell::Cell::get)
++}
++
++#[cfg(test)]
++/// [`set_helper_lane_waves`] for one test's thread.
++pub(crate) fn set_helper_lane_waves_here(on: Option<bool>) {
++    HELPER_LANE_WAVES_HERE.with(|here| here.set(on));
++}
++
+ /// Whether buffer atomics of the ray-tracing structure builder stand between
+ /// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
+ /// translation: the shader cache keys on it.
+diff --git a/crates/victory-shader/src/emit/shader.rs b/crates/victory-shader/src/emit/shader.rs
+index 0958618..f862c31 100644
+--- a/crates/victory-shader/src/emit/shader.rs
++++ b/crates/victory-shader/src/emit/shader.rs
+@@ -932,11 +932,25 @@ impl Shader {
+         let ident = self.m.md_str("victory");
+         let ident = self.m.md_node(vec![Some(ident)]);
+         self.m.named_md("llvm.ident", vec![ident]);
++        // Pixel shaders with wave operations run them over helper lanes too,
++        // as the console does, where the host runs shader model 6.7.
++        let helper_lanes =
++            self.pixel && self.flags & flags::WAVE_OPS != 0 && super::helper_lane_waves();
++        if helper_lanes {
++            self.m.set_function_attr(self.main, Attr::HelperLaneWaves);
++        }
++        let minor = if helper_lanes { 7 } else { 6 };
+         let one = i32c(&mut self, 1);
+         let six = i32c(&mut self, 6);
+-        let version = self.m.md_node(vec![Some(one), Some(six)]);
++        let minor_c = i32c(&mut self, minor);
++        let version = self.m.md_node(vec![Some(one), Some(minor_c)]);
+         self.m.named_md("dx.version", vec![version]);
+-        self.m.named_md("dx.valver", vec![version]);
++        // The container's parts are written as validator 1.6 does (see
++        // `container::signature`), whatever the shader model: a module that
++        // also declared dx.valver 1.7 failed validation ("Container part
++        // 'Program Output Signature' does not match expected for module").
++        let valver = self.m.md_node(vec![Some(one), Some(six)]);
++        self.m.named_md("dx.valver", vec![valver]);
+         // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
+         let (name, kind) = match (self.threads, self.pixel) {
+             _ if self.mesh.is_some() => ("ms", 13u32),
+@@ -946,17 +960,17 @@ impl Shader {
+             (None, false) => ("vs", 1),
+         };
+         let name = self.m.md_str(name);
+-        let sm = self.m.md_node(vec![Some(name), Some(six), Some(six)]);
++        let sm = self.m.md_node(vec![Some(name), Some(six), Some(minor_c)]);
+         self.m.named_md("dx.shaderModel", vec![sm]);
+         self.m.named_md("dx.entryPoints", vec![entry]);
+ 
+         let bitcode = self.m.write();
+         super::bitcode::census::note(&self.m, &bitcode);
+         let mut dxil = Vec::with_capacity(24 + bitcode.len());
+-        dxil.extend((kind << 16 | 0x66).to_le_bytes());
++        dxil.extend((kind << 16 | 0x60 | minor).to_le_bytes());
+         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
+         dxil.extend(b"DXIL");
+-        dxil.extend(0x106u32.to_le_bytes());
++        dxil.extend((0x100 | minor).to_le_bytes());
+         dxil.extend(16u32.to_le_bytes());
+         dxil.extend((bitcode.len() as u32).to_le_bytes());
+         dxil.extend(&bitcode);

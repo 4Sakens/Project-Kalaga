@@ -1,0 +1,62 @@
+From 0dcc72d1f805f566af808e76fde1d1deaac1c7cb Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sun, 29 Nov 2026 20:53:00 -0500
+Subject: [PATCH 2/2] Watch: a remap of one view leaves the other views of its
+ pages unchanged
+
+Ported from Marvisak/VIctory#2549, where the runtime remapping one mapping
+followed the alias links and marked every other mapping of the same
+physical pages changed with nothing saved; a copy armed for a marked write
+then found it changed with nothing saved and kept the title's bytes,
+dropping the shaders' writes there (#2414).
+
+This fork's watch.rs was rewritten before the PR (block-based guards, the
+view table in crate::inplace) and has no alias links in title_memory_
+remapped: it drops the range's alias notes and opens only those blocks, so
+the defect is not here. What is ported is the guarantee and its
+regression test - a section mapped twice, the first view guarded and
+clean; remapping the second leaves the first clean and read-only, and its
+next check reports nothing written. The test fails if the remap ever
+follows the alias table again.
+---
+ crates/victory-gpu/src/watch.rs | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 257b66a..b18e075 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -5017,6 +5017,33 @@ mod tests {
+         drop_views(section, &[guarded, other], SIZE);
+     }
+ 
++    /// A remap of one view does not mark the other view of the same pages
++    /// changed: it still shows what it did (Marvisak/VIctory#2549, the case
++    /// of #2414). A copy armed there keeps what it had, so the shaders'
++    /// writes are not dropped for nothing.
++    #[test]
++    fn remapping_one_view_leaves_the_other_view_unchanged() {
++        const SIZE: usize = 2 * BLOCK;
++        let (section, guarded, other) = two_views(SIZE);
++        let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
++        assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
++        assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()), "nothing written yet");
++        // The runtime remaps the other view of the same physical pages. Only
++        // its own pages are new; the guarded view still shows what it did.
++        title_memory_remapped(other, SIZE);
++        {
++            let g = guards();
++            assert!(g.clean.contains(guarded / BLOCK), "the guarded view is still clean");
++            assert!(g.protected.contains(guarded / BLOCK), "and still read-only");
++        }
++        assert_eq!(
++            guard(guarded, guarded + SIZE),
++            Some(Vec::new()),
++            "the other view still shows what it did"
++        );
++        drop_views(section, &[guarded, other], SIZE);
++    }
++
+     /// A write of the runtime's own, told at one view of the pages
+     /// (`writing`): the other views' next checks report the pages written.
+     #[test]

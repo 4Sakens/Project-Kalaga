@@ -1423,3 +1423,74 @@ came out as three absences and one allocator change:
 claimed.** The 1,304 MB overrun is 1,458 MB of texture blocks holding no texel
 and the preset's 4,608 MB cap against a 6,406 MB budget — the texture-memory and
 residency chats' rows. The run and the numbers are in `docs/performance.md`.
+
+## Pixel shaders' helper lanes (#3749) and a remap's aliases (#2549): rdna 0138, 0139 (2026-11-30)
+
+Two correctness fixes from Marvisak/VIctory, ported by hand in
+`D:\VIctory-RDNA-correct` (branch `correct`, from `kalaga-prs` f87c33f).
+Neither applies: this tree's `host.rs`, `shader_cache.rs`, `emit/*` and
+`watch.rs` have gone their own way since the pinned base.
+
+### #3749 (a rebase of #2373 with #3571's test): wave operations over helper lanes
+
+The console's whole-quad mode has a pixel program's helper lanes in EXEC, so
+a loop that serves one lane's value per pass (`s_ff1` of EXEC, `v_readlane`,
+`v_cmpx`) serves them too, and a quad read of a helper's result gives its
+neighbour's value. The host's wave operations leave helper lanes out before
+shader model 6.7's `WaveOpsIncludeHelperLanes`: a helper whose value no live
+lane shares is never served and runs to the loop limit (upstream: a draw of
+the world took longer than the driver allows, and the GPU was reset). What
+the derivatives are built from (mips, normals, triangle edges) can differ.
+
+| #3749 | here |
+|---|---|
+| shader model probed in `host::create` | `host::create`, with `emit::host::device_shader_model` (asks 6.7, then 6.6: an older runtime refuses a model it does not know) |
+| `emit::set_helper_lane_waves` / `helper_lane_waves` | the same, beside `set_host_shader_model`; `helper_lanes_on(model)` is 6.7 and the switch |
+| `Attr::HelperLaneWaves` (group 5, `waveops-include-helper-lanes`) | the same in `bitcode.rs`; the group is written only into modules that use it, so every other shader's bytes are unchanged |
+| `dx.version` 1.7, `dx.shaderModel` ps_6_7, DXIL word `0x107`, program kind `0x67` | the same in `shader.rs` |
+| `dx.valver` stays 1.6 | the same: the container's signatures are validator 1.6's, and 1.7 in the metadata failed validation |
+| `first_lane` gives a helper its own value only without 6.7 | `Lower::first_lane` and the `v_readfirstlane` shortcut in `s_load`, ahead of `VICTORY_HELPER_OWN` (this tree's fix for the same defect without 6.7) |
+| the cache keys on the setting | `host_settings()` now carries the device's shader model and whether the helper lanes are in (6 values), and `VICTORY_HELPER_LANES` is one of the env bytes in `build()` |
+| `helper_lane_tests` (the triangle-edge test, un-ignored) | `emit/helper_lane_tests.rs`, un-ignored; a device below 6.7 skips the draw |
+| `helper_lane_cache.rs` | `crates/victory-gpu/tests/helper_lane_cache.rs` |
+
+**Switch: `VICTORY_HELPER_LANES`** - on by default where the device reports
+shader model 6.7, `=0` for the old form. The device's model and the setting
+are both in the shader cache's key, so the two forms' translations are kept
+apart.
+
+### #2549: remapping one mapping no longer marks its aliases changed
+
+Upstream's `title_memory_remapped` marked `[at, at + len)` changed through
+`changed()`, which follows the alias links: another mapping of the same
+physical pages was marked changed with nothing saved, and a copy armed for a
+marked write then found it changed with nothing saved and kept the title's
+bytes, dropping the shaders' writes there (upstream #2414). The fix marks
+only the pages remapped (`changed_here`).
+
+**This fork's `watch.rs` has no `changed()` and no alias links**: it is the
+block-based rewrite (views of one page guarded together, `crate::inplace`'s
+view table). `title_memory_remapped` already marks only what it remaps -
+`title_memory_changed` drops the range's alias notes, then `open` unguards
+those blocks - so the defect the PR removes is not in this tree. What is
+ported is the guarantee and its regression test,
+`remapping_one_view_leaves_the_other_view_unchanged` (a section mapped twice,
+the first view guarded and clean; remapping the second leaves the first clean
+and read-only, and its next check reports nothing written). It fails if
+`title_memory_remapped` ever follows the alias table again.
+
+**Status: rdna 0138 (#3749) and 0139 (#2549).** `cargo test -p victory-shader
+-p victory-gpu --target x86_64-pc-windows-gnu` passes (337 + 483 + the new
+integration test). The triangle-edge test runs on this PC's RX 7600 and
+passes: the card reports shader model 6.7, `dxval` 1.6 accepts the 6.7
+module, and the neighbours at the edge are all right (upstream's before was
+8 of 136 on a Radeon 780M and 18 on WARP). **The in-game before/after is
+queued, not run**: `correct` (45 min) joined the game-slot queue at 20:51
+behind four bookings, expected around 01:40; the runner is
+`logs/measure-helperlanes.sh` (pictures at 90/150/240/330/450 s in the game:
+the opening cutscene's faces and hands, water and foliage edges, then the
+boat), with `logs/rdna-config.correct-{off,on}.toml`. **No fps figure is
+claimed**: handoff rule 6 measures with `scripts/bench.py`, which needs the
+runtime's `VICTORY_BENCH`/`VICTORY_INPUT_REPLAY` and this branch has neither,
+and the old median-of-25 method spanned 5.6-8.5 fps on one build. Nothing on
+screen has been looked at yet, and `rx7600-rdna-quality` is unchanged.
