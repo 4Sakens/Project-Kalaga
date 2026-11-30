@@ -1719,7 +1719,7 @@ interpolated), for looking at what the generator does with it.
 | `VICTORY_FRAMEGEN_UI=0` | on | stop taking the UI layer; generated frames then interpolate the HUD |
 | `VICTORY_FRAMEGEN_UI_DROP=1` | off | a present without generated frames drops the layer copies made for it |
 | `VICTORY_FRAMEGEN_INPUTS=0` | on | read depth/motion at the present instead of copying them in the upscale's list |
-| `VICTORY_FRAMEGEN_AHEAD` | `2` | how many presents a kept HUD-less colour may wait for its present (1-4) |
+| `VICTORY_FRAMEGEN_AHEAD` | `2` | the most presents a kept layer copy may wait for (1-4); one copy is reused once taken |
 | `VICTORY_FRAMEGEN_FENCE_WAIT` | `0` | wait on the generator's fence each present (debugging) |
 | `VICTORY_FRAMEGEN_DEBUG_VIEW=1` | off | each generated frame is the generator's own view |
 
@@ -1746,3 +1746,183 @@ proxy's own present count, generated frames included.
 
 Pending the booking's runs (the queue is shared); this section is filled from
 `logs/measure-framegen.log` and the captures in `logs/framegen-run/`.
+
+## Allocation churn: what a frame creates, and the 25 ms a warm pool takes off it (rdna 0147, 2026-11-30)
+
+The prepare section above prices the submitting thread's milliseconds. This one
+goes after the kernel calls inside a frame — `CreateCommittedResource`,
+`CreateHeap`, `CreatePlacedResource`, `Map`/`Unmap`, the release at the end of
+the list — and after the title's own page mappings, `XMemMapPhysicalPages` and
+`XMemMapPhysicalPagesScatter`. Then it measures what serving those resources
+from a warm pool does to the frame.
+
+The interest came from elsewhere: RAZDA4A-XEN's changelog reports a median
+WDDM allocation overhead of 16.30 -> 0.69 ms (-95.8%) from returning
+single-reference upload buffers to a warm pool and keeping warm floors instead
+of 1 Hz wipes, and 84% fewer remap calls from batching the scatter path and
+skipping pages already in place; eikkapine/victory-amd's `ecd57c1d` did the same
+pooling fix. This section is our tree's version, measured our way.
+
+### How it was read
+
+One diag build (`D:\VIctory-RDNA-churn`, branch `churn`, from `kalaga-prs`
+f87c33f), the `rx7600-rdna-quality` preset, the Chapter I boat, six runs in one
+game-slot booking (`logs/measure-churn.sh`): base, pool, map, base, pool, map.
+The pool and map runs carried `VICTORY_AB=90,<switches>`: four 90-second phases
+cycling through every combination, twice per run, so each switch is compared
+against the same scene a phase apart.
+
+`scripts/bench.py` cannot measure this branch (its driver needs
+`VICTORY_BENCH`/`VICTORY_INPUT_REPLAY`, which are not in `kalaga-prs`), so the
+numbers are the runtime's own lines, as in the prepare section: the frame line,
+the `churn counts:` line `VICTORY_CHURN=1` writes once a second, and the
+`A/B phase` lines. The window is the project's: the last 25 frame lines with
+1,000+ draws a frame, and the counts periods after the first of them. The
+reader is `scripts/churnreport.py`; its output for this booking is
+`logs/churn-report.txt`.
+
+Two caveats, both in the numbers' favour. Every one of the six runs overlapped
+another agent's `cargo`/`rustc` (the runner's `cargo_max` says 4-21 compiler
+processes at the worst moment), so the absolute medians are noisier than a
+quiet-PC booking's — but both arms of every A/B pair sat in the same run, under
+the same load. And a run's `A/B phase` line *names the switches the phase that
+just ended ran with* (the runtime prints `was`, then changes the bits), so each
+phase's numbers are the counts periods before its line.
+
+### What a frame creates
+
+Two base runs, every switch off, the measured window (3,849-3,944 draws a
+frame, so the same boat):
+
+| a frame, the measured window | base 1 | base 2 |
+|---|---:|---:|
+| **CreateCommittedResource, all** | **22.07** | **20.81** |
+| — upload buffers | 4.14 | 1.93 |
+| — read-back buffers | 18.94 | 19.62 |
+| — shared, card-visible, UAV | 0 | 0 |
+| CreateHeap / CreatePlacedResource | 0 / 0 | 0 / 0 |
+| Map / Unmap | 22.00 / 19.62 | 20.80 / 19.71 |
+| release at the end of the list | one per resource | one per resource |
+| ms inside the creates (all threads) | 65.9 | 27.5 |
+| fps / preparing / draws | 6.90 / 120.7 / 3,944 | 6.90 / 119.1 / 3,849 |
+
+The read-backs are the churn: 18.9-19.6 a frame, each a committed READBACK
+resource made and released by `texback::record` for a texture the title reads
+on the CPU. The creates cost 25-66 ms a frame across the threads that record
+them. Nothing placed, no heap made: the descriptors and staging this tree
+already pools stay pooled.
+
+The title's own mappings are not a gameplay cost: at the boat `base 1` made
+0.57 `XMemMapPhysicalPages` calls a frame and `base 2` 0.50 (0.8-0.9 ms). They
+are a *loading* cost. Over the six runs, all of them: **1,884,914 calls,
+2,501,294 pages, 192 s** inside `XMemMapPhysicalPages`, and **1,306 scatter
+calls over 157,212 pages, 22 s** (16.9 ms a call, 0.14 ms a page) — and in the
+first minute of a run, while the world streams in, 59-83 calls and 3-24 ms
+a frame. **Not one call, of either kind, asked for pages already in place**
+(`xmem_noops` 0, `scatter_skipped` 0 across all 1.88M calls). The title's
+remaps are always moves to where the pages are not.
+
+### The pools, and what they took off the count
+
+`rdna 0147` adds two pools (`crate::churn`), both off unless switched on:
+
+- **read-back buffers** (`VICTORY_READBACK_POOL`), filed by size class, warm
+  floor two a class, 64 MB cap, and given back only when the `Deferred` that
+  held the list is dropped — after the wait, so the card is done with them
+  (`host::submissions().1` is the fence; `a_buffer_is_not_reused_while_the_card_may_still_read_it`).
+- **upload buffers** (`VICTORY_UPLOAD_POOL`), the same shape, given back the
+  same way, and taken only when the submission a buffer was given back under
+  has finished.
+
+At the boat, the read-back pool serves almost every ask: **21,329 hits against
+243 misses** in `pool1` (kept 4.7 MB, 17 buffers) and **18,783 against 267** in
+`pool2` (kept 6.2 MB, 26 buffers) — 98.7% of the asks, no kernel call, no map.
+The upload pool never served one: **0 hits in 3,982 asks** (`pool1`) and
+**0 in 3,585** (`pool2`), 8-12 MB kept and never taken. The pool files a buffer
+at the bytes it was asked for, so a later ask of the same class that is a byte
+bigger misses; and a texture's upload is one-shot by nature. Making a pooled
+upload at its class's size is the next thing to try; it is not in this patch,
+and at the boat the upload side is 2-4 creates a frame, not the 19 read-backs.
+
+The effect on the count is the whole of the read-back churn. Phase 3 (both
+pools) against phase 4 (nothing) of the same run, same scene:
+
+| a frame, same boat | `pool1` both | `pool1` none | `pool2` both | `pool2` none |
+|---|---:|---:|---:|---:|
+| CreateCommittedResource | 3.12 | 20.38 | 2.83 | 21.75 |
+| — read-back | 0.00 | 17.43 | 0.00 | 17.69 |
+| pool takes | 20.00 | 0 | 19.89 | 0 |
+| ms inside the creates | 2.03 | 28.33 | 2.39 | 26.95 |
+
+Twenty resources a frame became three, and 27-28 ms of creation became 2.
+
+### The frame: it does not move
+
+Phase 3 against phase 4 of every run (same run, adjacent phases, the same
+3,790-3,986 draws a frame):
+
+| pair | median on | median off | p99 on | p99 off | preparing on | preparing off | fps on | fps off |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| pools, `pool1` | 136.7 | 136.6 | 238.4 | 230.2 | 120.3 | 122.1 | 6.90 | 6.80 |
+| pools, `pool2` | 129.1 | 128.8 | 233.7 | 222.5 | 114.5 | 110.4 | 7.50 | 7.60 |
+| map, `map1` | 133.6 | 130.9 | 228.1 | 223.4 | 118.2 | 114.7 | 7.30 | 7.30 |
+| map, `map2` | 144.7 | 143.7 | 241.2 | 249.0 | 119.5 | 121.1 | 6.50 | 6.80 |
+
+The pools remove 24-25 committed resources and 25 ms of `CreateCommittedResource`
+a frame, and the frame time does not notice: +0.1 and +0.3 ms on the pool pairs
+(in the *worse* direction), p99 within 12 ms either way, fps within 0.1. The
+same for the map switches (+1.0 and +2.7 ms, both in the worse direction; 0.0 and -0.3 fps). That is the honest result: **at the boat, this churn is not on
+the frame's critical path**. The reason is visible in the same table: the
+submitting thread's preparing does not drop by the 25 ms the pools save
+(120.3 against 122.1, 114.5 against 110.4), because the read-backs are recorded
+by the title's own threads, not by the one that submits; and the card is ~90%
+busy (127 ms of a 136-144 ms frame). The saving is real work removed from those
+threads — and it buys no frame.
+
+### The remap skips
+
+`VICTORY_MAP_SKIP=1` makes `XMemMapPhysicalPages` (and the scatter path's own
+per-page loop) return without unmapping and mapping again when the pages asked
+for are already where they are asked to be; `VICTORY_MAP_SCATTER=1` makes
+`XMemMapPhysicalPagesScatter`'s pages go in groups under one lock instead of
+one `XMemMapPhysicalPages` call a page, even when the title's mapping seems
+quick. Both are off by default.
+
+Measured: **0 of 1,884,914 calls were already in place**, in either mode, and
+0 of 157,212 scattered pages were skipped. The skip has nothing to skip in this
+title's Chapter I boat, and the batching has almost no work to batch there
+(0-1 scatter calls a frame in the world, 34-103 pages, against 22 s of the
+six runs' 1,306 calls in the loading bursts). So neither can pay at the boat,
+and neither is in the preset.
+
+### Switches
+
+| switch | default | what it does |
+|---|---|---|
+| `VICTORY_CHURN=1` | off | one `churn counts:` line a second: committed resources by kind, heaps, placed, Map/Unmap, releases, pool takes/gives, `XMemMapPhysicalPages`(Scatter) calls, no-ops and ms, ms inside the creates |
+| `VICTORY_UPLOAD_POOL=1` | off | upload buffers from a size-class pool, warm floor 2 a class, 64 MB cap |
+| `VICTORY_READBACK_POOL=1` | off | read-back buffers from the same pool |
+| `VICTORY_MAP_SKIP=1` | off | a remap of pages already in place is skipped |
+| `VICTORY_MAP_SCATTER=1` | off | the scatter path's pages in groups under one lock |
+| `VICTORY_UPLOAD_FLOOR` | `2` | buffers kept a class past the cap |
+| `VICTORY_UPLOAD_POOL_MB` | `64` | the most bytes either pool keeps |
+
+No switch is added to `rx7600-rdna-quality`: nothing here moved the frame.
+
+### What is proven, and what is next
+
+- Proven: a frame at the boat creates 21-22 committed resources (19 of them
+  read-backs) and maps/unmaps about as many, 25-66 ms of kernel time spread
+  over the threads that record texture read-backs; the read-back pool serves
+  98.7% of them from 17-26 kept buffers (5-6 MB) and takes 25 ms a frame off
+  that account; the upload pool serves none of its asks as filed; the title's
+  remaps are a loading cost (1.88M calls, 192 s, 0 already in place), not
+  a boat cost.
+- Not proven, and not claimed: any frame time. The pools are off in the preset
+  until a quiet-PC booking shows one, and neither a smaller frame nor a better
+  p99 was seen here (+0.1 to +2.7 ms medians, p99 within +/-12 ms, fps within
+  0.1, with every run sharing the machine with another agent's build).
+- Next: make a pooled upload at its class's size (the one-line reason the
+  upload pool never hits), and price the read-back pool where the threads that
+  record read-backs are the limit — the loading and streaming stretches, where
+  the mappings also live — rather than at the boat, which is card-bound.

@@ -1,0 +1,1251 @@
+From 0f7802df7d5e3ced07d7a256a3d335bdb011d71d Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Mon, 30 Nov 2026 16:57:13 -0500
+Subject: [PATCH] allocation churn: what a frame creates, warm pools for
+ uploads and read-backs, no-op remaps
+
+A frame at Chapter I's boat is card-bound, but the host still creates and
+frees D3D12 resources every frame: a read-back buffer for every texture the
+title reads on the CPU, an upload buffer per copy, and Map/Unmap for both.
+
+- `churn`: counts committed resources by kind, heaps, placed resources,
+  Map/Unmap, pool takes/gives/let-goes and the title's page mappings with
+  their no-ops and milliseconds, per report period (`VICTORY_CHURN=1`).
+- `VICTORY_UPLOAD_POOL` / `VICTORY_READBACK_POOL`: size-class pools with
+  warm floors and a byte cap. Buffers are given back only when the list is
+  reset or dropped (after the wait) and a pool hands one out only when the
+  submission it was given back under has finished (host::submissions().1).
+- `VICTORY_MAP_SKIP`: XMemMapPhysicalPages and the scatter path skip pages
+  that already show what is asked for.
+- `VICTORY_MAP_SCATTER`: XMemMapPhysicalPagesScatter's pages in groups under
+  one lock, not one XMemMapPhysicalPages call a page.
+
+All four switches are off by default. Measured at the boat (6 runs, one
+booking): 21-22 committed resources a frame and 25-66 ms inside the creates;
+the read-back pool serves 98.7% of 40,112 asks and turns 27-28 ms a frame of
+creation into 2; the upload pool serves none as filed; 0 of 1,884,914
+XMemMapPhysicalPages calls were already in place. No frame time moved, so no
+switch is in the preset. RAZDA4A-XEN's changelog and eikkapine/victory-amd
+ecd57c1d measured the same pooling on the same problem; the fences here are
+ours.
+---
+ crates/victory-gpu/src/ab.rs           |  22 +-
+ crates/victory-gpu/src/churn.rs        | 806 +++++++++++++++++++++++++
+ crates/victory-gpu/src/host.rs         |  66 +-
+ crates/victory-gpu/src/lib.rs          |   1 +
+ crates/victory-gpu/src/texback.rs      |   9 +
+ crates/victory-hle/src/modules/xmem.rs |  62 +-
+ 6 files changed, 945 insertions(+), 21 deletions(-)
+ create mode 100644 crates/victory-gpu/src/churn.rs
+
+diff --git a/crates/victory-gpu/src/ab.rs b/crates/victory-gpu/src/ab.rs
+index 56922e4..b6733b2 100644
+--- a/crates/victory-gpu/src/ab.rs
++++ b/crates/victory-gpu/src/ab.rs
+@@ -55,14 +55,20 @@ struct Phase {
+     draws: u64,
+ }
+ 
+-/// The frames' mean, median and nine tenths.
+-fn summary(frames: &mut [f32]) -> (f32, f32, f32) {
++/// The frames' mean, median, nine tenths and ninety-nine hundredths (one
++/// frame in a hundred was slower: stutter, which a mean hides).
++fn summary(frames: &mut [f32]) -> (f32, f32, f32, f32) {
+     if frames.is_empty() {
+-        return (0.0, 0.0, 0.0);
++        return (0.0, 0.0, 0.0, 0.0);
+     }
+     let mean = frames.iter().sum::<f32>() / frames.len() as f32;
+     frames.sort_by(f32::total_cmp);
+-    (mean, frames[frames.len() / 2], frames[frames.len() * 9 / 10])
++    (
++        mean,
++        frames[frames.len() / 2],
++        frames[frames.len() * 9 / 10],
++        frames[(frames.len() * 99 / 100).min(frames.len() - 1)],
++    )
+ }
+ 
+ /// The title's present ends on this thread. `change`: called when another
+@@ -96,10 +102,10 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
+     }
+     let bits = |number: u64| (number % (1 << asked.switches.len())) as u32;
+     let (was, will) = (bits(p.number), bits(number));
+-    let (mean, median, most) = summary(&mut p.frames);
++    let (mean, median, most, ninety_ninth) = summary(&mut p.frames);
+     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
+     tracing::info!(
+-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame",
++        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, p99 {ninety_ninth:.1}, {:.0} draws a frame",
+         p.number,
+         on.join(" "),
+         p.frames.len(),
+@@ -124,8 +130,8 @@ mod tests {
+         assert!(parse("10").is_none());
+         assert!(parse("x,VICTORY_A").is_none());
+         assert!(parse("0,VICTORY_A").is_none());
+-        assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0));
+-        assert_eq!(summary(&mut []), (0.0, 0.0, 0.0));
++        assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0, 30.0));
++        assert_eq!(summary(&mut []), (0.0, 0.0, 0.0, 0.0));
+         assert_eq!(pick("VICTORY_NONE_SUCH"), None);
+     }
+ }
+diff --git a/crates/victory-gpu/src/churn.rs b/crates/victory-gpu/src/churn.rs
+new file mode 100644
+index 0000000..319adeb
+--- /dev/null
++++ b/crates/victory-gpu/src/churn.rs
+@@ -0,0 +1,806 @@
++//! Allocation churn: what the host creates, maps and lets go, and the pools
++//! that cut it.
++//!
++//! The console has no such churn: its upload and read-back memory is there
++//! for the whole run. Here every D3D12 committed resource is a kernel
++//! allocation, every `Map` a kernel call, and the driver's allocator takes a
++//! lock for each; the churn shows up as preparing time and as stutter, not as
++//! fps, because this frame is card-bound (docs/performance.md). crossducking/
++//! RAZDA4A-XEN measured the same shape on the same problem: single-reference
++//! upload buffers returned to a warm pool cut median WDDM allocation overhead
++//! 16.30 -> 0.69 ms (-95.8 %), and keeping warm floors instead of wiping the
++//! pool every second cut kernel allocation churn 542x.
++//!
++//! What is counted here, per report period (`VICTORY_CHURN=1`),
++//! - committed resources by kind: upload, read-back, shared, card, unordered
++//!   access, with the bytes and the nanoseconds their creation took;
++//! - heaps and placed resources, likewise (the texture pool's blocks);
++//! - `Map`/`Unmap` calls, by where they are made;
++//! - the pools: what was taken from them, what was given back, what was let
++//!   go past their warm floors and their cap;
++//! - the title's `XMemMapPhysicalPages`/`...Scatter` calls, how many were
++//!   already in place (a no-op) and the milliseconds spent in them.
++//!
++//! The pools are off unless their switch names them (`VICTORY_UPLOAD_POOL`,
++//! `VICTORY_READBACK_POOL`), and are A/B-able in a diagnostics build with
++//! `VICTORY_AB=<seconds>,VICTORY_UPLOAD_POOL` like any other switch.
++//!
++//! A pooled buffer is given back only once the submission that reads it has
++//! finished: the host lists hand theirs back when they are reset or dropped,
++//! which is after the wait (`HostList::reset_recycled`), and each kept buffer
++//! notes the newest submission all before which had finished at that moment
++//! (`host::submissions().1`). `Pool::take` hands a buffer out only when that
++//! number has been reached, so a buffer the card may still read is never
++//! given to another list. That is `a_buffer_is_not_reused_while_the_card_may_still_read_it`
++//! below.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++/// The kinds of host buffer `Host` makes, as the report names them.
++pub(crate) const UPLOAD: usize = 0;
++pub(crate) const READ_BACK: usize = 1;
++pub(crate) const SHARED: usize = 2;
++pub(crate) const CARD: usize = 3;
++pub(crate) const UAV: usize = 4;
++pub(crate) const KINDS: usize = 5;
++
++pub(crate) const KIND_NAMES: [&str; KINDS] = ["upload", "read-back", "shared", "card", "uav"];
++
++/// Committed resources made, their bytes, and the nanoseconds creating them
++/// took, since the last report.
++static CREATED: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
++static CREATED_BYTES: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
++static CREATED_NS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
++
++/// Heaps and placed resources made, and the nanoseconds spent making them.
++static HEAPS: AtomicU64 = AtomicU64::new(0);
++static PLACED: AtomicU64 = AtomicU64::new(0);
++static HEAP_NS: AtomicU64 = AtomicU64::new(0);
++
++/// `Map` and `Unmap` calls.
++static MAPS: AtomicU64 = AtomicU64::new(0);
++static UNMAPS: AtomicU64 = AtomicU64::new(0);
++
++/// What the pools did since the last report: taken, bytes taken, given back,
++/// bytes given back, let go past the floor or the cap, and misses. The kept
++/// buffers and bytes now are read from the pools themselves.
++static POOL_TAKEN: AtomicU64 = AtomicU64::new(0);
++static POOL_TAKEN_BYTES: AtomicU64 = AtomicU64::new(0);
++static POOL_GIVEN: AtomicU64 = AtomicU64::new(0);
++static POOL_FREED: AtomicU64 = AtomicU64::new(0);
++static POOL_BYTES_FREED: AtomicU64 = AtomicU64::new(0);
++
++/// Upload and read-back buffers let go (freed, not kept by a pool).
++static RELEASED: AtomicU64 = AtomicU64::new(0);
++static RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
++
++/// The title's mapping calls, and the pool's page changes: calls, pages,
++/// calls that were already in place (no-ops), pages of those, nanoseconds,
++/// and the system calls each made.
++#[derive(Default)]
++struct MapStats {
++    calls: AtomicU64,
++    pages: AtomicU64,
++    no_ops: AtomicU64,
++    no_op_pages: AtomicU64,
++    ns: AtomicU64,
++}
++
++static XMEM: MapStats = MapStats {
++    calls: AtomicU64::new(0),
++    pages: AtomicU64::new(0),
++    no_ops: AtomicU64::new(0),
++    no_op_pages: AtomicU64::new(0),
++    ns: AtomicU64::new(0),
++};
++static SCATTER: MapStats = MapStats {
++    calls: AtomicU64::new(0),
++    pages: AtomicU64::new(0),
++    no_ops: AtomicU64::new(0),
++    no_op_pages: AtomicU64::new(0),
++    ns: AtomicU64::new(0),
++};
++
++/// Whether the churn report is printed (and, in a diagnostics build, is one
++/// of the switches `VICTORY_AB` turns on and off).
++pub(crate) fn on() -> bool {
++    #[cfg(all(windows, feature = "diagnostics"))]
++    {
++        static BIT: OnceLock<Result<bool, u32>> = OnceLock::new();
++        return match BIT.get_or_init(|| match crate::ab::bit("VICTORY_CHURN") {
++            Some(bit) => Err(bit),
++            None => Ok(std::env::var_os("VICTORY_CHURN").is_some_and(|v| v != "0")),
++        }) {
++            Ok(on) => *on,
++            Err(bit) => crate::ab::on(*bit),
++        };
++    }
++    #[cfg(not(all(windows, feature = "diagnostics")))]
++    {
++        static ON: OnceLock<bool> = OnceLock::new();
++        *ON.get_or_init(|| std::env::var_os("VICTORY_CHURN").is_some_and(|v| v != "0"))
++    }
++}
++
++/// A committed resource of `kind` (`UPLOAD`..`UAV`) of `bytes` was made, in
++/// `ns` nanoseconds.
++pub(crate) fn made(kind: usize, bytes: u64, ns: u64) {
++    CREATED[kind].fetch_add(1, Relaxed);
++    CREATED_BYTES[kind].fetch_add(bytes, Relaxed);
++    CREATED_NS[kind].fetch_add(ns, Relaxed);
++}
++
++/// A heap or a placed resource was made, in `ns` nanoseconds.
++pub(crate) fn made_heap(ns: u64) {
++    HEAPS.fetch_add(1, Relaxed);
++    HEAP_NS.fetch_add(ns, Relaxed);
++}
++
++pub(crate) fn made_placed() {
++    PLACED.fetch_add(1, Relaxed);
++}
++
++/// A host buffer of `bytes` was let go (not kept by a pool).
++pub(crate) fn released(bytes: u64) {
++    RELEASED.fetch_add(1, Relaxed);
++    RELEASED_BYTES.fetch_add(bytes, Relaxed);
++}
++
++pub(crate) fn mapped() {
++    MAPS.fetch_add(1, Relaxed);
++}
++
++pub(crate) fn unmapped() {
++    UNMAPS.fetch_add(1, Relaxed);
++}
++
++/// The title's `XMemMapPhysicalPages`: `pages` asked for at one address, in
++/// `ns` nanoseconds, and whether what was asked for was already there.
++pub fn xmem(pages: usize, no_op: bool, ns: u64) {
++    XMEM.calls.fetch_add(1, Relaxed);
++    XMEM.pages.fetch_add(pages as u64, Relaxed);
++    XMEM.ns.fetch_add(ns, Relaxed);
++    if no_op {
++        XMEM.no_ops.fetch_add(1, Relaxed);
++        XMEM.no_op_pages.fetch_add(pages as u64, Relaxed);
++    }
++}
++
++/// The title's `XMemMapPhysicalPagesScatter`: `pages` asked for, of which
++/// `skipped` were already in place, in `ns` nanoseconds.
++pub fn xmem_scatter(pages: usize, skipped: usize, ns: u64) {
++    SCATTER.calls.fetch_add(1, Relaxed);
++    SCATTER.pages.fetch_add(pages as u64, Relaxed);
++    SCATTER.ns.fetch_add(ns, Relaxed);
++    if skipped > 0 {
++        SCATTER.no_ops.fetch_add(1, Relaxed);
++        SCATTER.no_op_pages.fetch_add(skipped as u64, Relaxed);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// The pools
++
++/// The largest thing a pool keeps: past this it goes rather than waits
++/// (`VICTORY_UPLOAD_POOL_MB` still caps the whole pool).
++pub(crate) const CLASS_MOST: u64 = 16 << 20;
++
++/// The size a kept buffer is filed under: the next power of two (256 bytes
++/// at the smallest) up to 1 MiB, then whole MiB. `None` for nothing and for
++/// what is past [`CLASS_MOST`] (kept by nothing).
++///
++/// Texture uploads come at a texture's size, and a texture is asked for at
++/// one of a few sizes; read-backs come at the size of a target. Filing by
++/// class makes a buffer of a class serve any ask up to its own bytes, and
++/// keeps the first ask of a class from making a buffer for every later size
++/// in it.
++pub(crate) fn class_of(size: u64) -> Option<u64> {
++    if size == 0 || size > CLASS_MOST {
++        return None;
++    }
++    Some(if size <= 1 << 20 {
++        size.next_power_of_two().max(256)
++    } else {
++        size.next_multiple_of(1 << 20)
++    })
++}
++
++/// One thing kept for the next ask of its class, and the number of the
++/// submission all before which had finished when it was given back.
++struct Kept<T> {
++    thing: T,
++    bytes: u64,
++    class: u64,
++    free_after: u64,
++}
++
++/// Things of some sizes that nothing holds now.
++pub(crate) struct Pool<T> {
++    kept: Vec<Kept<T>>,
++    bytes: u64,
++    /// Taken from the pool and given back, since it was made.
++    hits: u64,
++    misses: u64,
++    /// Of the misses, the asks no kept buffer of their class existed for
++    /// (the rest had buffers of the class, all smaller than the ask: the
++    /// class was there, the room was not).
++    misses_class: u64,
++    given: u64,
++    freed: u64,
++}
++
++impl<T> Pool<T> {
++    pub(crate) const fn new() -> Self {
++        Pool {
++            kept: Vec::new(),
++            bytes: 0,
++            hits: 0,
++            misses: 0,
++            misses_class: 0,
++            given: 0,
++            freed: 0,
++        }
++    }
++
++    /// A kept thing of `size` bytes or more, of `size`'s class, that the
++    /// card cannot still read (`free_after` at or before `completed`): the
++    /// smallest such. `None` if there is none; the caller makes one.
++    pub(crate) fn take(&mut self, size: u64, completed: u64) -> Option<T> {
++        let found = class_of(size).and_then(|class| {
++            self.kept
++                .iter()
++                .enumerate()
++                .filter(|(_, k)| k.class == class && k.bytes >= size && k.free_after <= completed)
++                .min_by_key(|(_, k)| k.bytes)
++                .map(|(i, _)| i)
++        });
++        let Some(at) = found else {
++            self.misses += 1;
++            let class = class_of(size);
++            if !class.is_some_and(|class| self.kept.iter().any(|k| k.class == class)) {
++                self.misses_class += 1;
++            }
++            return None;
++        };
++        let kept = self.kept.remove(at);
++        self.bytes -= kept.bytes;
++        self.hits += 1;
++        POOL_TAKEN.fetch_add(1, Relaxed);
++        POOL_TAKEN_BYTES.fetch_add(kept.bytes, Relaxed);
++        Some(kept.thing)
++    }
++
++    /// Keeps `thing` (`size` bytes) for the next ask of its class, unless
++    /// its class already has `floor` kept and the pool holds `most` bytes:
++    /// then it comes back to be let go. What is past [`CLASS_MOST`] is never
++    /// kept.
++    pub(crate) fn give(&mut self, thing: T, size: u64, completed: u64, most: u64, floor: usize) -> Option<T> {
++        let Some(class) = class_of(size) else {
++            self.freed += 1;
++            POOL_FREED.fetch_add(1, Relaxed);
++            POOL_BYTES_FREED.fetch_add(size, Relaxed);
++            return Some(thing);
++        };
++        let same = self.kept.iter().filter(|k| k.class == class).count();
++        if same >= floor && self.bytes + size > most {
++            self.freed += 1;
++            POOL_FREED.fetch_add(1, Relaxed);
++            POOL_BYTES_FREED.fetch_add(size, Relaxed);
++            return Some(thing);
++        }
++        self.bytes += size;
++        self.kept.push(Kept {
++            thing,
++            bytes: size,
++            class,
++            free_after: completed,
++        });
++        self.given += 1;
++        POOL_GIVEN.fetch_add(1, Relaxed);
++        None
++    }
++
++    /// Lets go what is past `most` bytes, the longest kept first, keeping
++    /// `floor` of every class.
++    pub(crate) fn trim(&mut self, most: u64, floor: usize) {
++        while self.bytes > most {
++            let per_class = |kept: &[Kept<T>], class: u64| kept.iter().filter(|k| k.class == class).count();
++            let at = self
++                .kept
++                .iter()
++                .enumerate()
++                .find(|(_, k)| per_class(&self.kept, k.class) > floor)
++                .map(|(i, _)| i);
++            let Some(at) = at else { break };
++            let kept = self.kept.remove(at);
++            self.bytes -= kept.bytes;
++            self.freed += 1;
++            POOL_FREED.fetch_add(1, Relaxed);
++            POOL_BYTES_FREED.fetch_add(kept.bytes, Relaxed);
++            drop(kept.thing);
++        }
++    }
++
++    pub(crate) fn bytes(&self) -> u64 {
++        self.bytes
++    }
++
++    pub(crate) fn count(&self) -> usize {
++        self.kept.len()
++    }
++
++    pub(crate) fn hits(&self) -> u64 {
++        self.hits
++    }
++
++    pub(crate) fn misses(&self) -> u64 {
++        self.misses
++    }
++
++    pub(crate) fn misses_class(&self) -> u64 {
++        self.misses_class
++    }
++
++    pub(crate) fn freed(&self) -> u64 {
++        self.freed
++    }
++}
++
++impl<T> Default for Pool<T> {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++/// Whether upload buffers are pooled (`VICTORY_UPLOAD_POOL=1`; off by
++/// default, so a run without the switch is exactly the old one).
++pub(crate) fn upload_pool() -> bool {
++    #[cfg(all(windows, feature = "diagnostics"))]
++    {
++        static BIT: OnceLock<Result<bool, u32>> = OnceLock::new();
++        return match BIT.get_or_init(|| match crate::ab::bit("VICTORY_UPLOAD_POOL") {
++            Some(bit) => Err(bit),
++            None => Ok(std::env::var_os("VICTORY_UPLOAD_POOL").is_some_and(|v| v != "0")),
++        }) {
++            Ok(on) => *on,
++            Err(bit) => crate::ab::on(*bit),
++        };
++    }
++    #[cfg(not(all(windows, feature = "diagnostics")))]
++    {
++        static ON: OnceLock<bool> = OnceLock::new();
++        *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_POOL").is_some_and(|v| v != "0"))
++    }
++}
++
++/// Whether read-back buffers are pooled (`VICTORY_READBACK_POOL=1`; off by
++/// default).
++pub(crate) fn readback_pool() -> bool {
++    #[cfg(all(windows, feature = "diagnostics"))]
++    {
++        static BIT: OnceLock<Result<bool, u32>> = OnceLock::new();
++        return match BIT.get_or_init(|| match crate::ab::bit("VICTORY_READBACK_POOL") {
++            Some(bit) => Err(bit),
++            None => Ok(std::env::var_os("VICTORY_READBACK_POOL").is_some_and(|v| v != "0")),
++        }) {
++            Ok(on) => *on,
++            Err(bit) => crate::ab::on(*bit),
++        };
++    }
++    #[cfg(not(all(windows, feature = "diagnostics")))]
++    {
++        static ON: OnceLock<bool> = OnceLock::new();
++        *ON.get_or_init(|| std::env::var_os("VICTORY_READBACK_POOL").is_some_and(|v| v != "0"))
++    }
++}
++
++/// Whether a mapping of pages that are already where they are asked for is
++/// skipped instead of unmapped and mapped again (`VICTORY_MAP_SKIP=1`; off
++/// by default). Read by the title's `XMemMapPhysicalPages` and by the
++/// scatter path of `XMemMapPhysicalPagesScatter` (victory-hle's `xmem`).
++pub fn map_skip() -> bool {
++    #[cfg(all(windows, feature = "diagnostics"))]
++    {
++        static BIT: OnceLock<Result<bool, u32>> = OnceLock::new();
++        return match BIT.get_or_init(|| match crate::ab::bit("VICTORY_MAP_SKIP") {
++            Some(bit) => Err(bit),
++            None => Ok(std::env::var_os("VICTORY_MAP_SKIP").is_some_and(|v| v != "0")),
++        }) {
++            Ok(on) => *on,
++            Err(bit) => crate::ab::on(*bit),
++        };
++    }
++    #[cfg(not(all(windows, feature = "diagnostics")))]
++    {
++        static ON: OnceLock<bool> = OnceLock::new();
++        *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_SKIP").is_some_and(|v| v != "0"))
++    }
++}
++
++/// Whether `XMemMapPhysicalPagesScatter` batches its pages in groups under
++/// one lock even when the title's mapping seems quick (`VICTORY_MAP_SCATTER=1`;
++/// off by default: `VICTORY_MAP_THREADS`' own width decides, as before).
++pub fn map_scatter() -> bool {
++    #[cfg(all(windows, feature = "diagnostics"))]
++    {
++        static BIT: OnceLock<Result<bool, u32>> = OnceLock::new();
++        return match BIT.get_or_init(|| match crate::ab::bit("VICTORY_MAP_SCATTER") {
++            Some(bit) => Err(bit),
++            None => Ok(std::env::var_os("VICTORY_MAP_SCATTER").is_some_and(|v| v != "0")),
++        }) {
++            Ok(on) => *on,
++            Err(bit) => crate::ab::on(*bit),
++        };
++    }
++    #[cfg(not(all(windows, feature = "diagnostics")))]
++    {
++        static ON: OnceLock<bool> = OnceLock::new();
++        *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_SCATTER").is_some_and(|v| v != "0"))
++    }
++}
++
++/// How many buffers of one class a pool keeps even when it is full
++/// (`VICTORY_UPLOAD_FLOOR`, default 2): the warm floor. A cold pool makes a
++/// buffer on the first ask of a class and keeps it; the floor is what serves
++/// the next frame's asks without a kernel call, the way RAZDA4A-XEN's warm
++/// pool did.
++pub(crate) fn warm_floor() -> usize {
++    static FLOOR: OnceLock<usize> = OnceLock::new();
++    *FLOOR.get_or_init(|| {
++        std::env::var("VICTORY_UPLOAD_FLOOR")
++            .ok()
++            .and_then(|v| v.trim().parse().ok())
++            .unwrap_or(2)
++            .min(64)
++    })
++}
++
++/// The most bytes a pool keeps (`VICTORY_UPLOAD_POOL_MB`, default 64; the
++/// same cap for the read-back pool, which is counted apart by the report).
++pub(crate) fn pool_most() -> u64 {
++    static MOST: OnceLock<u64> = OnceLock::new();
++    *MOST.get_or_init(|| {
++        std::env::var("VICTORY_UPLOAD_POOL_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(64)
++            .min(4096)
++            << 20
++    })
++}
++
++#[cfg(windows)]
++mod d3d {
++    use super::*;
++    use std::sync::Mutex;
++    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
++
++    /// An upload buffer and its mapping. `Send` because D3D12 objects are
++    /// free-threaded and a mapping is a CPU address of the resource's own
++    /// memory, valid wherever it is read.
++    pub(crate) struct Mapped {
++        pub(crate) buffer: ID3D12Resource,
++        /// The mapping's CPU address; the buffer stays mapped while pooled.
++        pub(crate) data: usize,
++    }
++
++    // SAFETY: see `Mapped`.
++    unsafe impl Send for Mapped {}
++
++    /// Upload buffers nothing holds: filed by size class, given out to the
++    /// next list that asks for one that has run.
++    static UPLOADS: Mutex<Pool<Mapped>> = Mutex::new(Pool::new());
++    /// Read-back buffers nothing holds.
++    static READBACKS: Mutex<Pool<ID3D12Resource>> = Mutex::new(Pool::new());
++
++    /// The submission number all before which have finished: a buffer given
++    /// back at or before it is not read by the card any more.
++    fn completed() -> u64 {
++        crate::host::submissions().1
++    }
++
++    pub(crate) fn take_upload(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
++        if !upload_pool() {
++            return None;
++        }
++        let mut pool = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
++        let taken = pool.take(size, completed())?;
++        Some((taken.buffer, taken.data as *mut u8))
++    }
++
++    /// Gives back an upload buffer the list held, `size` bytes; whichever
++    /// submission the list ran in has finished by then (`reset_recycled`,
++    /// or the list's own drop, which today frees it).
++    pub(crate) fn give_upload(buffer: ID3D12Resource, data: *mut u8, size: u64) {
++        if !upload_pool() {
++            released(size);
++            return;
++        }
++        let mut pool = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
++        let back = pool.give(
++            Mapped {
++                buffer,
++                data: data as usize,
++            },
++            size,
++            completed(),
++            pool_most(),
++            warm_floor(),
++        );
++        drop(pool);
++        drop(back);
++    }
++
++    pub(crate) fn take_read_back(size: u64) -> Option<ID3D12Resource> {
++        if !readback_pool() {
++            return None;
++        }
++        let mut pool = READBACKS.lock().unwrap_or_else(|e| e.into_inner());
++        pool.take(size, completed())
++    }
++
++    pub(crate) fn give_read_back(buffer: ID3D12Resource, size: u64) {
++        if !readback_pool() {
++            released(size);
++            return;
++        }
++        let mut pool = READBACKS.lock().unwrap_or_else(|e| e.into_inner());
++        let back = pool.give(buffer, size, completed(), pool_most(), warm_floor());
++        drop(pool);
++        drop(back);
++    }
++
++    /// The pools' kept buffers and bytes, for the memory line and the
++    /// report.
++    pub(crate) fn kept() -> [(usize, u64, u64, u64, u64, u64); 2] {
++        let uploads = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
++        let readbacks = READBACKS.lock().unwrap_or_else(|e| e.into_inner());
++        [
++            (
++                uploads.count(),
++                uploads.bytes(),
++                uploads.hits(),
++                uploads.misses(),
++                uploads.misses_class(),
++                uploads.freed(),
++            ),
++            (
++                readbacks.count(),
++                readbacks.bytes(),
++                readbacks.hits(),
++                readbacks.misses(),
++                readbacks.misses_class(),
++                readbacks.freed(),
++            ),
++        ]
++    }
++
++    /// Lets go what is past `most` bytes of either pool (the system is short
++    /// of memory; `trim_spare_chunks` asks).
++    pub(crate) fn trim(most: u64) {
++        UPLOADS
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .trim(most, warm_floor());
++        READBACKS
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .trim(most, warm_floor());
++    }
++}
++
++#[cfg(windows)]
++pub(crate) use d3d::{give_read_back, give_upload, kept, take_read_back, take_upload, trim};
++
++/// For the frame-rate line: what was created, mapped, pooled and mapped by
++/// the title since the last one, per frame.
++pub(crate) fn log(frames: f64) {
++    if !on() || frames <= 0.0 {
++        return;
++    }
++    let per = |n: u64| n as f64 / frames;
++    let mb = |n: u64| n as f64 / (1 << 20) as f64;
++    let made: Vec<u64> = CREATED.iter().map(|n| n.swap(0, Relaxed)).collect();
++    let bytes: Vec<u64> = CREATED_BYTES.iter().map(|n| n.swap(0, Relaxed)).collect();
++    let ns: Vec<u64> = CREATED_NS.iter().map(|n| n.swap(0, Relaxed)).collect();
++    let by_kind: Vec<String> = (0..KINDS)
++        .filter(|&k| made[k] > 0)
++        .map(|k| format!("{} {:.1} ({:.2} MB, {:.2} ms)", KIND_NAMES[k], per(made[k]), mb(bytes[k]), per(ns[k]) / 1e6))
++        .collect();
++    let heaps = HEAPS.swap(0, Relaxed);
++    let placed = PLACED.swap(0, Relaxed);
++    let heap_ns = HEAP_NS.swap(0, Relaxed);
++    let heap_ms = heap_ns as f64 / 1e6 / frames;
++    let created_ns: u64 = ns.iter().sum::<u64>() + heap_ns;
++    let maps = MAPS.swap(0, Relaxed);
++    let unmaps = UNMAPS.swap(0, Relaxed);
++    let taken = POOL_TAKEN.swap(0, Relaxed);
++    let taken_bytes = POOL_TAKEN_BYTES.swap(0, Relaxed);
++    let given = POOL_GIVEN.swap(0, Relaxed);
++    let freed = POOL_FREED.swap(0, Relaxed);
++    let freed_bytes = POOL_BYTES_FREED.swap(0, Relaxed);
++    let xm = [
++        XMEM.calls.swap(0, Relaxed),
++        XMEM.pages.swap(0, Relaxed),
++        XMEM.no_ops.swap(0, Relaxed),
++        XMEM.no_op_pages.swap(0, Relaxed),
++        XMEM.ns.swap(0, Relaxed),
++    ];
++    let sc = [
++        SCATTER.calls.swap(0, Relaxed),
++        SCATTER.pages.swap(0, Relaxed),
++        SCATTER.no_ops.swap(0, Relaxed),
++        SCATTER.no_op_pages.swap(0, Relaxed),
++        SCATTER.ns.swap(0, Relaxed),
++    ];
++    tracing::info!(
++        "allocation churn per frame (VICTORY_CHURN=1): committed resources {:.1} in all ({}) and {:.1} heaps {:.2} ms, {:.1} placed; \
++         {:.1} Map, {:.1} Unmap; pools {} (upload {} kept, read-back {} kept): {:.1} taken {:.1} MB, {:.1} given back, {:.1} let go {:.1} MB; \
++         title mappings: XMemMapPhysicalPages {:.1} calls ({:.1} already in place, {:.1} pages of {:.0}) {:.2} ms, \
++         Scatter {:.1} calls ({:.1} with pages in place, {:.1} of {:.0}) {:.2} ms",
++        per(made.iter().sum()),
++        if by_kind.is_empty() { "none".to_owned() } else { by_kind.join(", ") },
++        per(heaps),
++        heap_ms,
++        per(placed),
++        per(maps),
++        per(unmaps),
++        if upload_pool() || readback_pool() { "on" } else { "off" },
++        kept_now(0),
++        kept_now(1),
++        per(taken),
++        mb(taken_bytes),
++        per(given),
++        per(freed),
++        mb(freed_bytes),
++        per(xm[0]),
++        per(xm[2]),
++        per(xm[3]),
++        xm[1] as f64 / xm[0].max(1) as f64,
++        per(xm[4]) / 1e6,
++        per(sc[0]),
++        per(sc[2]),
++        per(sc[3]),
++        sc[1] as f64 / sc[0].max(1) as f64,
++        per(sc[4]) / 1e6,
++    );
++    // The same numbers machine-read (scripts/churnreport.py), so that a
++    // table needs no parsing of the sentence above.
++    tracing::info!(
++        "churn counts: frames={frames:.0} committed={} upload={} readback={} shared={} card={} uav={} heaps={} placed={} maps={} unmaps={} pool_taken={} pool_given={} pool_freed={} pool_freed_bytes={} released={} released_bytes={} xmem_calls={} xmem_pages={} xmem_noops={} xmem_noop_pages={} xmem_ms={:.3} scatter_calls={} scatter_pages={} scatter_skipped={} scatter_ms={:.3} created_ms={:.3}",
++        made.iter().sum::<u64>(),
++        made[UPLOAD],
++        made[READ_BACK],
++        made[SHARED],
++        made[CARD],
++        made[UAV],
++        heaps,
++        placed,
++        maps,
++        unmaps,
++        taken,
++        given,
++        freed,
++        freed_bytes,
++        RELEASED.swap(0, Relaxed),
++        RELEASED_BYTES.swap(0, Relaxed),
++        xm[0],
++        xm[1],
++        xm[2],
++        xm[3],
++        xm[4] as f64 / 1e6,
++        sc[0],
++        sc[1],
++        sc[3],
++        sc[4] as f64 / 1e6,
++        created_ns as f64 / 1e6,
++    );
++    #[cfg(windows)]
++    {
++        let pools = kept();
++        tracing::info!(
++            "allocation churn, the pools: upload {} kept {:.1} MB ({} hit, {} miss ({} with nothing of the class, {} of the class but too small), {} let go since the start); \
++             read-back {} kept {:.1} MB ({} hit, {} miss ({} with nothing of the class, {} of the class but too small), {} let go)",
++            pools[0].0,
++            mb(pools[0].1),
++            pools[0].2,
++            pools[0].3,
++            pools[0].4,
++            pools[0].3.saturating_sub(pools[0].4),
++            pools[0].5,
++            pools[1].0,
++            mb(pools[1].1),
++            pools[1].2,
++            pools[1].3,
++            pools[1].4,
++            pools[1].3.saturating_sub(pools[1].4),
++            pools[1].5,
++        );
++    }
++}
++
++#[cfg(windows)]
++fn kept_now(which: usize) -> usize {
++    kept()[which].0
++}
++
++#[cfg(not(windows))]
++fn kept_now(_which: usize) -> usize {
++    0
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_class_holds_its_size_and_is_monotonic() {
++        assert_eq!(class_of(1), Some(256));
++        assert_eq!(class_of(256), Some(256));
++        assert_eq!(class_of(257), Some(512));
++        assert_eq!(class_of(300 << 10), Some(512 << 10));
++        assert_eq!(class_of(1 << 20), Some(1 << 20));
++        assert_eq!(class_of((1 << 20) + 1), Some(2 << 20));
++        assert_eq!(class_of(CLASS_MOST + 1), None);
++        assert_eq!(class_of(0), None);
++        for size in [1u64, 255, 256, 1000, 70_000, 3 << 20, 16 << 20] {
++            assert!(class_of(size).unwrap() >= size, "{size}");
++        }
++    }
++
++    #[test]
++    fn a_buffer_is_not_reused_while_the_card_may_still_read_it() {
++        let mut pool: Pool<u32> = Pool::new();
++        // Given back during submission 10: the card may still read it.
++        assert!(pool.give(7, 4096, 10, 1 << 20, 2).is_none());
++        assert_eq!(pool.take(4096, 9), None, "the card has not finished submission 10");
++        assert_eq!(pool.take(4096, 10), Some(7), "it has now");
++        assert_eq!(pool.hits(), 1);
++    }
++
++    #[test]
++    fn the_pool_keeps_the_warm_floor_of_a_class_and_lets_the_rest_go() {
++        let mut pool: Pool<u32> = Pool::new();
++        assert!(pool.give(1, 4096, 0, 0, 2).is_none(), "first of its class");
++        assert!(pool.give(2, 4096, 0, 0, 2).is_none(), "second, the floor");
++        assert_eq!(pool.give(3, 4096, 0, 0, 2), Some(3), "past the floor and the cap");
++        assert_eq!(pool.count(), 2);
++        assert_eq!(pool.bytes(), 8192);
++        assert_eq!(pool.freed(), 1);
++    }
++
++    #[test]
++    fn a_take_prefers_the_smallest_buffer_that_fits() {
++        let mut pool: Pool<u32> = Pool::new();
++        // Both are class 512; 8 is the tighter fit for 300 bytes.
++        assert!(pool.give(9, 400, 0, 1 << 20, 8).is_none());
++        assert!(pool.give(8, 300, 0, 1 << 20, 8).is_none());
++        assert_eq!(pool.take(300, 0), Some(8));
++        assert_eq!(pool.take(300, 0), Some(9));
++        assert_eq!(pool.take(300, 0), None);
++        assert_eq!(pool.misses(), 1);
++    }
++
++    #[test]
++    fn a_trim_keeps_the_floor_of_every_class() {
++        let mut pool: Pool<u32> = Pool::new();
++        for i in 0..4 {
++            assert!(pool.give(i, 4096, 0, 1 << 20, 1).is_none());
++        }
++        for i in 4..6 {
++            assert!(pool.give(i, 8192, 0, 1 << 20, 1).is_none());
++        }
++        assert_eq!(pool.count(), 6);
++        pool.trim(0, 1);
++        assert_eq!(pool.count(), 2, "one of each class");
++        assert_eq!(pool.bytes(), 4096 + 8192);
++    }
++
++    #[test]
++    fn what_is_past_the_largest_class_is_never_kept() {
++        let mut pool: Pool<u32> = Pool::new();
++        assert_eq!(pool.give(1, CLASS_MOST + 1, 0, u64::MAX, 8), Some(1));
++        assert_eq!(pool.count(), 0);
++    }
++}
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index ce31fa9..6119713 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -2217,6 +2217,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
+ 
+ /// Releases cached scratch chunks when the system is short of memory.
+ fn trim_spare_chunks() {
++    // The buffer pools let go of what is past their warm floors too: the PC
++    // is short of memory, and they can make it again (`crate::churn`).
++    crate::churn::trim(8 << 20);
+     let freed: Vec<(Chunk, u64)> = {
+         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+         if spare.kept.is_empty() {
+@@ -2508,7 +2511,9 @@ enum Step {
+ struct Deferred {
+     /// Destination, source, bytes.
+     copies: Vec<Step>,
+-    uploads: Vec<ID3D12Resource>,
++    /// The list's own upload buffers: the resource, its bytes, its mapping
++    /// (given back to the pool at [`Drop`], `crate::churn`).
++    uploads: Vec<(ID3D12Resource, u64, usize)>,
+     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
+     upload_bytes: u64,
+     /// Host objects the list's commands name (pipelines, root signatures,
+@@ -2565,11 +2570,11 @@ impl Deferred {
+ 
+     /// Holds `buffer` (`size` bytes of upload memory) until the list is
+     /// reset.
+-    fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
++    fn hold_upload(&mut self, buffer: ID3D12Resource, data: *mut u8, size: u64) {
+         ALIVE[6].fetch_add(1, Ordering::Relaxed);
+         ALIVE[7].fetch_add(size, Ordering::Relaxed);
+         self.upload_bytes += size;
+-        self.uploads.push(buffer);
++        self.uploads.push((buffer, size, data as usize));
+     }
+ 
+     /// The steps recorded last write title memory: what was brought up to
+@@ -2585,6 +2590,28 @@ impl Drop for Deferred {
+     fn drop(&mut self) {
+         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
++        // The submission these were held for has run (`HostList::reset_recycled`),
++        // so the card reads them no more: back to the pools, which serve the
++        // next lists without a kernel allocation (`crate::churn`; off unless
++        // `VICTORY_UPLOAD_POOL`/`VICTORY_READBACK_POOL`).
++        for (buffer, size, data) in std::mem::take(&mut self.uploads) {
++            crate::churn::give_upload(buffer, data as *mut u8, size);
++        }
++        // (Given back whether or not the read-back pool is on: with it off
++        // they are let go here and counted, as the uploads are.)
++        for (buffer, _, _) in std::mem::take(&mut self.backs) {
++            // SAFETY: a live read-back resource of ours.
++            let size = unsafe { buffer.GetDesc().Width };
++            crate::churn::give_read_back(buffer, size);
++        }
++        // The texture read-backs' buffers too (one per texture the title read
++        // on the CPU: `crate::texback`).
++        for back in std::mem::take(&mut self.texture_backs) {
++            let buffer = back.into_buffer();
++            // SAFETY: a live read-back resource of ours.
++            let size = unsafe { buffer.GetDesc().Width };
++            crate::churn::give_read_back(buffer, size);
++        }
+     }
+ }
+ 
+@@ -4268,6 +4295,7 @@ fn read_backs_buffers(list: &HostList) {
+         // run; the title's destination holds every row (checked when the
+         // copy was recorded).
+         unsafe {
++            crate::churn::mapped();
+             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+                 let from = data.cast::<u8>().cast_const();
+                 for line in 0..*rows {
+@@ -4287,6 +4315,7 @@ fn read_backs_buffers(list: &HostList) {
+                     );
+                 }
+                 buffer.Unmap(0, None);
++                crate::churn::unmapped();
+             }
+         }
+     }
+@@ -7668,7 +7697,7 @@ impl HostList {
+         // With [`card_steps`] the card may be the one that fills it.
+         let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+         name(&buffer, || format!("list upload {size:#x}"));
+-        self.deferred().hold_upload(buffer.clone(), size);
++        self.deferred().hold_upload(buffer.clone(), data, size);
+         Some((buffer, data))
+     }
+ 
+@@ -7698,7 +7727,7 @@ impl HostList {
+         if len > SCRATCH_CHUNK {
+             let (buffer, data) = host.upload_buffer(len)?;
+             name(&buffer, || format!("list scratch {len:#x}"));
+-            self.deferred().hold_upload(buffer.clone(), len);
++            self.deferred().hold_upload(buffer.clone(), data, len);
+             return Some((buffer, 0, data));
+         }
+         // The chunk in use while `len` fits in what is left of it, else the
+@@ -9750,6 +9779,11 @@ impl Host {
+     /// A buffer of `size` bytes the card writes and we read (a read back),
+     /// in the state copies into it need.
+     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
++        // A buffer the pool kept (`crate::churn`; off unless `VICTORY_READBACK_POOL`).
++        if let Some(buffer) = crate::churn::take_read_back(size) {
++            return Some(buffer);
++        }
++        let started = std::time::Instant::now();
+         let heap = D3D12_HEAP_PROPERTIES {
+             Type: D3D12_HEAP_TYPE_READBACK,
+             ..Default::default()
+@@ -9780,7 +9814,10 @@ impl Host {
+             )
+         };
+         match made {
+-            Ok(()) => buffer,
++            Ok(()) => {
++                crate::churn::made(crate::churn::READ_BACK, size, started.elapsed().as_nanos() as u64);
++                buffer
++            }
+             Err(e) => {
+                 tracing::warn!(error = %e, size, "no read-back buffer");
+                 None
+@@ -9789,8 +9826,12 @@ impl Host {
+     }
+ 
+     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+-        MADE[0].fetch_add(1, Ordering::Relaxed);
+-        MADE[1].fetch_add(size, Ordering::Relaxed);
++        // A buffer the pool kept serves this ask without a kernel allocation
++        // and without a map (`crate::churn`; off unless `VICTORY_UPLOAD_POOL`).
++        if let Some((buffer, data)) = crate::churn::take_upload(size) {
++            return Some((buffer, data));
++        }
++        let started = std::time::Instant::now();
+         let heap = D3D12_HEAP_PROPERTIES {
+             Type: D3D12_HEAP_TYPE_UPLOAD,
+             ..Default::default()
+@@ -9834,7 +9875,13 @@ impl Host {
+             crate::book::made(b, || "an upload buffer".into());
+         }
+         match made {
+-            Ok(()) => Some((buffer?, data.cast())),
++            Ok(()) => {
++                crate::churn::made(crate::churn::UPLOAD, size, started.elapsed().as_nanos() as u64);
++                crate::churn::mapped();
++                MADE[0].fetch_add(1, Ordering::Relaxed);
++                MADE[1].fetch_add(size, Ordering::Relaxed);
++                Some((buffer?, data.cast()))
++            }
+             Err(e) => {
+                 crate::residency::allocation_error(&e);
+                 tracing::warn!(error = %e, size, "no upload buffer");
+@@ -10072,6 +10119,7 @@ impl Meter {
+             crate::shadow::exact_line(frames);
+             crate::descriptor::sync_line(frames);
+             late_line(frames);
++            crate::churn::log(frames);
+             crate::queue::behind_line(frames);
+             crate::draw::indirect_profile_line(frames);
+             card_clock_line(frames, ms);
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index b5d9b2b..b22abd4 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -17,6 +17,7 @@
+ 
+ #[cfg(windows)]
+ mod ambient;
++pub mod churn;
+ #[cfg(windows)]
+ mod lightprobe;
+ #[cfg(windows)]
+diff --git a/crates/victory-gpu/src/texback.rs b/crates/victory-gpu/src/texback.rs
+index 6bcd824..a822fb9 100644
+--- a/crates/victory-gpu/src/texback.rs
++++ b/crates/victory-gpu/src/texback.rs
+@@ -138,6 +138,12 @@ impl Back {
+     pub(crate) fn range(&self) -> (usize, usize) {
+         (self.ticket.at, self.ticket.end)
+     }
++
++    /// The read-back buffer on its own, for the pool once the list that
++    /// wrote it has run (`crate::churn`).
++    pub(crate) fn into_buffer(self) -> ID3D12Resource {
++        self.buffer
++    }
+ }
+ 
+ /// Records a host copy from a texture already in COPY_SOURCE.
+@@ -223,6 +229,7 @@ pub(crate) fn land(back: &Back) {
+         let mut data = std::ptr::null_mut();
+         // SAFETY: our read-back buffer, written by the list that has run.
+         unsafe {
++            crate::churn::mapped();
+             if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+                 return;
+             }
+@@ -239,11 +246,13 @@ pub(crate) fn land(back: &Back) {
+                 ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+                 // SAFETY: mapped above.
+                 unsafe { back.buffer.Unmap(0, None) };
++                crate::churn::unmapped();
+                 return;
+             }
+         }
+         // SAFETY: mapped above.
+         unsafe { back.buffer.Unmap(0, None) };
++        crate::churn::unmapped();
+         let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+         if !back.ticket.valid.load(Ordering::Acquire) {
+             let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index 4792031..27f458f 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -1245,6 +1245,7 @@ pub extern "system" fn XMemMapPhysicalPages(
+     n: usize,
+     pages: *const usize,
+ ) -> *mut c_void {
++    let started = std::time::Instant::now();
+     let base = address as usize;
+     // Read before any lock is taken: a fault in title memory may wait for
+     // the mapping call that holds them.
+@@ -1267,8 +1268,18 @@ pub extern "system" fn XMemMapPhysicalPages(
+     // until it is committed. A read of title memory in place must not fall
+     // into that gap (`victory_gpu::title_memory_remapping`).
+     let _changing = victory_gpu::title_memory_remapping();
++    // What is asked for is what the addresses show: no system call at all
++    // (`VICTORY_MAP_SKIP`; RAZDA4A-XEN's no-op remap skips, -84 % there).
++    // The title maps its pieces again and again, and a page mapped where it
++    // already shows costs an unmap, a split, a map and a commit, each with
++    // the process's one address-space lock queued behind our guards'.
++    if victory_gpu::churn::map_skip() && already_there(&physical, base, n, pages.as_deref()) {
++        victory_gpu::churn::xmem(n, true, started.elapsed().as_nanos() as u64);
++        return address;
++    }
+     unmap(&mut physical, base, n * PAGE);
+     let Some(pages) = pages else {
++        victory_gpu::churn::xmem(n, false, started.elapsed().as_nanos() as u64);
+         return address;
+     };
+     let slices: Vec<Option<Slice>> = {
+@@ -1296,9 +1307,30 @@ pub extern "system" fn XMemMapPhysicalPages(
+         }
+         i += run;
+     }
++    victory_gpu::churn::xmem(n, false, started.elapsed().as_nanos() as u64);
+     address
+ }
+ 
++/// Whether `[base, base + n * PAGE)` already shows what `pages` names: the
++/// same slices page for page, or nothing at all for an unmap (`pages`
++/// `None`). What [`XMemMapPhysicalPages`] skips (`VICTORY_MAP_SKIP`).
++fn already_there(physical: &Physical, base: usize, n: usize, pages: Option<&[usize]>) -> bool {
++    let table = page_table();
++    (0..n).all(|i| {
++        let have = physical.slice_at(base + i * PAGE);
++        match pages {
++            None => have.is_none(),
++            Some(pages) => {
++                let Some(&page) = pages.get(i) else { return false };
++                let Some(want) = table.pages.get(&page) else { return false };
++                have.is_some_and(|have| {
++                    have.index == want.index && std::sync::Arc::ptr_eq(&have.section, &want.section)
++                })
++            }
++        }
++    })
++}
++
+ /// One page at each address; null `pages`, or a page number 0, unmaps
+ /// (the title passes 0 for addresses to clear).
+ pub extern "system" fn XMemMapPhysicalPagesScatter(
+@@ -1309,15 +1341,21 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
+     if addresses.is_null() {
+         return 0;
+     }
++    let started = std::time::Instant::now();
+     lift_thread();
+-    if side_by_side() > 1 && n > 1 {
++    // Pages of a scatter are done in groups under one lock instead of one
++    // call of `XMemMapPhysicalPages` each (`VICTORY_MAP_SCATTER`; the wide
++    // thread pool would otherwise decide).
++    if (side_by_side() > 1 || victory_gpu::churn::map_scatter()) && n > 1 {
+         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
+         let wanted: Vec<(usize, usize)> = (0..n)
+             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+             .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
+             .collect();
+         if wanted.iter().all(|w| w.0 % PAGE == 0) {
+-            return scatter(&wanted).into();
++            let (ok, skipped) = scatter(&wanted);
++            victory_gpu::churn::xmem_scatter(n, skipped, started.elapsed().as_nanos() as u64);
++            return ok.into();
+         }
+     }
+     for i in 0..n {
+@@ -1411,8 +1449,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+ 
+ /// Maps (page number not 0) or unmaps each address; false if a page is not
+ /// the title's or the host refuses one.
+-fn scatter(wanted: &[(usize, usize)]) -> bool {
++fn scatter(wanted: &[(usize, usize)]) -> (bool, usize) {
+     let mut ok = true;
++    let mut skipped = 0;
+     let mut at = 0;
+     while at < wanted.len() {
+         let _busy = Busy::begin();
+@@ -1434,6 +1473,21 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
+                     tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
+                     ok = false;
+                 }
++                // The address already shows it (or shows nothing and nothing
++                // is asked for): no system call at all (`VICTORY_MAP_SKIP`).
++                if victory_gpu::churn::map_skip()
++                    && match (&slice, physical.slice_at(to)) {
++                        (None, None) => true,
++                        (Some(want), Some(have)) => {
++                            have.index == want.index && std::sync::Arc::ptr_eq(&have.section, &want.section)
++                        }
++                        _ => false,
++                    }
++                {
++                    skipped += 1;
++                    at += 1;
++                    continue;
++                }
+                 ops.push(Op::new(to, slice));
+                 at += 1;
+             }
+@@ -1444,7 +1498,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
+         let _changing = victory_gpu::title_memory_remapping();
+         ok &= change(&mut physical, ops);
+     }
+-    ok
++    (ok, skipped)
+ }
+ 
+ /// Pages changed under the locks at once.
+-- 
+2.56.0.windows.2
+
