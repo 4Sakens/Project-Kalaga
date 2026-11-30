@@ -1239,3 +1239,137 @@ after 14 minutes rather than held for the 150 booked.
 
 Handed over: the 206 MB of aliased copies and the 81 MB of twins to the pool
 (`memreport`/`texmem`), the empty blocks and the cap to `residency`.
+
+## A repeatable benchmark: a window in frames, an input tape, a quiet PC (2026-11-30)
+
+Every chat measured speed as the median of the last 25 frame-log lines with
+1,000+ draws in Chapter I (the boat). One unchanged build spans 5.6-8.5 fps
+between runs, so a gain under about 30 % (7.0 to 9.1) is inside what the build
+does by itself. This section is the account of where that spread comes from,
+and the benchmark that removes it: `VICTORY_BENCH` in the runtime,
+`VICTORY_INPUT_RECORD`/`REPLAY` in the input module, and `scripts/bench.py`.
+
+### The metric's own noise: each line is a one-second mean
+
+The frame line is made once a second from `Meter::frame`
+(`crates/victory-gpu/src/host.rs`): `since` and `frames` are reset every
+second, and the line printed every fifth second is `frames / elapsed` of the
+**last second only**, not of the five since the report before. At the boat
+that is about seven frames: at 7 fps one line is one sample of seven frames,
+and the median of 25 lines is the median of 25 such samples, spread over the
+scene's last two minutes. (Marvisak/VIctory #3847's review found the same
+thing in the same line: "each logged report covers only the last >=1 s window
+before it, not the 5 s since the previous report".)
+
+The line now ends with the whole period's own figure, so every existing
+reader gets a seven-times longer sample for free:
+
+```text
+7.2 fps, 138.4 ms/frame (...), 3712 draws/frame, ...; 5.0 s since the last report: 7.30 fps, 137.0 ms/frame
+```
+
+### The scene moves under the metric
+
+| Measured over 98 runs that reached the world | Result |
+|---|---|
+| fps, today's metric, between runs | 0.20-9.30 (median 6.25) |
+| one run's own 25 lines, spread | 0.10-9.40 fps (mean 2.33) |
+| draws/frame in one run's own 25 lines, spread | 17-23 % of the median (six boat runs, one preset) |
+| median draws/frame between those six runs | 3,867-3,932 (1.7 %) |
+| correlation of a run's draws with its fps | -0.38 |
+| correlation of a run's preparing with its fps | **-0.49** |
+
+So: the last 25 lines are the same *scene* (their medians agree to 1.7 %), but
+the individual lines are different frames of a scene that drifts - the boat
+moves, the title streams, and `VICTORY_KEYS` presses at wall-clock seconds, so
+a run 5 % slower slices the cutscenes at different frames.
+
+### The gap between runs is the host's preparing time, not the card
+
+Of the 98 runs, 48 measured 3,800-4,000 draws/frame - one scene:
+
+| | lowest | highest | spread |
+|---|---|---|---|
+| fps (today's metric) | 4.6 | 9.3 | 4.7 |
+| frame time | 217.4 ms | 107.5 ms | 109.9 ms |
+| preparing (copies + texture refreshes) | 155.0 ms | 42.6 ms | **112.4 ms** |
+
+The preparing spread is the frame-time spread: what differs between two runs
+of one build on this scene is how long the *host* spends preparing
+submissions (title-memory copies and texture refreshes, both CPU-side; other
+processes and page state move them), not what the card draws. A benchmark
+that does not hold that still measures the PC's other work.
+
+### What the runtime does now
+
+- **`VICTORY_BENCH=<warm>,<window>`** - frames, not seconds. The world is
+  reached at the first presented frame with 1,000+ draws; `warm` frames after
+  it are warm-up; the next `window` are measured, however fast they run. At
+  the end one line carries exactly those frames and the process exits
+  (`VICTORY_BENCH_EXIT=0` keeps it running):
+
+  ```text
+  bench: 900 frames in 121.44 s, 7.41 fps, 135.0 ms/frame, 3912 draws/frame, 108.2 ms preparing, 93% card busy, 600 frames of warm-up
+  ```
+
+  `VICTORY_BENCH` alone means 600,900. The line's fps is frames over the
+  window's own wall time; preparing and card busy are accumulated per frame
+  from the same counters the frame line prints.
+- **`VICTORY_INPUT_RECORD=<file>`** writes, per presented frame, the pad, key
+  and mouse state the title sees, whenever it changes, from the frame the
+  world is reached at (`# world <frame>` in the file).
+- **`VICTORY_INPUT_REPLAY=<file>`** returns those states **by frame**, rebased
+  on the frame *this* run reached the world at. Before the world it passes
+  the host's input through, so `VICTORY_KEYS` still gets through the account
+  picker; after it, frame `world + k` always gets the recording's frame
+  `world + k`. The load's duration and the frame rate no longer decide what
+  the scene does. A tape that cannot be read refuses the run (exit 2) rather
+  than measuring with live input.
+- **`scripts/bench.py`** holds the game slot once for a whole booking, runs
+  one throwaway warm-up launch (the first launch after a build translates
+  shaders), interleaves A B B A so drift hits both arms equally, refuses to
+  start while another `victory.exe`/`cargo.exe`/`rustc.exe` runs (and marks a
+  run void if one appears during it), and prints per-run fps, card busy %,
+  preparing ms, each arm's spread, and whether the difference beats the
+  spread.
+
+### The method every chat uses
+
+```bash
+# once per scene and build: a tape (Chapter I, the boat)
+python scripts/bench.py record --config logs/rdna-config.bench.toml --out logs/bench-input.txt
+# how repeatable is one build (the proof below)
+python scripts/bench.py same --config logs/rdna-config.bench.toml \
+    --input logs/bench-input.txt --runs 5
+# is a change real: A and B, interleaved, one booking
+python scripts/bench.py ab --a logs/rdna-config.base.toml \
+    --b logs/rdna-config.patch.toml --input logs/bench-input.txt --runs 4
+```
+
+Rules that keep runs comparable: one diag build per booking (the bench line
+and `VICTORY_KEYS` are diagnostics-only); the same data copy
+(`logs/pc-data-bench`, never `logs/pc-data`); the same preset; the first
+launch of a booking is not measured; a run is void if its bench line is
+missing, its draws are under 1,000, or another victory/cargo/rustc ran during
+it. Book the slot once for the whole booking, not once per run.
+
+### Measured: the same build five times
+
+**Owed, not run in this session.** The booking that answers it is one
+`python scripts/bench.py same --config logs/rdna-config.bench.toml --input
+logs/bench-input.txt --runs 5 --record --name bench`: the record run, a
+warm-up launch, then five measured runs, all inside one game-slot booking.
+
+It was not started here: at 2026-11-30 21:00 the slot was held by another
+chat's booking and five more were queued behind it, the last expected around
+02:20 the next morning, so the five runs could not begin in this session. The
+booking is in the queue as `bench` (its output goes to `logs/bench-run.log`)
+and prints the five runs and their spread when its turn comes.
+
+What they must beat is the old metric's own noise on this scene: one run's own
+25 lines span 0.10-9.40 fps (mean 2.33 over 98 runs), and six runs of one
+preset at the boat spanned 5.60-7.10 fps. The new figure is the range of the
+five `bench:` lines' fps - five fixed windows of the same 900 frames of the
+same scene - and the spread is only "shrunk" if that range is small against
+those numbers; the per-run card busy % and preparing ms say whether a run
+that is still off had another process or a cold cache behind it.

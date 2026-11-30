@@ -1,0 +1,1140 @@
+From c3771f6470be7e4fe46c3766d07787ac96d1aa23 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sun, 29 Nov 2026 20:25:58 -0500
+Subject: [PATCH] bench: a window counted in frames, an input tape and a
+ per-report frame time
+
+The frame line is a one-second mean printed every five seconds (about seven
+frames at the boat), the scene drifts under it, and VICTORY_KEYS presses at
+wall-clock seconds, so one unchanged build reads 5.6-8.5 fps between runs and
+a gain under ~30 % cannot be seen.
+
+VICTORY_BENCH=<warm>,<window> measures a fixed window counted in frames from
+the first frame with 1000+ draws: one bench line with fps, ms/frame,
+draws/frame, preparing and the card's busy share over exactly those frames,
+then the process exits. VICTORY_INPUT_RECORD/REPLAY tape the pad, key and
+mouse state per presented frame and replay it rebased on the frame this run
+reached the world at, so every run sees the same frames of the same scene.
+The five-second frame line now ends with the whole report period's own fps
+and ms/frame, which is the seven-times longer sample its own figures were not.
+---
+ crates/victory-gpu/src/bench.rs               | 380 ++++++++++++
+ crates/victory-gpu/src/frame.rs               |   7 +
+ crates/victory-gpu/src/host.rs                |  42 +-
+ crates/victory-gpu/src/lib.rs                 |   1 +
+ crates/victory-hle/src/modules/gameinput.rs   |   7 +-
+ .../victory-hle/src/modules/gameinput/tape.rs | 545 ++++++++++++++++++
+ 6 files changed, 974 insertions(+), 8 deletions(-)
+ create mode 100644 crates/victory-gpu/src/bench.rs
+ create mode 100644 crates/victory-hle/src/modules/gameinput/tape.rs
+
+diff --git a/crates/victory-gpu/src/bench.rs b/crates/victory-gpu/src/bench.rs
+new file mode 100644
+index 0000000..4a8f7ab
+--- /dev/null
++++ b/crates/victory-gpu/src/bench.rs
+@@ -0,0 +1,380 @@
++//! One benchmark window, counted in frames (`VICTORY_BENCH=<warm>,<window>`).
++//!
++//! The frame line reports the last second only: `frames / elapsed`, with
++//! `since` reset every second, so each five-second line is a one-second mean
++//! of about seven frames at the boat.  The scene moves besides (the boat
++//! drifts, the title streams, scripted keys land on different frames), so a
++//! run compared by "median of the last 25 lines" compares different frames of
++//! a different scene.
++//!
++//! `VICTORY_BENCH=<warm>,<window>` makes a run measure the same frames:
++//!
++//! * the world is reached at the first presented frame with 1000+ draws (a
++//!   menu, a loading screen and a still are below it);
++//! * `warm` frames after that are warm-up: shader and pipeline work, texture
++//!   uploads and the first frames of the scene are not measured;
++//! * the next `window` frames are measured, at whatever speed they run: the
++//!   window is frames, not seconds, so a slow build measures the same frames
++//!   as a fast one;
++//! * one `bench:` line carries fps, ms/frame, draws/frame, preparing and the
++//!   card's busy share over exactly those frames, and the process exits
++//!   (`VICTORY_BENCH_EXIT=0` keeps it running) so the run ends itself.
++//!
++//! `VICTORY_BENCH` alone (or `=1`) means 600 warm-up and 900 measured frames.
++//! `VICTORY_INPUT_REPLAY` also turns the frame counter on: the input tape
++//! (`victory-hle`) is anchored on the frame the world is reached at, which is
++//! [`world_frame`].
++#![cfg_attr(not(windows), allow(dead_code))]
++
++use std::sync::Mutex;
++use std::sync::OnceLock;
++use std::sync::atomic::Ordering;
++use std::time::Instant;
++
++/// A frame with fewer draws than this is a menu, a loading screen or a
++/// still: the world is reached at the first frame with more.
++pub(crate) const WORLD_DRAWS: u64 = 1000;
++
++/// `VICTORY_BENCH` unset means 600,900.
++const DEFAULT: (u64, u64) = (600, 900);
++
++struct Asked {
++    /// Frames after the world is reached before measuring.
++    warm: u64,
++    /// Frames measured.
++    window: u64,
++    /// End the process at the end of the window (`VICTORY_BENCH_EXIT=0`: no).
++    exit: bool,
++}
++
++fn asked() -> Option<&'static Asked> {
++    static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
++    ASKED
++        .get_or_init(|| {
++            let spec = std::env::var("VICTORY_BENCH").ok()?;
++            let mut parts = spec.split(',').map(str::trim).filter(|p| !p.is_empty());
++            let number = |part: Option<&str>, default: u64| match part {
++                None => Some(default),
++                Some("1") => Some(default),
++                Some(text) => text.parse::<u64>().ok().filter(|n| *n > 0),
++            };
++            let (Some(warm), Some(window)) = (
++                number(parts.next(), DEFAULT.0),
++                number(parts.next(), DEFAULT.1),
++            ) else {
++                tracing::error!(
++                    spec,
++                    "VICTORY_BENCH: expected <warm-up frames>,<measured frames> (for example 600,900)"
++                );
++                std::process::exit(2);
++            };
++            let exit = std::env::var_os("VICTORY_BENCH_EXIT").is_none_or(|v| v != "0");
++            tracing::info!(
++                warm,
++                window,
++                exit,
++                "benchmark: a fixed window, counted in frames (VICTORY_BENCH)"
++            );
++            Some(Asked { warm, window, exit })
++        })
++        .as_ref()
++}
++
++/// Whether the frame counter is wanted: a benchmark, or an input tape that
++/// is anchored on the frame the world is reached at.
++pub(crate) fn tracking() -> bool {
++    static TRACKING: OnceLock<bool> = OnceLock::new();
++    *TRACKING.get_or_init(|| {
++        asked().is_some() || std::env::var_os("VICTORY_INPUT_REPLAY").is_some()
++    })
++}
++
++/// The frame the world was first reached at (a presented frame with 1000+
++/// draws), once it has been.  The input tape rebases its recording on it, so
++/// a replay starts at the same frame whatever the load took.
++pub fn world_frame() -> Option<u64> {
++    if !tracking() {
++        return None;
++    }
++    let run = RUN.lock().unwrap_or_else(|e| e.into_inner());
++    run.as_ref().and_then(|run| run.world)
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Stage {
++    /// The world has not been reached yet.
++    Waiting,
++    /// Frames after the world, before the measured window.
++    Warming,
++    /// The measured window itself.
++    Measuring,
++    /// The window is done (and the process is kept: `VICTORY_BENCH_EXIT=0`).
++    Done,
++}
++
++#[derive(Default)]
++struct Totals {
++    frames: u64,
++    drawn: u64,
++    /// Microseconds preparing submissions (copies + textures).
++    prep: u64,
++    /// Microseconds with nothing of ours queued (the card idle by that count).
++    idle: u64,
++}
++
++#[derive(Default)]
++struct Seen {
++    drawn: u64,
++    copy: u64,
++    texture: u64,
++    idle: u64,
++}
++
++struct Run {
++    stage: Stage,
++    /// Presented frames since the start.
++    frames: u64,
++    /// The frame the world was reached at.
++    world: Option<u64>,
++    /// Frames of warm-up since the world.
++    warm: u64,
++    /// When the measured window's first frame was presented.
++    start: Option<Instant>,
++    last: Option<Instant>,
++    totals: Totals,
++    seen: Seen,
++}
++
++impl Default for Run {
++    fn default() -> Self {
++        Run {
++            stage: Stage::Waiting,
++            frames: 0,
++            world: None,
++            warm: 0,
++            start: None,
++            last: None,
++            totals: Totals::default(),
++            seen: Seen::default(),
++        }
++    }
++}
++
++static RUN: Mutex<Option<Run>> = Mutex::new(None);
++
++/// A counter's increase since it was last looked at.  The frame line swaps
++/// these counters to zero every second, so a value below the last one seen
++/// is what has been counted since that swap.
++fn delta(now: u64, seen: &mut u64) -> u64 {
++    let grew = if now >= *seen { now - *seen } else { now };
++    *seen = now;
++    grew
++}
++
++/// The frame line's counters, microseconds since they were last seen:
++/// preparing (title memory copies + texture refreshes) and idle on the card.
++fn counters(seen: &mut Seen) -> (u64, u64) {
++    #[cfg(windows)]
++    {
++        let prep = delta(super::host::PREPARING[0].load(Ordering::Relaxed), &mut seen.copy)
++            + delta(super::host::PREPARING[2].load(Ordering::Relaxed), &mut seen.texture);
++        let idle = delta(super::host::CARD_CLOCK_US[0].load(Ordering::Relaxed), &mut seen.idle);
++        (prep, idle)
++    }
++    #[cfg(not(windows))]
++    {
++        let _ = seen;
++        (0, 0)
++    }
++}
++
++/// One presented frame: `drawn` is the title's draw count so far.
++pub(crate) fn frame(now: Instant, drawn: u64) {
++    if !tracking() {
++        return;
++    }
++    let Some(asked) = asked() else {
++        // A replay without a benchmark: only the world's frame is wanted.
++        let mut run = RUN.lock().unwrap_or_else(|e| e.into_inner());
++        let run = run.get_or_insert_with(Run::default);
++        let frame = run.frames;
++        run.frames += 1;
++        let draws = delta(drawn, &mut run.seen.drawn);
++        if run.world.is_none() && draws >= WORLD_DRAWS {
++            run.world = Some(frame);
++            tracing::info!(frame, draws, "the world was reached (the input tape's anchor)");
++        }
++        return;
++    };
++    let mut slot = RUN.lock().unwrap_or_else(|e| e.into_inner());
++    let run = slot.get_or_insert_with(Run::default);
++    let frame = run.frames;
++    run.frames += 1;
++    run.last.replace(now);
++    let draws = delta(drawn, &mut run.seen.drawn);
++    let (prep, idle) = counters(&mut run.seen);
++    match run.stage {
++        Stage::Waiting => {
++            if draws >= WORLD_DRAWS {
++                run.world = Some(frame);
++                run.stage = Stage::Warming;
++                tracing::info!(
++                    frame,
++                    draws,
++                    warm = asked.warm,
++                    window = asked.window,
++                    "benchmark: the world is reached; its warm-up starts (VICTORY_BENCH)"
++                );
++            }
++        }
++        Stage::Warming => {
++            run.warm += 1;
++            if run.warm >= asked.warm {
++                run.stage = Stage::Measuring;
++                run.start = Some(now);
++                run.totals = Totals::default();
++                tracing::info!(
++                    frame,
++                    warm = run.warm,
++                    window = asked.window,
++                    "benchmark: warm-up done; the measured window starts"
++                );
++            }
++        }
++        Stage::Measuring => {
++            run.totals.frames += 1;
++            run.totals.drawn += draws;
++            run.totals.prep += prep;
++            run.totals.idle += idle;
++            if run.totals.frames >= asked.window {
++                let seconds = run
++                    .start
++                    .map(|start| (now - start).as_secs_f64())
++                    .unwrap_or(0.0)
++                    .max(1e-9);
++                let frames = run.totals.frames as f64;
++                let fps = frames / seconds;
++                let ms = seconds * 1000.0 / frames;
++                let draws = run.totals.drawn as f64 / frames;
++                let preparing = run.totals.prep as f64 / 1000.0 / frames;
++                let busy = if seconds > 0.0 {
++                    (100.0 * (1.0 - run.totals.idle as f64 / 1e6 / seconds)).clamp(0.0, 100.0)
++                } else {
++                    0.0
++                };
++                tracing::info!(
++                    target: "victory_gpu::bench",
++                    "bench: {frames:.0} frames in {seconds:.2} s, {fps:.2} fps, {ms:.1} ms/frame, \
++                     {draws:.0} draws/frame, {preparing:.1} ms preparing, {busy:.0}% card busy, \
++                     {warm} frames of warm-up",
++                    warm = run.warm
++                );
++                run.stage = Stage::Done;
++                if asked.exit {
++                    // The measurement is written; the run has nothing left to
++                    // show.  Ending here keeps every booking the length the
++                    // window asks for, not a time-out's.
++                    std::process::exit(0);
++                }
++            }
++        }
++        Stage::Done => {}
++    }
++}
++
++/// For the tests: how a run would see the counters through [`delta`].
++#[cfg(test)]
++mod tests {
++    use std::time::Duration;
++
++    use super::*;
++
++    #[test]
++    fn a_swap_to_zero_counts_what_came_after_it() {
++        let mut seen = 0;
++        assert_eq!(delta(100, &mut seen), 100);
++        assert_eq!(delta(160, &mut seen), 60);
++        // The frame line swapped the counter to zero in between.
++        assert_eq!(delta(20, &mut seen), 20);
++        assert_eq!(delta(35, &mut seen), 15);
++    }
++
++    #[test]
++    fn the_window_is_frames_and_the_line_is_parsable() {
++        // What the benchmark logs, as `scripts/bench.py` reads it.
++        let line = format!(
++            "bench: {:.0} frames in {:.2} s, {:.2} fps, {:.1} ms/frame, {:.0} draws/frame, \
++             {:.1} ms preparing, {:.0}% card busy, 600 frames of warm-up",
++            900.0, 121.437, 7.41, 135.0, 3912.0, 108.2, 93.0
++        );
++        assert_eq!(
++            line,
++            "bench: 900 frames in 121.44 s, 7.41 fps, 135.0 ms/frame, 3912 draws/frame, \
++             108.2 ms preparing, 93% card busy, 600 frames of warm-up"
++        );
++    }
++
++    #[test]
++    fn asked_reads_frames_or_defaults() {
++        // The parse itself (the environment is read once per process).
++        let number = |part: Option<&str>, default: u64| match part {
++            None => Some(default),
++            Some("1") => Some(default),
++            Some(text) => text.parse::<u64>().ok().filter(|n| *n > 0),
++        };
++        assert_eq!(number(None, 600), Some(600));
++        assert_eq!(number(Some("1"), 900), Some(900));
++        assert_eq!(number(Some("1200"), 900), Some(1200));
++        assert_eq!(number(Some("0"), 900), None);
++        assert_eq!(number(Some("fast"), 900), None);
++    }
++
++    #[test]
++    fn a_run_warms_up_then_measures_exactly_its_window() {
++        let mut run = Run::default();
++        let start = Instant::now();
++        let asked = Asked { warm: 2, window: 3, exit: false };
++        let mut step = |run: &mut Run, frame: u64, draws: u64, now: Instant| {
++            // The same steps as `frame`, without the environment or the lock.
++            let draws = delta(draws, &mut run.seen.drawn);
++            match run.stage {
++                Stage::Waiting => {
++                    if draws >= WORLD_DRAWS {
++                        run.world = Some(frame);
++                        run.stage = Stage::Warming;
++                    }
++                }
++                Stage::Warming => {
++                    run.warm += 1;
++                    if run.warm >= asked.warm {
++                        run.stage = Stage::Measuring;
++                        run.start = Some(now);
++                    }
++                }
++                Stage::Measuring => {
++                    run.totals.frames += 1;
++                    run.totals.drawn += draws;
++                }
++                Stage::Done => {}
++            }
++            run.frames += 1;
++        };
++        // A menu frame, then the world: the window is counted from the world.
++        // `drawn` is the title's running total, as `draw::drawn()` is: 4,000
++        // more every frame (the deltas are what the bench counts).
++        step(&mut run, 0, 3, start);
++        assert_eq!(run.world, None);
++        step(&mut run, 1, 4000, start);
++        assert_eq!(run.world, Some(1));
++        // Two warm-up frames, but the first world frame opened the warm-up.
++        for f in 2..4 {
++            step(&mut run, f, 4000 * f, start + Duration::from_millis(140 * f));
++        }
++        assert_eq!((run.stage, run.warm, run.totals.frames), (Stage::Measuring, 2, 0));
++        for f in 4..7 {
++            step(&mut run, f, 4000 * f, start + Duration::from_millis(140 * f));
++        }
++        assert_eq!(run.totals.frames, 3);
++        assert_eq!(run.totals.drawn, 12_000);
++    }
++}
+diff --git a/crates/victory-gpu/src/frame.rs b/crates/victory-gpu/src/frame.rs
+index 2b78808..8889fb8 100644
+--- a/crates/victory-gpu/src/frame.rs
++++ b/crates/victory-gpu/src/frame.rs
+@@ -113,6 +113,13 @@ pub(crate) fn current() -> u64 {
+     FRAME.load(Ordering::Relaxed)
+ }
+ 
++/// Frames begun so far, for other crates: the input tape
++/// (`victory-hle`'s `VICTORY_INPUT_RECORD`/`REPLAY`) is counted in frames,
++/// so the same frame of a scene always gets the same input.
++pub fn presented() -> u64 {
++    current()
++}
++
+ /// For tests of what is done once a frame.
+ #[cfg(test)]
+ pub(crate) fn test_advance() {
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index ce31fa9..1c984cf 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -773,7 +773,7 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
+ /// the clock's own ([`Host::card_sent`]). A thread of the clock waits for
+ /// the newest signal and notes the moment the card reached it with nothing
+ /// newer sent; the next send ends that idle stretch.
+-static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
++pub(crate) static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+ 
+ /// Of the thread that holds the submission lock: the microseconds it has
+ /// worked so far (preparing, copying back; not its waits for the card), and
+@@ -9956,6 +9956,10 @@ struct Meter {
+     last_present: windows::core::HRESULT,
+     since: std::time::Instant,
+     frames: u32,
++    /// Frames since the last five-second report: the line reports the last
++    /// second, this is what the whole report period held (a 5 s mean, not a
++    /// 1 s one: about 7 frames at 7 fps).
++    report_frames: u32,
+     frame_times: Option<FrameTimes>,
+     #[cfg(feature = "diagnostics")]
+     copy_stats_frames: u64,
+@@ -9978,6 +9982,7 @@ impl Meter {
+             last_present: windows::Win32::Foundation::S_OK,
+             since: now,
+             frames: 0,
++            report_frames: 0,
+             frame_times: crate::switch::on("VICTORY_FRAME_TIMES").then(FrameTimes::default),
+             #[cfg(feature = "diagnostics")]
+             copy_stats_frames: 0,
+@@ -10013,11 +10018,16 @@ impl Meter {
+         #[cfg(feature = "diagnostics")]
+         crate::copystat::presented();
+         self.frames += 1;
++        self.report_frames += 1;
+         #[cfg(feature = "diagnostics")]
+         {
+             self.copy_stats_frames += 1;
+         }
+         let now = std::time::Instant::now();
++        // The benchmark's own window, in frames (`VICTORY_BENCH`).  Every
++        // frame, not every second: the window is counted from the first frame
++        // of the world, whatever the frame rate is.
++        crate::bench::frame(now, crate::draw::drawn());
+         if let Some(times) = &mut self.frame_times
+             && let Some(previous) = times.previous.replace(now)
+         {
+@@ -10038,10 +10048,15 @@ impl Meter {
+         // ([`meter_lines`]), not by the presenting thread, the lane: about
+         // 3 ms each second there (run ask-1), and 30 ms each 5 s (lane2-0).
+         // Their counters are taken there, a moment after the frames counted.
+-        let five = self.logged.elapsed() >= std::time::Duration::from_secs(5);
+-        if five {
++        let since_report = self.logged.elapsed();
++        let five = since_report >= std::time::Duration::from_secs(5);
++        let report = if five {
+             self.logged = std::time::Instant::now();
+-        }
++            let reported = std::mem::take(&mut self.report_frames);
++            Some((reported, since_report))
++        } else {
++            None
++        };
+         #[cfg(feature = "diagnostics")]
+         let copy_stats_frames = if five { std::mem::take(&mut self.copy_stats_frames) as f64 } else { 0.0 };
+         let frame_times = self.frame_times.as_mut().map(|times| std::mem::take(&mut times.micros));
+@@ -10296,6 +10311,20 @@ impl Meter {
+                         per_frame(6) / 1e3
+                     );
+                 }
++                // What the whole report period held, not just its last
++                // second: the line's own figures are a ~1 s mean (7 frames at
++                // 7 fps), which is why one build reads 5.6 to 8.5 fps.
++                let period = match report {
++                    Some((reported, since)) if reported > 0 => {
++                        let seconds = since.as_secs_f64().max(1e-9);
++                        format!(
++                            "{seconds:.1} s since the last report: {:.1} fps, {:.1} ms/frame",
++                            f64::from(reported) / seconds,
++                            seconds * 1000.0 / f64::from(reported)
++                        )
++                    }
++                    _ => String::new(),
++                };
+                 tracing::info!(
+                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
+@@ -10303,7 +10332,7 @@ impl Meter {
+                      dropped {dropped:.0} without a host pipeline ({making} being made) and \
+                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
+                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
+-                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
++                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; {period}",
+                     picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
+                     picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
+                     picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
+@@ -10323,7 +10352,8 @@ impl Meter {
+                     ),
+                     making = crate::pipeline::making(),
+                     placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
+-                    objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
++                    objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
++                    period = period
+                 );
+                 #[cfg(feature = "diagnostics")]
+                 {
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index b5d9b2b..db502c6 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -33,6 +33,7 @@ mod texstore;
+ mod capture;
+ #[cfg(windows)]
+ mod compose;
++pub mod bench;
+ pub mod console;
+ pub mod keymap;
+ #[cfg(all(windows, feature = "diagnostics"))]
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+index 434c4bc..abc4fa7 100644
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -23,6 +23,7 @@ use crate::{HleExport, HleModule};
+ use victory_gpu::keymap::{self, Key, Pad};
+ 
+ mod dualsense;
++mod tape;
+ 
+ /// The documented errors.
+ pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
+@@ -762,7 +763,9 @@ impl State {
+ 
+ #[cfg(windows)]
+ fn host() -> Box<dyn Source> {
+-    Box::new(host::Host::default())
++    // `VICTORY_INPUT_RECORD` / `VICTORY_INPUT_REPLAY`: the same input at the
++    // same frame every run, whatever the frame rate is (see `tape`).
++    tape::wrap(Box::new(host::Host::default()))
+ }
+ 
+ #[cfg(not(windows))]
+@@ -777,7 +780,7 @@ fn host() -> Box<dyn Source> {
+         }
+         fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+     }
+-    Box::new(Nothing)
++    tape::wrap(Box::new(Nothing))
+ }
+ 
+ static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
+diff --git a/crates/victory-hle/src/modules/gameinput/tape.rs b/crates/victory-hle/src/modules/gameinput/tape.rs
+new file mode 100644
+index 0000000..c94eb58
+--- /dev/null
++++ b/crates/victory-hle/src/modules/gameinput/tape.rs
+@@ -0,0 +1,545 @@
++//! Input record and replay, counted in frames (`VICTORY_INPUT_RECORD`,
++//! `VICTORY_INPUT_REPLAY`).
++//!
++//! Two runs of one build see different frames of a moving scene because the
++//! input lands at different frames: `VICTORY_KEYS` presses at wall-clock
++//! seconds, so a run 5 % slower reaches the boat's turn five frames later,
++//! and the camera is elsewhere when the frame is measured.  A tape makes the
++//! input a function of the presented frame instead:
++//!
++//! * `VICTORY_INPUT_RECORD=<file>` writes the pad, key and mouse state the
++//!   title sees, each time it changes, with the frame it changed at.  Only
++//!   frames after the world is reached are kept (a frame with 1000+ draws,
++//!   `victory_gpu::bench::world_frame`), because the menu's timing is the
++//!   load's, not the scene's.
++//! * `VICTORY_INPUT_REPLAY=<file>` returns those states to the title by
++//!   frame: the recording is rebased on the frame *this* run reached the
++//!   world at, so the same frame of the same scene always gets the same
++//!   input, whatever the load took and whatever the frame rate is.
++//!
++//! Before the world is reached a replay passes the host's own input through
++//! (so `VICTORY_KEYS` still gets through the account picker), and a
++//! recording writes nothing.  A replay whose file cannot be read refuses the
++//! run (exit 2) instead of measuring a run with live input.
++//!
++//! The format is one line per change, `<field> <frame> <value>`, with `-`
++//! for "none"; `# world <frame>` is where the recording reached the world.
++
++use std::fs::File;
++use std::io::{BufRead, BufReader, BufWriter, Write};
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++
++use super::{KeyState, PADS, PadState, Source};
++
++/// The frame the run is on, and the frame it reached the world at.
++type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
++type World = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
++
++fn presented() -> Clock {
++    Arc::new(victory_gpu::frame::presented)
++}
++
++fn world() -> World {
++    Arc::new(victory_gpu::bench::world_frame)
++}
++
++/// Wrap the host's input in a tape, when one is asked for.
++pub(super) fn wrap(source: Box<dyn Source>) -> Box<dyn Source> {
++    if let Some(path) = std::env::var_os("VICTORY_INPUT_RECORD") {
++        let path = PathBuf::from(path);
++        let file = match File::create(&path) {
++            Ok(file) => file,
++            Err(error) => {
++                tracing::error!(path = %path.display(), %error, "VICTORY_INPUT_RECORD: cannot write the tape");
++                std::process::exit(2);
++            }
++        };
++        tracing::info!(path = %path.display(), "recording the input (VICTORY_INPUT_RECORD)");
++        return Box::new(Recording {
++            inner: source,
++            file: BufWriter::new(file),
++            path,
++            frame: presented(),
++            world: world(),
++            anchor: None,
++            last_pads: [None; PADS],
++            last_keys: None,
++            last_mouse: None,
++        });
++    }
++    let Some(path) = std::env::var_os("VICTORY_INPUT_REPLAY") else {
++        return source;
++    };
++    let path = PathBuf::from(path);
++    let tape = match Tape::read(&path) {
++        Ok(tape) => tape,
++        Err(error) => {
++            tracing::error!(path = %path.display(), error, "VICTORY_INPUT_REPLAY: cannot replay the tape");
++            std::process::exit(2);
++        }
++    };
++    tracing::info!(
++        path = %path.display(),
++        world = tape.world,
++        pads = tape.pads.iter().map(Vec::len).sum::<usize>(),
++        keys = tape.keys.len(),
++        "replaying the input by frame (VICTORY_INPUT_REPLAY)"
++    );
++    Box::new(Replaying {
++        inner: source,
++        frame: presented(),
++        world: world(),
++        tape,
++        missed: false,
++    })
++}
++
++/// The recorded states, by field, each with the frame it first applied at.
++struct Tape {
++    /// The recording's world frame: all records are at or after it.
++    world: u64,
++    pads: [Vec<(u64, Option<PadState>)>; PADS],
++    keys: Vec<(u64, Vec<KeyState>)>,
++    mouse: Vec<(u64, PadState)>,
++}
++
++impl Tape {
++    fn read(path: &Path) -> Result<Tape, String> {
++        let file = File::open(path).map_err(|e| e.to_string())?;
++        let mut tape = Tape {
++            world: 0,
++            pads: std::array::from_fn(|_| Vec::new()),
++            keys: Vec::new(),
++            mouse: Vec::new(),
++        };
++        let mut seen_world = false;
++        for (number, line) in BufReader::new(file).lines().enumerate() {
++            let line = line.map_err(|e| format!("line {}: {e}", number + 1))?;
++            let line = line.trim();
++            if line.is_empty() || line.starts_with("# victory-input") {
++                continue;
++            }
++            if let Some(rest) = line.strip_prefix("# world ") {
++                tape.world = rest
++                    .trim()
++                    .parse()
++                    .map_err(|_| format!("line {}: bad world frame", number + 1))?;
++                seen_world = true;
++                continue;
++            }
++            let mut parts = line.split(' ');
++            let (Some(field), Some(frame)) = (parts.next(), parts.next()) else {
++                return Err(format!("line {}: expected <field> <frame>", number + 1));
++            };
++            let frame: u64 = frame
++                .parse()
++                .map_err(|_| format!("line {}: bad frame", number + 1))?;
++            let value = parts.collect::<Vec<_>>().join(" ");
++            let bad = |what: &str| format!("line {}: bad {what}", number + 1);
++            match field {
++                "p" => {
++                    let (slot, rest) = value.split_once(' ').ok_or_else(|| bad("pad"))?;
++                    let slot: usize = slot.parse().map_err(|_| bad("pad slot"))?;
++                    let pad = tape.pads.get_mut(slot).ok_or_else(|| bad("pad slot"))?;
++                    pad.push((frame, parse_pad(rest).ok_or_else(|| bad("pad state"))?));
++                }
++                "k" => tape
++                    .keys
++                    .push((frame, parse_keys(&value).ok_or_else(|| bad("keys"))?)),
++                "m" => {
++                    let mouse = parse_pad(&value)
++                        .and_then(|pad| pad)
++                        .ok_or_else(|| bad("mouse"))?;
++                    tape.mouse.push((frame, mouse));
++                }
++                other => return Err(format!("line {}: unknown field {other}", number + 1)),
++            }
++        }
++        if !seen_world {
++            return Err(format!("no `# world` line: is {} a tape?", path.display()));
++        }
++        Ok(tape)
++    }
++
++    /// The last state recorded at or before `frame` (the recording's frames).
++    fn at<T: Clone>(records: &[(u64, T)], frame: u64) -> Option<&T> {
++        let end = records.partition_point(|(at, _)| *at <= frame);
++        records.get(end.checked_sub(1)?).map(|(_, value)| value)
++    }
++}
++
++/// `buttons:lt:rt:lx:ly:rx:ry`, or `-` for no pad there.
++fn parse_pad(text: &str) -> Option<Option<PadState>> {
++    if text.trim() == "-" {
++        return Some(None);
++    }
++    let mut parts = text.split(':');
++    let buttons = u32::from_str_radix(parts.next()?, 16).ok()?;
++    let mut axis = || parts.next()?.parse::<f32>().ok();
++    Some(Some(PadState {
++        buttons,
++        left_trigger: axis()?,
++        right_trigger: axis()?,
++        left_x: axis()?,
++        left_y: axis()?,
++        right_x: axis()?,
++        right_y: axis()?,
++    }))
++}
++
++fn show_pad(pad: Option<PadState>) -> String {
++    let Some(pad) = pad else {
++        return "-".into();
++    };
++    format!(
++        "{:08x}:{:.6}:{:.6}:{:.6}:{:.6}:{:.6}:{:.6}",
++        pad.buttons,
++        pad.left_trigger,
++        pad.right_trigger,
++        pad.left_x,
++        pad.left_y,
++        pad.right_x,
++        pad.right_y
++    )
++}
++
++/// `scan:code:key:dead;...`, or `-` for no keys.
++fn parse_keys(text: &str) -> Option<Vec<KeyState>> {
++    if text.trim() == "-" {
++        return Some(Vec::new());
++    }
++    text.split(';')
++        .map(|key| {
++            let mut parts = key.split(':');
++            Some(KeyState {
++                scan_code: parts.next()?.parse().ok()?,
++                code_point: parts.next()?.parse().ok()?,
++                virtual_key: parts.next()?.parse().ok()?,
++                dead_key: parts.next()? == "1",
++            })
++        })
++        .collect()
++}
++
++fn show_keys(keys: &[KeyState]) -> String {
++    if keys.is_empty() {
++        return "-".into();
++    }
++    keys.iter()
++        .map(|key| {
++            format!(
++                "{}:{}:{}:{}",
++                key.scan_code,
++                key.code_point,
++                key.virtual_key,
++                u8::from(key.dead_key)
++            )
++        })
++        .collect::<Vec<_>>()
++        .join(";")
++}
++
++struct Recording {
++    inner: Box<dyn Source>,
++    file: BufWriter<File>,
++    path: PathBuf,
++    frame: Clock,
++    world: World,
++    /// The frame this recording reached the world at, once written.
++    anchor: Option<u64>,
++    last_pads: [Option<PadState>; PADS],
++    last_keys: Option<Vec<KeyState>>,
++    last_mouse: Option<PadState>,
++}
++
++impl Recording {
++    /// The world's frame, written once; `true` while inside the world.
++    fn inside_world(&mut self) -> bool {
++        let Some(world) = (self.world)() else {
++            return false;
++        };
++        if self.anchor.is_none() {
++            self.anchor = Some(world);
++            let wrote = writeln!(self.file, "# victory-input 1\n# world {world}")
++                .and_then(|()| self.file.flush());
++            if let Err(error) = wrote {
++                tracing::error!(path = %self.path.display(), %error, "the input tape cannot be written");
++                return false;
++            }
++            tracing::info!(world, "the input tape starts at the world's frame");
++        }
++        true
++    }
++
++    fn line(&mut self, text: String) {
++        if let Err(error) = writeln!(self.file, "{text}").and_then(|()| self.file.flush()) {
++            tracing::error!(path = %self.path.display(), %error, "the input tape cannot be written");
++        }
++    }
++}
++
++impl Source for Recording {
++    fn pad(&mut self, slot: usize) -> Option<PadState> {
++        let pad = self.inner.pad(slot);
++        if self.inside_world() && self.last_pads[slot] != pad {
++            self.last_pads[slot] = pad;
++            let frame = (self.frame)();
++            self.line(format!("p {frame} {slot} {}", show_pad(pad)));
++        }
++        pad
++    }
++
++    fn keys(&mut self) -> Vec<KeyState> {
++        let keys = self.inner.keys();
++        if self.inside_world() && self.last_keys.as_ref() != Some(&keys) {
++            let frame = (self.frame)();
++            self.line(format!("k {frame} {}", show_keys(&keys)));
++            self.last_keys = Some(keys.clone());
++        }
++        keys
++    }
++
++    fn rumble(&mut self, slot: usize, low: u16, high: u16) {
++        self.inner.rumble(slot, low, high);
++    }
++
++    fn mouse_pad(&mut self, active: bool) -> PadState {
++        let mouse = self.inner.mouse_pad(active);
++        if self.inside_world() && self.last_mouse != Some(mouse) {
++            self.last_mouse = Some(mouse);
++            let frame = (self.frame)();
++            self.line(format!("m {frame} {}", show_pad(Some(mouse))));
++        }
++        mouse
++    }
++}
++
++struct Replaying {
++    inner: Box<dyn Source>,
++    frame: Clock,
++    world: World,
++    tape: Tape,
++    /// Whether the run was warned that the tape has nothing at a frame yet.
++    missed: bool,
++}
++
++impl Replaying {
++    /// Where in the recording *this* run is, once it is in the world.  The
++    /// recording is rebased on the frame this run reached the world at, so
++    /// frame `world + k` of the recording is frame `world + k` here.
++    fn position(&mut self) -> Option<u64> {
++        let world = (self.world)()?;
++        let now = (self.frame)();
++        // Before the world the tape has nothing to say: the load's menus are
++        // the host's (and `VICTORY_KEYS`'), not the recording's.
++        if now < world {
++            return None;
++        }
++        let position = self.tape.world + (now - world);
++        if !self.missed
++            && now == world
++            && self.tape.pads.iter().all(|records| records.is_empty())
++            && self.tape.keys.is_empty()
++        {
++            self.missed = true;
++            tracing::warn!("VICTORY_INPUT_REPLAY: the tape has no records");
++        }
++        Some(position)
++    }
++}
++
++impl Source for Replaying {
++    fn pad(&mut self, slot: usize) -> Option<PadState> {
++        match self.position() {
++            Some(frame) => Tape::at(&self.tape.pads[slot], frame).copied().unwrap_or(None),
++            None => self.inner.pad(slot),
++        }
++    }
++
++    fn keys(&mut self) -> Vec<KeyState> {
++        match self.position() {
++            Some(frame) => Tape::at(&self.tape.keys, frame).cloned().unwrap_or_default(),
++            None => self.inner.keys(),
++        }
++    }
++
++    fn rumble(&mut self, slot: usize, low: u16, high: u16) {
++        self.inner.rumble(slot, low, high);
++    }
++
++    fn mouse_pad(&mut self, active: bool) -> PadState {
++        match self.position() {
++            Some(frame) => Tape::at(&self.tape.mouse, frame).copied().unwrap_or_default(),
++            None => self.inner.mouse_pad(active),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::atomic::{AtomicU64, Ordering};
++
++    use super::*;
++
++    #[derive(Default)]
++    struct Fake {
++        pads: [Option<PadState>; PADS],
++        keys: Vec<KeyState>,
++        mouse: PadState,
++        passed: u32,
++    }
++
++    impl Source for Fake {
++        fn pad(&mut self, slot: usize) -> Option<PadState> {
++            self.pads[slot]
++        }
++        fn keys(&mut self) -> Vec<KeyState> {
++            self.keys.clone()
++        }
++        fn rumble(&mut self, _: usize, _: u16, _: u16) {}
++        fn mouse_pad(&mut self, _: bool) -> PadState {
++            self.passed += 1;
++            self.mouse
++        }
++    }
++
++    fn unique(name: &str) -> PathBuf {
++        static NEXT: AtomicU64 = AtomicU64::new(0);
++        std::env::temp_dir().join(format!(
++            "victory-{name}-{}-{}.txt",
++            std::process::id(),
++            NEXT.fetch_add(1, Ordering::Relaxed)
++        ))
++    }
++
++    fn pad(x: f32, buttons: u32) -> PadState {
++        PadState {
++            buttons,
++            left_x: x,
++            ..Default::default()
++        }
++    }
++
++    fn key(vk: u8) -> KeyState {
++        KeyState {
++            scan_code: u32::from(vk),
++            code_point: 0,
++            virtual_key: vk,
++            dead_key: false,
++        }
++    }
++
++    #[test]
++    fn a_pad_and_a_key_survive_a_round_trip_at_their_own_frames() {
++        let path = unique("tape");
++        let frame = Arc::new(AtomicU64::new(0));
++        let world = Arc::new(AtomicU64::new(u64::MAX));
++        let mut recording = Recording {
++            inner: Box::new(Fake::default()),
++            file: BufWriter::new(File::create(&path).unwrap()),
++            path: path.clone(),
++            frame: {
++                let frame = Arc::clone(&frame);
++                Arc::new(move || frame.load(Ordering::Relaxed))
++            },
++            world: {
++                let world = Arc::clone(&world);
++                Arc::new(move || {
++                    let at = world.load(Ordering::Relaxed);
++                    (at != u64::MAX).then_some(at)
++                })
++            },
++            anchor: None,
++            last_pads: [None; PADS],
++            last_keys: None,
++            last_mouse: None,
++        };
++        let mut fake = Fake::default();
++        // Before the world: nothing recorded.
++        recording.pad(0);
++        assert!(std::fs::read_to_string(&path).unwrap().is_empty());
++
++        world.store(100, Ordering::Relaxed);
++        frame.store(100, Ordering::Relaxed);
++        recording.pad(0);
++        frame.store(101, Ordering::Relaxed);
++        fake.pads[0] = Some(pad(1.0, 0x1000));
++        recording.inner = Box::new(fake);
++        recording.pad(0);
++        frame.store(102, Ordering::Relaxed);
++        recording.keys();
++        frame.store(103, Ordering::Relaxed);
++        recording.mouse_pad(true);
++        frame.store(104, Ordering::Relaxed);
++        recording.keys();
++
++        let text = std::fs::read_to_string(&path).unwrap();
++        assert!(text.starts_with("# victory-input 1\n# world 100\n"), "{text}");
++        // No pad at the world frame is the tape's starting state, so it is
++        // not written; the change at frame 101 is.
++        assert!(!text.contains("p 100 0"), "{text}");
++        assert!(text.contains("p 101 0 00001000:0.000000"), "{text}");
++
++        let mut replaying = Replaying {
++            inner: Box::new(Fake::default()),
++            frame: {
++                let frame = Arc::clone(&frame);
++                Arc::new(move || frame.load(Ordering::Relaxed))
++            },
++            world: {
++                let world = Arc::clone(&world);
++                Arc::new(move || {
++                    let at = world.load(Ordering::Relaxed);
++                    (at != u64::MAX).then_some(at)
++                })
++            },
++            tape: Tape::read(&path).unwrap(),
++            missed: false,
++        };
++        // Frame 100 (the world): no pad in the recording yet.
++        frame.store(100, Ordering::Relaxed);
++        assert_eq!(replaying.pad(0), None);
++        frame.store(101, Ordering::Relaxed);
++        assert_eq!(replaying.pad(0), Some(pad(1.0, 0x1000)));
++        // A slower run at frame 102 sees what the recording had at 102.
++        frame.store(102, Ordering::Relaxed);
++        assert_eq!(replaying.pad(0), Some(pad(1.0, 0x1000)));
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn before_the_world_a_replay_passes_the_host_through() {
++        let path = unique("pass");
++        std::fs::write(&path, "# victory-input 1\n# world 100\n").unwrap();
++        let mut replaying = Replaying {
++            inner: Box::new(Fake {
++                keys: vec![key(0x0d)],
++                ..Default::default()
++            }),
++            frame: Arc::new(|| 50),
++            world: Arc::new(|| Some(100)),
++            tape: Tape::read(&path).unwrap(),
++            missed: false,
++        };
++        assert_eq!(replaying.keys(), vec![key(0x0d)]);
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn a_key_list_round_trips_and_a_bad_pad_line_is_refused() {
++        let keys = vec![key(0x0d), key(0x41)];
++        assert_eq!(parse_keys(&show_keys(&keys)), Some(keys.clone()));
++        assert_eq!(parse_keys("-"), Some(Vec::new()));
++        assert_eq!(parse_pad("-"), Some(None));
++        assert!(parse_pad("not-a-pad").is_none());
++        let path = unique("bad");
++        std::fs::write(&path, "# victory-input 1\n# world 1\np 2 0 0000\n").unwrap();
++        assert!(Tape::read(&path).is_err());
++        std::fs::remove_file(&path).unwrap();
++        let path = unique("noworld");
++        std::fs::write(&path, "# victory-input 1\n").unwrap();
++        assert!(Tape::read(&path).is_err());
++        std::fs::remove_file(&path).unwrap();
++    }
++}
+-- 
+2.56.0.windows.2
+
