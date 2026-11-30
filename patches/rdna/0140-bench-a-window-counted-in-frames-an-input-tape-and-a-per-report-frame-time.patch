@@ -1,4 +1,4 @@
-From c3771f6470be7e4fe46c3766d07787ac96d1aa23 Mon Sep 17 00:00:00 2001
+From e866e4be2307b4037bedffb4191985a6c5bdcf74 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Sun, 29 Nov 2026 20:25:58 -0500
 Subject: [PATCH] bench: a window counted in frames, an input tape and a
@@ -18,22 +18,22 @@ reached the world at, so every run sees the same frames of the same scene.
 The five-second frame line now ends with the whole report period's own fps
 and ms/frame, which is the seven-times longer sample its own figures were not.
 ---
- crates/victory-gpu/src/bench.rs               | 380 ++++++++++++
+ crates/victory-gpu/src/bench.rs               | 387 +++++++++++++
  crates/victory-gpu/src/frame.rs               |   7 +
  crates/victory-gpu/src/host.rs                |  42 +-
  crates/victory-gpu/src/lib.rs                 |   1 +
  crates/victory-hle/src/modules/gameinput.rs   |   7 +-
  .../victory-hle/src/modules/gameinput/tape.rs | 545 ++++++++++++++++++
- 6 files changed, 974 insertions(+), 8 deletions(-)
+ 6 files changed, 981 insertions(+), 8 deletions(-)
  create mode 100644 crates/victory-gpu/src/bench.rs
  create mode 100644 crates/victory-hle/src/modules/gameinput/tape.rs
 
 diff --git a/crates/victory-gpu/src/bench.rs b/crates/victory-gpu/src/bench.rs
 new file mode 100644
-index 0000000..4a8f7ab
+index 0000000..0c1db18
 --- /dev/null
 +++ b/crates/victory-gpu/src/bench.rs
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,387 @@
 +//! One benchmark window, counted in frames (`VICTORY_BENCH=<warm>,<window>`).
 +//!
 +//! The frame line reports the last second only: `frames / elapsed`, with
@@ -125,9 +125,10 @@ index 0000000..4a8f7ab
 +    })
 +}
 +
-+/// The frame the world was first reached at (a presented frame with 1000+
-+/// draws), once it has been.  The input tape rebases its recording on it, so
-+/// a replay starts at the same frame whatever the load took.
++/// The title's frame (`frame::presented`) when the world was first reached -
++/// the first presented frame with 1000+ draws.  The input tape rebases its
++/// recording on it, so a replay starts at the same frame whatever the load
++/// took.
 +pub fn world_frame() -> Option<u64> {
 +    if !tracking() {
 +        return None;
@@ -237,8 +238,9 @@ index 0000000..4a8f7ab
 +        run.frames += 1;
 +        let draws = delta(drawn, &mut run.seen.drawn);
 +        if run.world.is_none() && draws >= WORLD_DRAWS {
-+            run.world = Some(frame);
-+            tracing::info!(frame, draws, "the world was reached (the input tape's anchor)");
++            let world = crate::frame::current();
++            run.world = Some(world);
++            tracing::info!(frame, world, draws, "the world was reached (the input tape's anchor)");
 +        }
 +        return;
 +    };
@@ -252,10 +254,15 @@ index 0000000..4a8f7ab
 +    match run.stage {
 +        Stage::Waiting => {
 +            if draws >= WORLD_DRAWS {
-+                run.world = Some(frame);
++                // The tape's clock, not the frames presented so far: an input
++                // record is stamped with `frame::presented()`, so the anchor
++                // it rebases on must be the same counter.
++                let world = crate::frame::current();
++                run.world = Some(world);
 +                run.stage = Stage::Warming;
 +                tracing::info!(
 +                    frame,
++                    world,
 +                    draws,
 +                    warm = asked.warm,
 +                    window = asked.window,
