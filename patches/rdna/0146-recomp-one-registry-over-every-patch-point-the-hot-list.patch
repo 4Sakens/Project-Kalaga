@@ -1,4 +1,4 @@
-From 75394bce7e410759c1c117911bcca42a40a7d122 Mon Sep 17 00:00:00 2001
+From 62e3a080c0a18da045faae2c5d6649ad261bd8ea Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Mon, 30 Nov 2026 17:00:57 -0500
 Subject: [PATCH] recomp: one registry over every patch point, the title's
@@ -14,15 +14,15 @@ Phase 1 adds the attribution meter: exact faults per instruction and function
 sites, written to a file every five seconds and once more at the end of a
 benchmark window. The meter counts only the measured window when VICTORY_BENCH
 asks for one, and starts off in such a run so the loading screens are never in
-the table: the first run proved why, with 80% of its faults in Bink Video's
-decoder while the loading screens played. A wait on another thread's open is
-that fault's cost, not this one's: the handler reports `held`, not
-`waited + held`.
+the table (`counting_at_start`, tested): the first run proved why, with 80% of
+its faults in Bink Video's decoder while the loading screens played. A wait on
+another thread's open is that fault's cost, not this one's: the handler
+reports `held`, not `waited + held`.
 ---
  apps/victory/src/run.rs                       |  21 +
  crates/victory-core/src/lib.rs                |   3 +
  crates/victory-core/src/recomp.rs             | 194 +++++++++
- crates/victory-gpu/src/bench.rs               |  43 +-
+ crates/victory-gpu/src/bench.rs               |  57 ++-
  crates/victory-gpu/src/draw.rs                |  10 +
  crates/victory-gpu/src/host.rs                |   3 +
  crates/victory-gpu/src/lib.rs                 |   4 +
@@ -39,13 +39,13 @@ that fault's cost, not this one's: the handler reports `held`, not
  crates/victory-loader/src/write_sites.rs      |  14 +
  crates/victory-pe/src/image.rs                |  87 ++++
  crates/victory-pe/src/lib.rs                  |   4 +-
- 20 files changed, 1323 insertions(+), 7 deletions(-)
+ 20 files changed, 1337 insertions(+), 7 deletions(-)
  create mode 100644 crates/victory-core/src/recomp.rs
  create mode 100644 crates/victory-gpu/src/sites.rs
  create mode 100644 crates/victory-loader/src/recomp/mod.rs
 
 diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
-index 0f76f5a..ca99b1a 100644
+index 0f76f5a4..ca99b1a3 100644
 --- a/apps/victory/src/run.rs
 +++ b/apps/victory/src/run.rs
 @@ -66,6 +66,10 @@ pub fn run(
@@ -91,7 +91,7 @@ index 0f76f5a..ca99b1a 100644
          println!("not executing (pass --execute to start the title)");
          return Ok(());
 diff --git a/crates/victory-core/src/lib.rs b/crates/victory-core/src/lib.rs
-index 2c5f771..7043aff 100644
+index 2c5f771b..7043aff4 100644
 --- a/crates/victory-core/src/lib.rs
 +++ b/crates/victory-core/src/lib.rs
 @@ -8,6 +8,9 @@
@@ -106,7 +106,7 @@ index 2c5f771..7043aff 100644
  
 diff --git a/crates/victory-core/src/recomp.rs b/crates/victory-core/src/recomp.rs
 new file mode 100644
-index 0000000..b63b639
+index 00000000..b63b6391
 --- /dev/null
 +++ b/crates/victory-core/src/recomp.rs
 @@ -0,0 +1,194 @@
@@ -305,7 +305,7 @@ index 0000000..b63b639
 +    }
 +}
 diff --git a/crates/victory-gpu/src/bench.rs b/crates/victory-gpu/src/bench.rs
-index 0c1db18..e394742 100644
+index 0c1db182..1d9939b1 100644
 --- a/crates/victory-gpu/src/bench.rs
 +++ b/crates/victory-gpu/src/bench.rs
 @@ -28,7 +28,7 @@
@@ -317,7 +317,7 @@ index 0c1db18..e394742 100644
  use std::time::Instant;
  
  /// A frame with fewer draws than this is a menu, a loading screen or a
-@@ -89,6 +89,33 @@ pub(crate) fn tracking() -> bool {
+@@ -89,6 +89,38 @@ pub(crate) fn tracking() -> bool {
      })
  }
  
@@ -327,17 +327,22 @@ index 0c1db18..e394742 100644
 +/// boat's.  Without a window, everything a run does is counted.
 +static COUNTING: AtomicBool = AtomicBool::new(true);
 +
++/// What [`COUNTING`] starts as: off when a benchmark was asked for (the
++/// frames before the first presented one are the loading screens), on for
++/// every other run (an ordinary run attributes its whole life).
++fn counting_at_start(benchmark: bool) -> bool {
++    !benchmark
++}
++
 +pub(crate) fn counting() -> bool {
-+    // Before the first presented frame nothing has set the flag: a run that
-+    // asked for a benchmark starts with counting off, so the loading screens
-+    // are not counted; a run without one counts everything.  Read the variable
-+    // itself, not `asked()`: this can run inside the guard's exception handler,
-+    // where the parse's log line would take the logger's lock.
++    // Before the first presented frame nothing has set the flag.  Read the
++    // variable itself, not `asked()`: this can run inside the guard's
++    // exception handler, where the parse's log line would take the logger's
++    // lock.
 +    static FIRST: OnceLock<()> = OnceLock::new();
 +    FIRST.get_or_init(|| {
-+        if std::env::var_os("VICTORY_BENCH").is_some() {
-+            COUNTING.store(false, Ordering::Relaxed);
-+        }
++        let start = counting_at_start(std::env::var_os("VICTORY_BENCH").is_some());
++        COUNTING.store(start, Ordering::Relaxed);
 +    });
 +    COUNTING.load(Ordering::Relaxed)
 +}
@@ -351,7 +356,7 @@ index 0c1db18..e394742 100644
  /// The title's frame (`frame::presented`) when the world was first reached -
  /// the first presented frame with 1000+ draws.  The input tape rebases its
  /// recording on it, so a replay starts at the same frame whatever the load
-@@ -196,6 +223,7 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
+@@ -196,6 +228,7 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
      }
      let Some(asked) = asked() else {
          // A replay without a benchmark: only the world's frame is wanted.
@@ -359,7 +364,7 @@ index 0c1db18..e394742 100644
          let mut run = RUN.lock().unwrap_or_else(|e| e.into_inner());
          let run = run.get_or_insert_with(Run::default);
          let frame = run.frames;
-@@ -281,12 +309,15 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
+@@ -281,12 +314,15 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
                      // The measurement is written; the run has nothing left to
                      // show.  Ending here keeps every booking the length the
                      // window asks for, not a time-out's.
@@ -375,7 +380,7 @@ index 0c1db18..e394742 100644
  }
  
  /// For the tests: how a run would see the counters through [`delta`].
-@@ -321,6 +352,14 @@ mod tests {
+@@ -321,6 +357,23 @@ mod tests {
          );
      }
  
@@ -387,10 +392,19 @@ index 0c1db18..e394742 100644
 +        assert!(!counted(Stage::Done));
 +    }
 +
++    #[test]
++    fn a_benchmark_starts_with_counting_off() {
++        // The loading screens come before the first presented frame, which is
++        // when `frame` first runs; the start value is what keeps a video
++        // decoder out of a benchmark's table.
++        assert!(!counting_at_start(true));
++        assert!(counting_at_start(false));
++    }
++
      #[test]
      fn asked_reads_frames_or_defaults() {
          // The parse itself (the environment is read once per process).
-@@ -371,6 +410,7 @@ mod tests {
+@@ -371,6 +424,7 @@ mod tests {
          // more every frame (the deltas are what the bench counts).
          step(&mut run, 0, 3, start);
          assert_eq!(run.world, None);
@@ -398,7 +412,7 @@ index 0c1db18..e394742 100644
          step(&mut run, 1, 4000, start);
          assert_eq!(run.world, Some(1));
          // Two warm-up frames, but the first world frame opened the warm-up.
-@@ -378,6 +418,7 @@ mod tests {
+@@ -378,6 +432,7 @@ mod tests {
              step(&mut run, f, 4000 * f, start + Duration::from_millis(140 * f));
          }
          assert_eq!((run.stage, run.warm, run.totals.frames), (Stage::Measuring, 2, 0));
@@ -407,7 +421,7 @@ index 0c1db18..e394742 100644
              step(&mut run, f, 4000 * f, start + Duration::from_millis(140 * f));
          }
 diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
-index 7b981b9..9f0843f 100644
+index 7b981b9b..9f0843f2 100644
 --- a/crates/victory-gpu/src/draw.rs
 +++ b/crates/victory-gpu/src/draw.rs
 @@ -1559,6 +1559,8 @@ impl State {
@@ -456,7 +470,7 @@ index 7b981b9..9f0843f 100644
          #[cfg(feature = "diagnostics")]
          if crate::pipeline::is_skipped(self.pipeline as This) {
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index 1c984cf..6a482dd 100644
+index 1c984cf4..6a482dd6 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
 @@ -10367,6 +10367,9 @@ impl Meter {
@@ -470,7 +484,7 @@ index 1c984cf..6a482dd 100644
                          tracing::info!(
                              "dropped {:.1}/frame without a host pipeline: {why}",
 diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
-index db502c6..70597ba 100644
+index db502c65..70597ba7 100644
 --- a/crates/victory-gpu/src/lib.rs
 +++ b/crates/victory-gpu/src/lib.rs
 @@ -40,6 +40,10 @@ pub mod keymap;
@@ -485,7 +499,7 @@ index db502c6..70597ba 100644
  mod cores;
  pub mod descriptor;
 diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
-index 33a24ff..ba0bc80 100644
+index 33a24ff2..ba0bc80a 100644
 --- a/crates/victory-gpu/src/list.rs
 +++ b/crates/victory-gpu/src/list.rs
 @@ -1926,12 +1926,14 @@ mod state {
@@ -520,7 +534,7 @@ index 33a24ff..ba0bc80 100644
      TOTALS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
      let Some((stride, args)) = crate::signature::layout(signature) else {
 diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
-index ac536b7..cccc21b 100644
+index ac536b72..cccc21b4 100644
 --- a/crates/victory-gpu/src/resource.rs
 +++ b/crates/victory-gpu/src/resource.rs
 @@ -3251,6 +3251,7 @@ pub(crate) extern "system" fn create_committed(
@@ -549,7 +563,7 @@ index ac536b7..cccc21b 100644
          unsafe { out.write(resource(this).data()) };
 diff --git a/crates/victory-gpu/src/sites.rs b/crates/victory-gpu/src/sites.rs
 new file mode 100644
-index 0000000..794171a
+index 00000000..794171a0
 --- /dev/null
 +++ b/crates/victory-gpu/src/sites.rs
 @@ -0,0 +1,372 @@
@@ -926,7 +940,7 @@ index 0000000..794171a
 +    }
 +}
 diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
-index 257b66a..230ead3 100644
+index 257b66ac..230ead39 100644
 --- a/crates/victory-gpu/src/watch.rs
 +++ b/crates/victory-gpu/src/watch.rs
 @@ -4131,6 +4131,11 @@ pub(crate) fn install() {
@@ -942,7 +956,7 @@ index 257b66a..230ead3 100644
                  return EXCEPTION_CONTINUE_EXECUTION;
              }
 diff --git a/crates/victory-loader/src/descriptor_sites.rs b/crates/victory-loader/src/descriptor_sites.rs
-index 083808e..642961a 100644
+index 083808e0..642961a2 100644
 --- a/crates/victory-loader/src/descriptor_sites.rs
 +++ b/crates/victory-loader/src/descriptor_sites.rs
 @@ -129,7 +129,7 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
@@ -1058,7 +1072,7 @@ index 083808e..642961a 100644
      out.push(done);
      out
 diff --git a/crates/victory-loader/src/engine.rs b/crates/victory-loader/src/engine.rs
-index 58d5949..cec53a3 100644
+index 58d59495..cec53a30 100644
 --- a/crates/victory-loader/src/engine.rs
 +++ b/crates/victory-loader/src/engine.rs
 @@ -346,6 +346,41 @@ pub const VEHICLE_LOD_BIAS: Site = Site {
@@ -1144,7 +1158,7 @@ index 58d5949..cec53a3 100644
              }
              Patched::Differs => {
 diff --git a/crates/victory-loader/src/frame_rate.rs b/crates/victory-loader/src/frame_rate.rs
-index f9baa3d..ef07579 100644
+index f9baa3d7..ef075798 100644
 --- a/crates/victory-loader/src/frame_rate.rs
 +++ b/crates/victory-loader/src/frame_rate.rs
 @@ -142,6 +142,32 @@ pub const SITES: [Site; 3] = [
@@ -1193,7 +1207,7 @@ index f9baa3d..ef07579 100644
                  Patched::Failed(why) => tracing::warn!(site = %offset, why, "frame rate: not patched"),
              }
 diff --git a/crates/victory-loader/src/lib.rs b/crates/victory-loader/src/lib.rs
-index 8efa786..f774b8e 100644
+index 8efa7868..f774b8ee 100644
 --- a/crates/victory-loader/src/lib.rs
 +++ b/crates/victory-loader/src/lib.rs
 @@ -31,6 +31,9 @@ pub mod engine;
@@ -1208,7 +1222,7 @@ index 8efa786..f774b8e 100644
  /// Byte-verified, all-or-nothing patches of the title image ([`engine`]).
 diff --git a/crates/victory-loader/src/recomp/mod.rs b/crates/victory-loader/src/recomp/mod.rs
 new file mode 100644
-index 0000000..894d4e6
+index 00000000..894d4e6d
 --- /dev/null
 +++ b/crates/victory-loader/src/recomp/mod.rs
 @@ -0,0 +1,363 @@
@@ -1576,7 +1590,7 @@ index 0000000..894d4e6
 +    }
 +}
 diff --git a/crates/victory-loader/src/resolution.rs b/crates/victory-loader/src/resolution.rs
-index 6c8e6b9..d5a18a2 100644
+index 6c8e6b9d..d5a18a23 100644
 --- a/crates/victory-loader/src/resolution.rs
 +++ b/crates/victory-loader/src/resolution.rs
 @@ -201,6 +201,54 @@ pub const PICKER_FRAME: Site = Site {
@@ -1647,7 +1661,7 @@ index 6c8e6b9..d5a18a2 100644
              Patched::Failed(why) => tracing::warn!(site = %offset, what = site.what, why, "resolution: not patched"),
          }
 diff --git a/crates/victory-loader/src/write_sites.rs b/crates/victory-loader/src/write_sites.rs
-index 7420a36..542b638 100644
+index 7420a36c..542b638b 100644
 --- a/crates/victory-loader/src/write_sites.rs
 +++ b/crates/victory-loader/src/write_sites.rs
 @@ -280,6 +280,17 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
@@ -1679,7 +1693,7 @@ index 7420a36..542b638 100644
  }
  
 diff --git a/crates/victory-pe/src/image.rs b/crates/victory-pe/src/image.rs
-index 600a0d7..38ce675 100644
+index 600a0d71..38ce6759 100644
 --- a/crates/victory-pe/src/image.rs
 +++ b/crates/victory-pe/src/image.rs
 @@ -30,6 +30,9 @@ pub struct ImageInfo {
@@ -1805,7 +1819,7 @@ index 600a0d7..38ce675 100644
      fn rva_to_file_offset_maps_entry_point() {
          let data = own_image();
 diff --git a/crates/victory-pe/src/lib.rs b/crates/victory-pe/src/lib.rs
-index 89cd915..2c5984d 100644
+index 89cd9155..2c5984d2 100644
 --- a/crates/victory-pe/src/lib.rs
 +++ b/crates/victory-pe/src/lib.rs
 @@ -10,8 +10,8 @@ pub mod implib;
