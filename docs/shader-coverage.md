@@ -274,6 +274,122 @@ geometry or mesh shader among their dropped draws.
 - **The 195 geometry programs** are unused in the measured scenes: #400 would
   change nothing on screen, and it would not raise the batch count either.
 
+## The pipeline the driver's compiler never finished: compute 39f0e9aeb156a61c (2026-11-29)
+
+### What the title asks for, and the one it never gets
+
+`VICTORY_PIPELINE_BOOK=1` records every pipeline the title creates:
+**83,582 keys — 80,848 graphics, 2,734 compute — over 19,114 shaders**
+(vertex+pixel 55,989, mesh+pixel 21,857, mesh 2,957, compute 2,734, vertex 45).
+The 191 run logs on this machine (start screens, loading, the opening cutscene,
+Chapter I to the boat) hold exactly **one** pipeline the title asked for and did
+not get:
+
+| Pipeline | Key | Shaders | Why it has no host pipeline |
+|---|---|---|---|
+| compute, 32x1x1 | `0743af219ca9056114e8d5aa6f099523` | compute `39f0e9aeb156a61c` | the driver's compiler crashed on it — 900 s, no result |
+
+At the boat (`victory-20261129-162701.log`, 4,133 draws/frame) the frame line
+reads `dropped 86 without a host pipeline (0 being made)`, and the per-reason
+lines name both halves: **85.0/frame** the ray-tracing structure builder, which
+is off by design, and **1.0/frame** `refused [compute 39f0e9aeb156a61c]`. No
+other reason appears in any run.
+
+The other `refused` pipelines across those 191 runs — `[mesh f5e50eb2108c425b,
+pixel ce3f0432a08f1d35]` (40 frames), `[compute 13dfdd3b1136e407]` (5), and five
+more once each — are all in the book: they were dropped while being made and
+made afterwards. Refusal is "not yet"; `0743af` is the only permanent one.
+
+### What the program is
+
+Translated from a 71,816-byte container to 119,304 bytes of DXIL (16,101
+vector instructions, 4,066 blocks) over 74,594 native instructions running 32
+threads in one wave of 32:
+
+- **1,377 `s_getpc_b64` / `s_setpc_b64` pairs** — the console compiler built it
+  as subroutines called from all over, and the translator inlines them. Of the
+  2,734 compute programs the book holds, this is the only one with more than 15
+  call sites (2,734 surveyed; the next largest is 15).
+- 1,989 `v_readfirstlane` (462 `dx.op.waveReadLaneFirst`), 2 `ds_add` on LDS
+  (11 of the 2,734 compute programs use LDS atomics at all, all with 1–23 of
+  them), 31 image reads/writes, 2 `textureGather`, 2 `sampleLevel`, 12 stores
+  through pointers, 2 raw buffer stores and an `dx.op.atomicBinOp`.
+- Dispatched once a frame from frame 1671 on (`first bind … size=71816`), and
+  dropped every frame after that.
+
+What it is *for* could not be named from the container alone: it is a world
+compute pass that reads a constants table and a buffer of handles, does per
+thread a linked walk through LDS with atomics, and writes a buffer. The
+capture run records its root signature and group count, which is what a menu
+label would need; the picture without it is the pass's output target missing
+its writes, not a black screen.
+
+### Why the compiler dies: the width of one join
+
+The translated program's loop header has **222 predecessors, and each of its 17
+phis lists a value per predecessor**; 208 of those 222 predecessors carry an
+identical tuple (there are 17 distinct tuples). That is what the RX 7600's
+compiler (amdxc64.dll) cannot take: with the same program, a 1,056,140-byte
+DXIL whose widest join has 37 predecessors compiles in 128 s.
+
+Bisected offline (`victory translate <container> --pipelines --list`, a
+watchdog at 90–127 s): `VICTORY_SHADER_OPT=0`, `VICTORY_WAVE_WIDE=1`,
+`VICTORY_STRICT_JOINS=0` and `VICTORY_SHADER_LOOP_LIMIT=64` all still hang, so
+neither the wave ops, the LDS atomics, the loop limit nor the structuriser is
+the trigger. In the title the guarded compiler sees an access violation under
+it, and `victory warm` kills it after 180 s.
+
+### The fix: joins reached through relays (`VICTORY_SPLIT_JOINS`)
+
+`bitcode::opt::JOIN`, run last in `optimise`:
+
+1. predecessors of a block that carry the *same* values through its phis are
+   gathered behind one relay block — the relay needs no phi, it passes the one
+   tuple on;
+2. a set still wider than the limit is cut into chunks of the limit, each
+   through a relay of its own, repeated until the join is at or under it.
+
+Every incoming value is forwarded, every edge redirected, and no value moves
+across a phi, so the program is unchanged: the unit tests run the translator's
+own interpreter over the module before and after, input by input, and check
+that no join is left wider than the limit and that a block with two edges from
+one predecessor is left alone.
+
+| Switch | Join left | Driver compile of pipeline 0743af |
+|---|---|---|
+| unset (0) | 222 | never: >900 s, and the guard catches the crash in the title |
+| `VICTORY_SPLIT_JOINS=8` | ≤8 | 168 s |
+| **`VICTORY_SPLIT_JOINS=4` (default)** | ≤4 | **88 s** |
+| `VICTORY_SPLIT_JOINS=2` | ≤2 | 149 s |
+
+The 57 s figure quoted in the commit without step 3 is what the same program
+compiled at once the gathering alone was in; step 3 costs it 31 s and is what
+makes a join of single-predecessor values narrow at all.
+
+`VICTORY_SPLIT_JOINS` is `0` for off, 2 to 64 otherwise, and its bit is ORed
+into `VICTORY_SHADER_OPT` so `VICTORY_SHADER_OPT=0` still turns every pass off.
+It is part of the translation cache key (`host_settings` and the cache's magic
+string), so no shader is reused across the change.
+
+Offline, on this card: `victory translate logs/pipelines/39f0e9aeb156a61c.cso
+--validate --pipelines --list` prints `validated` and `pipeline created`, and
+`victory warm --these 51034` (the pipeline's index in the book) now makes it.
+
+### Ray-tracing builder drops, counted apart
+
+The builder's stages are off by design and stay off; what they would have run
+is now counted on its own: the frame line reads `dropped N without a host
+pipeline (M being made), R the ray-tracing structure builder's (off by design)
+and K indirect`, R from `pipeline::take_builder_drops()`, and `N` excludes it,
+so "missing" and "off by design" no longer share a column.
+
+### The bad list is retried after a translator change
+
+`warm-bad.txt` was a bare list of keys, so the pipeline the compiler died on
+was skipped for good — the fix above would never have been tried by the title.
+It is now `{fingerprint} {key} …`, as `warm-done.txt` already was, with the
+fingerprint covering the translator and the driver; a key from another
+translator is ignored and the pipeline is tried again.
 ## Reproduce
 
 ```bash

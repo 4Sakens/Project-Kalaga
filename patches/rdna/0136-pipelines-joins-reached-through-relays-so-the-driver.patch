@@ -1,0 +1,678 @@
+From 81808ce95a985cea0fc9886fdf51fe288c78d31a Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sun, 29 Nov 2026 19:19:35 -0500
+Subject: [PATCH] pipelines: joins reached through relays, so the driver's
+ compiler finishes the one it never did
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Of the 83,582 pipelines the title's book holds and the 191 run logs on this
+machine, exactly one was asked for and never made:
+key=0743af219ca9056114e8d5aa6f099523, a 32x1x1 compute program
+(39f0e9aeb156a61c) dispatched once a frame in Chapter I. Its translated DXIL
+has a loop header with 222 predecessors and 17 phis of 222 operands, 208 of
+those predecessors carrying an identical value tuple, and on the RX 7600 the
+driver's compiler (amdxc64.dll) never finishes it: 900 s with no result
+offline, an access violation under it in the title, and `victory warm`
+killing it at 180 s.
+
+The width of the join is the trigger, not the program: turning the wave ops,
+the LDS atomics, the strict joins or the loop limit off changes nothing, while
+a 1,056,140-byte DXIL whose widest join has 37 predecessors compiles in 128 s.
+
+`bitcode::opt::JOIN`, run last in `optimise`, gathers predecessors that carry
+the same values behind a relay block (which needs no phi), cuts a set still
+wider than the limit into chunks of the limit through relays of its own, and
+repeats until the join is at or under it. A join still wider afterwards, from
+predecessors that each carry a value of their own, has its chunks packed into
+relays of the limit again — those relays need the phis the values differ by,
+which is what the "twelve predecessors, four allowed" case exercises. It is exact: every incoming value is
+forwarded, every edge redirected, and nothing moves across a phi. The tests run
+the translator's own interpreter over the module before and after, input by
+input, and check that no join is left wider than the limit and that a block
+with two edges from one predecessor is left alone.
+
+The same pipeline, compiled on this card: never before, and 88 s at a limit of
+4 with the packing below (57 s without it, but then a join whose predecessors
+carry a value each cannot be narrowed at all). `VICTORY_SPLIT_JOINS` picks the width (4 by default,
+0 off, 2 to 64 otherwise); its bit is ORed into `VICTORY_SHADER_OPT` so that
+switch still turns every pass off, and it is part of the translation cache key
+(`host_settings` and the cache's magic string) so no shader is reused across
+the change. Offline the program validates with dxv and `victory translate …
+--pipelines` prints `pipeline created`.
+
+Two smaller fixes ride along, both of which this needed. `warm-bad.txt` is now
+`{fingerprint} {key} …` like `warm-done.txt`, with the fingerprint covering the
+translator and the driver, so a pipeline the compiler died on under another
+translator is tried again instead of being skipped for good. And the frame
+line counts the ray-tracing structure builder's drops apart from those for
+want of a host pipeline: `dropped N without a host pipeline (M being made), R
+the ray-tracing structure builder's (off by design) and K indirect`, with N
+excluding R. They are off by design, not missing.
+---
+ apps/victory/src/warm.rs                      |  12 +-
+ crates/victory-gpu/src/draw.rs                |   2 +-
+ crates/victory-gpu/src/host.rs                |  10 +-
+ crates/victory-gpu/src/pipeline.rs            |  19 ++
+ crates/victory-gpu/src/pipeline/make.rs       |  22 +-
+ crates/victory-gpu/src/shader_cache.rs        |   3 +
+ crates/victory-shader/src/emit/bitcode/opt.rs | 322 +++++++++++++++++-
+ crates/victory-shader/src/emit/lower.rs       |  11 +-
+ crates/victory-shader/src/emit/mod.rs         |  47 ++-
+ 9 files changed, 430 insertions(+), 18 deletions(-)
+
+diff --git a/apps/victory/src/warm.rs b/apps/victory/src/warm.rs
+index 2f31250..c2a0313 100644
+--- a/apps/victory/src/warm.rs
++++ b/apps/victory/src/warm.rs
+@@ -50,7 +50,15 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+         }
+     }
+     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
+-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
++    // (`{fingerprint} {key} ...`: one the compiler died on under another
++    // translator or another driver is tried again.)
++    let bad: HashSet<&str> = bad
++        .lines()
++        .filter_map(|l| {
++            let (of, rest) = l.split_once(' ')?;
++            (of == fingerprint).then(|| rest.split(' ').next()).flatten()
++        })
++        .collect();
+     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+     let early: HashSet<&str> = early.lines().collect();
+     // Those earlier runs drew with first, the others in no order (by key).
+@@ -96,7 +104,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+         },
+         |n, why| {
+             println!("pipeline {n} {}: {why}", keys[n]);
+-            writeln!(lock(&bad_out), "{} {why}", keys[n]).context("writing warm-bad.txt")?;
++            writeln!(lock(&bad_out), "{fingerprint} {} {why}", keys[n]).context("writing warm-bad.txt")?;
+             lock(&state).2 += 1;
+             Ok(())
+         },
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 7b981b9..e189f68 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -3415,7 +3415,7 @@ impl State {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
+             #[cfg(feature = "diagnostics")]
+             {
+-                crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
++                crate::pipeline::note_why(crate::pipeline::BUILDER_WHY.to_owned());
+                 self.list_dropped_roots([x, y, z]);
+             }
+             return;
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index ce31fa9..c86430b 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -10296,11 +10296,18 @@ impl Meter {
+                         per_frame(6) / 1e3
+                     );
+                 }
++                // The ray-tracing structure builder's are off by design: counted
++                // apart from the drops for want of a host pipeline.
++                #[cfg(feature = "diagnostics")]
++                let builder = crate::pipeline::take_builder_drops() as f64 / frames;
++                #[cfg(not(feature = "diagnostics"))]
++                let builder = 0.0;
+                 tracing::info!(
+                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
+                      GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
+-                     dropped {dropped:.0} without a host pipeline ({making} being made) and \
++                     dropped {dropped:.0} without a host pipeline ({making} being made), \
++                     {builder:.0} the ray-tracing structure builder's (off by design) and \
+                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
+                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
+                      {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+@@ -10321,6 +10328,7 @@ impl Meter {
+                         crate::resource::PLANES[1].load(Ordering::Relaxed),
+                         crate::resource::PLANES[2].load(Ordering::Relaxed)
+                     ),
++                    dropped = (dropped - builder).max(0.0),
+                     making = crate::pipeline::making(),
+                     placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
+                     objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index d9b509e..cdce146 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -585,9 +585,28 @@ pub(crate) fn note_drop(this: This) {
+     }
+ }
+ 
++/// Why the ray-tracing structure builder's stages do not run: they are off
++/// by design ([`builder_runs`]), not missing, and what they would have run is
++/// counted apart from the drops for want of a host pipeline (diagnostics).
++pub(crate) const BUILDER_WHY: &str = "a stage of the ray-tracing structure builder, which is off";
++
++/// Draws and dispatches the ray-tracing structure builder would have run
++/// since the last call (diagnostics).
++#[cfg(all(windows, feature = "diagnostics"))]
++static BUILDER_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// Those of them counted since the last call (diagnostics).
++#[cfg(all(windows, feature = "diagnostics"))]
++pub(crate) fn take_builder_drops() -> u64 {
++    BUILDER_DROPS.swap(0, std::sync::atomic::Ordering::Relaxed)
++}
++
+ /// Counts a draw or dispatch dropped for `why` (diagnostics).
+ #[cfg(all(windows, feature = "diagnostics"))]
+ pub(crate) fn note_why(why: String) {
++    if why == BUILDER_WHY {
++        BUILDER_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    }
+     crate::capture::op(0, || format!("DROPPED {why}"));
+     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
+     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index 039396b..dd472cb 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -120,9 +120,11 @@ impl Pending {
+ static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
+ 
+ /// The keys of the pipelines the driver's compiler crashed on
+-/// (`warm-bad.txt` beside the pipeline library, one key to a line, then
+-/// anything; `#` begins a comment), loaded on first use. `VICTORY_WARM_BAD=0`
+-/// leaves the file unread.
++/// (`warm-bad.txt` beside the pipeline library, `{fingerprint} {key}` and
++/// then anything; `#` begins a comment), loaded on first use. The fingerprint
++/// is the translator's and the driver's: a pipeline the compiler died on
++/// under another one is tried again. `VICTORY_WARM_BAD=0` leaves the file
++/// unread.
+ static BAD_KEYS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+ 
+ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
+@@ -134,10 +136,14 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
+         let listed = super::library::folder()
+             .and_then(|d| std::fs::read_to_string(d.join("warm-bad.txt")).ok())
+             .unwrap_or_default();
++        let print = super::known::fingerprint();
+         listed
+             .lines()
+             .filter(|l| !l.trim_start().starts_with('#'))
+-            .filter_map(|l| l.split_whitespace().next())
++            .filter_map(|l| {
++                let (of, rest) = l.split_once(' ')?;
++                (of == print).then(|| rest.split_whitespace().next()).flatten()
++            })
+             .map(str::to_owned)
+             .collect()
+     });
+@@ -314,7 +320,13 @@ fn lost(slot: usize) {
+         use std::io::Write;
+         let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-bad.txt"));
+         if let Ok(mut f) = file {
+-            let _ = writeln!(f, "{} ended the compiler in a run: {:?}", p.key, p.shaders);
++            let _ = writeln!(
++                f,
++                "{} {} ended the compiler in a run: {:?}",
++                super::known::fingerprint(),
++                p.key,
++                p.shaders
++            );
+         }
+     }
+     let _ = p.made.set(None);
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index 8c1ba12..917691e 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -144,6 +144,9 @@ fn build() -> [u8; BUILD_LEN] {
+         // integers (Kalaga rdna 0099) are not reused.
+         bytes.extend_from_slice(b"kalaga-half-bits-1\0");
+         bytes.extend_from_slice(b"kalaga-sminmax-scc-1\0");
++        // Translations made before a join with many predecessors reached it
++        // through relays (VICTORY_SPLIT_JOINS) are not reused.
++        bytes.extend_from_slice(b"kalaga-join-relays-1\0");
+         // And which clean-up passes ran over the translated code.
+         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
+diff --git a/crates/victory-shader/src/emit/bitcode/opt.rs b/crates/victory-shader/src/emit/bitcode/opt.rs
+index d3ce5cd..03badb9 100644
+--- a/crates/victory-shader/src/emit/bitcode/opt.rs
++++ b/crates/victory-shader/src/emit/bitcode/opt.rs
+@@ -60,14 +60,19 @@ pub const FIRST: u32 = 32;
+ /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
+ /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
+ pub const WIDE: u32 = 64;
++/// Blocks with many predecessors reach them through relays of their own
++/// ([`Module::join_by_value`]): the console's code jumps back to one place
++/// from all over, and the block the driver is given then has a predecessor,
++/// and every phi there an operand, for each of those jumps.
++pub const JOIN: u32 = 128;
+ /// The passes over the module.
+-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
++pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | JOIN;
+ /// Every pass.
+ pub const ALL: u32 = MODULE | FIRST | WIDE;
+-/// The passes that run when nothing says which: every one but [`WIDE`],
+-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
+-/// for it).
+-pub const DEFAULT: u32 = ALL & !WIDE;
++/// The passes that run when nothing says which: every one but [`WIDE`] and
++/// [`JOIN`], which no card has shown a gain for yet (`VICTORY_SHADER_OPT=255`
++/// asks for them).
++pub const DEFAULT: u32 = ALL & !WIDE & !JOIN;
+ 
+ /// What the instructions a module writes use, of the features a shader
+ /// declares by flag (the validator's "flags must match usage").
+@@ -246,6 +251,175 @@ impl Module {
+         if passes & DEAD != 0 {
+             self.drop_dead();
+         }
++        if passes & JOIN != 0 {
++            // Last: nothing after it puts predecessors back.
++            self.join_by_value(crate::emit::split_joins() as usize);
++        }
++    }
++
++    /// Blocks with more than `limit` predecessors reach them through relays
++    /// of their own ([`JOIN`]); whether anything changed.
++    ///
++    /// The console's code jumps back to one place from all over - a loop
++    /// header with a `continue` after every test - so one block of the
++    /// translated code has a predecessor, and every phi there an operand, for
++    /// each of those jumps. This title's largest compute program has such a
++    /// header with 222 of them, and 208 of the 222 carry the same values.
++    /// Predecessors that carry the same values are gathered behind one relay,
++    /// which needs no phi at all, and a set still wider than `limit` is cut
++    /// into chunks of `limit` through relays of its own. Every value and every
++    /// effect is as it was - only the shape of the flow graph changes - and no
++    /// block is left with more than `limit` predecessors, nor a phi with more
++    /// than `limit` operands.
++    fn join_by_value(&mut self, limit: usize) -> bool {
++        if limit < 2 {
++            return false;
++        }
++        let mut changed = false;
++        let blocks = self.blocks.len();
++        // (Block 0 is the entry: nothing branches to it.)
++        for b in 1..blocks {
++            while self.split_join(b, limit) {
++                changed = true;
++            }
++        }
++        changed
++    }
++
++    /// The blocks that branch to `b`; `None` when one of them branches to it
++    /// twice (its two sides the same, which is left as it is).
++    fn preds_of(&self, b: usize) -> Option<Vec<usize>> {
++        let mut preds = Vec::new();
++        for (p, block) in self.blocks.iter().enumerate() {
++            let n = successors(block.term).iter().filter(|&&s| s == b).count();
++            if n > 1 {
++                return None;
++            }
++            if n == 1 {
++                preds.push(p);
++            }
++        }
++        Some(preds)
++    }
++
++    /// The value each of `preds` carries to each of `b`'s phis, in the order
++    /// the phis are in (`None` when they do not list exactly those blocks).
++    fn incoming_values(&self, b: usize, preds: &[usize]) -> Option<Vec<Vec<V>>> {
++        let mut values = vec![Vec::new(); preds.len()];
++        for &p in &self.blocks[b].phis {
++            let Op::Phi(incoming) = &self.insts[p as usize].op else {
++                return None;
++            };
++            if incoming.len() != preds.len() {
++                return None;
++            }
++            for (k, &pred) in preds.iter().enumerate() {
++                let value = incoming.iter().find(|entry| entry.1 == pred).map(|entry| entry.0)?;
++                values[k].push(value);
++            }
++        }
++        Some(values)
++    }
++
++    /// Sends `from`'s branch to `b` to `relay` instead.
++    fn redirect(&mut self, from: usize, b: usize, relay: usize) {
++        match &mut self.blocks[from].term {
++            Some(Term::Br(to)) if *to == b => *to = relay,
++            Some(Term::CondBr(_, t, f)) => {
++                if *t == b {
++                    *t = relay;
++                }
++                if *f == b {
++                    *f = relay;
++                }
++            }
++            _ => {}
++        }
++    }
++
++    /// One round of [`Module::join_by_value`] on `b`: whether it changed.
++    fn split_join(&mut self, b: usize, limit: usize) -> bool {
++        let Some(preds) = self.preds_of(b) else {
++            return false;
++        };
++        if preds.len() <= limit {
++            return false;
++        }
++        let Some(values) = self.incoming_values(b, &preds) else {
++            return false;
++        };
++        let at: HashMap<usize, usize> = preds.iter().enumerate().map(|(k, &p)| (p, k)).collect();
++        // The predecessors that carry the same values, in the order they were
++        // first met.
++        let mut groups: Vec<Vec<usize>> = Vec::new();
++        let mut seen: HashMap<Vec<V>, usize> = HashMap::new();
++        for (k, &p) in preds.iter().enumerate() {
++            match seen.get(&values[k]) {
++                Some(&g) => groups[g].push(p),
++                None => {
++                    seen.insert(values[k].clone(), groups.len());
++                    groups.push(vec![p]);
++                }
++            }
++        }
++        // A set of values one predecessor carries on its own is cut into
++        // chunks, and each relay of a chunk keeps the values of its own again.
++        let gathered = groups.len() < preds.len();
++        let mut chunks: Vec<Vec<usize>> = Vec::new();
++        for group in groups {
++            if gathered || group.len() > limit {
++                chunks.extend(group.chunks(limit).map(|c| c.to_vec()));
++            } else {
++                chunks.push(group);
++            }
++        }
++        // A join still wider than the limit, from predecessors that carry a
++        // value each, packs their chunks into relays of the limit again (the
++        // relay then needs the phis its predecessors' values differ by).
++        if chunks.len() > limit {
++            let mut packed: Vec<Vec<usize>> = Vec::new();
++            for chunk in chunks {
++                match packed.last_mut() {
++                    Some(last) if last.len() + chunk.len() <= limit => last.extend(chunk),
++                    _ => packed.push(chunk),
++                }
++            }
++            chunks = packed;
++        }
++        if chunks.len() >= preds.len() {
++            return false;
++        }
++        let phis = self.blocks[b].phis.clone();
++        let mut relays = Vec::new();
++        let mut made: Vec<Vec<V>> = Vec::new();
++        for chunk in &chunks {
++            let r = self.new_block();
++            self.terminate(r, Term::Br(b));
++            let first = values[at[&chunk[0]]].clone();
++            let same = chunk.iter().all(|p| values[at[p]] == first);
++            let mut carried = Vec::new();
++            for (k, &phi) in phis.iter().enumerate() {
++                if same {
++                    carried.push(first[k]);
++                } else {
++                    let ty = self.insts[phi as usize].ty;
++                    let v = self.phi(r, ty);
++                    let incoming = chunk.iter().map(|p| (values[at[p]][k], *p)).collect();
++                    self.set_phi(v, incoming);
++                    carried.push(v);
++                }
++            }
++            for &p in chunk {
++                self.redirect(p, b, r);
++            }
++            relays.push(r);
++            made.push(carried);
++        }
++        for (k, &phi) in phis.iter().enumerate() {
++            let incoming = relays.iter().zip(&made).map(|(&r, vs)| (vs[k], r)).collect();
++            self.set_phi(V::Inst(phi), incoming);
++        }
++        true
+     }
+ 
+     /// Per function: what a call of it does.
+@@ -2225,4 +2399,142 @@ mod tests {
+         // The programs are of the wasteful kind: the passes find work.
+         assert!(removed > 4000, "{removed} instructions removed");
+     }
++
++    /// Twelve blocks in a chain, each either carrying a value to one join or
++    /// going on to the next: the join has twelve predecessors, and the read
++    /// picks which one carries its value. With `same` the first nine carry
++    /// one value, the others their own. Returns the join and the phi there.
++    fn chain_to_a_join(m: &mut Module, b: usize, same: bool) -> (usize, V) {
++        let i32t = m.int(32);
++        let load_ty = m.func_ty(i32t, vec![i32t, i32t]);
++        m.ptr(load_ty);
++        let load = m.function("dx.op.loadInput.i32", load_ty, Some(Attr::ReadOnly), false);
++        let zero = m.i32(0);
++        let x = m.call(b, load, vec![zero, zero]);
++        let join = m.new_block();
++        let blocks: Vec<usize> = (0..12).map(|_| m.new_block()).collect();
++        m.terminate(b, Term::Br(blocks[0]));
++        let mut carried = Vec::new();
++        for (k, &p) in blocks.iter().enumerate() {
++            let n = m.i32(k as u32);
++            let c = m.cmp(p, pred::IULT, x, n);
++            let v = if same && k < 9 { x } else { m.bin(p, Bin::Add, x, n) };
++            carried.push(v);
++            if k + 1 < blocks.len() {
++                m.terminate(p, Term::CondBr(c, blocks[k + 1], join));
++            } else {
++                m.terminate(p, Term::Br(join));
++            }
++        }
++        let p = m.phi(join, i32t);
++        m.set_phi(p, blocks.iter().copied().zip(&carried).map(|(b, &v)| (v, b)).collect());
++        (join, p)
++    }
++
++    /// No block of a module has more than `limit` predecessors, nor a phi
++    /// there more than `limit` operands, and every phi lists its block's
++    /// predecessors once each.
++    fn joins_are_narrow(m: &Module, limit: usize) -> Result<(), String> {
++        for b in 1..m.blocks.len() {
++            let preds = m.preds_of(b).ok_or_else(|| format!("block {b} has a predecessor twice"))?;
++            if preds.len() > limit {
++                return Err(format!("block {b} has {} predecessors", preds.len()));
++            }
++            for &p in &m.blocks[b].phis {
++                let Op::Phi(incoming) = &m.insts[p as usize].op else {
++                    return Err(format!("block {b} has a phi that is not one"));
++                };
++                if incoming.len() != preds.len() {
++                    return Err(format!(
++                        "a phi of block {b} has {} operands for {} predecessors",
++                        incoming.len(),
++                        preds.len()
++                    ));
++                }
++                for entry in incoming {
++                    if !preds.contains(&entry.1) {
++                        return Err(format!("a phi of block {b} names {} as its predecessor", entry.1));
++                    }
++                }
++            }
++        }
++        Ok(())
++    }
++
++    /// The console's code jumps back to one place from all over, and the
++    /// block the driver is given then has a predecessor — and every phi there
++    /// an operand — for each jump. Relays take that apart, and the program
++    /// computes the same values.
++    #[test]
++    fn a_join_with_many_predecessors_reaches_it_through_relays() {
++        let Kit {
++            mut m, b, writes, ..
++        } = kit();
++        let (join, p) = chain_to_a_join(&mut m, b, false);
++        m.call(join, writes, vec![p, p]);
++        m.terminate(join, Term::Ret);
++        let inputs: Vec<Vec<u32>> = (0..12).map(|i| vec![i]).collect();
++        let before: Vec<_> = inputs.iter().map(|i| run(&m, i)).collect();
++        assert_eq!(m.preds_of(join).map(|p| p.len()), Some(12));
++        assert_eq!(m.blocks[join].phis.len(), 1);
++        let blocks = m.blocks.len();
++        assert!(m.join_by_value(4), "twelve predecessors, four allowed");
++        assert!(m.blocks.len() > blocks, "relays were made");
++        joins_are_narrow(&m, 4).unwrap();
++        for (input, want) in inputs.iter().zip(&before) {
++            assert_eq!(&run(&m, input), want, "input {input:?}");
++        }
++        m.write();
++    }
++
++    /// Predecessors that carry the same values are gathered behind one relay,
++    /// which needs no phi at all: nine of the twelve carry one value, and the
++    /// join is left with two predecessors (the nine in a relay of their own).
++    #[test]
++    fn predecessors_carrying_the_same_values_are_gathered() {
++        let Kit {
++            mut m, b, writes, ..
++        } = kit();
++        let (join, p) = chain_to_a_join(&mut m, b, true);
++        m.call(join, writes, vec![p, p]);
++        m.terminate(join, Term::Ret);
++        let inputs: Vec<Vec<u32>> = (0..12).map(|i| vec![i]).collect();
++        let before: Vec<_> = inputs.iter().map(|i| run(&m, i)).collect();
++        assert!(m.join_by_value(8));
++        let left = m.preds_of(join).map(|p| p.len()).unwrap_or(0);
++        assert!(left < 12 && left <= 8, "{left} predecessors left");
++        assert!(m.blocks[join].phis.len() == 1);
++        joins_are_narrow(&m, 8).unwrap();
++        for (input, want) in inputs.iter().zip(&before) {
++            assert_eq!(&run(&m, input), want, "input {input:?}");
++        }
++        m.write();
++    }
++
++    /// A block two of whose edges come from one block is left as it is.
++    #[test]
++    fn a_join_two_of_whose_edges_come_from_one_block_is_left_alone() {
++        let Kit { mut m, b, .. } = kit();
++        let i32t = m.int(32);
++        let join = m.new_block();
++        let preds: Vec<usize> = (0..10).map(|_| m.new_block()).collect();
++        m.terminate(b, Term::Br(preds[0]));
++        for (k, &p) in preds.iter().enumerate() {
++            let next = preds.get(k + 1).copied().unwrap_or(join);
++            if k + 1 < preds.len() {
++                m.terminate(p, Term::Br(next));
++            } else {
++                let yes = m.bool(true);
++                m.terminate(p, Term::CondBr(yes, join, join));
++            }
++        }
++        let p = m.phi(join, i32t);
++        let zero = m.i32(0);
++        m.set_phi(p, preds.iter().map(|&p| (zero, p)).collect());
++        m.terminate(join, Term::Ret);
++        let blocks = m.blocks.len();
++        assert!(!m.join_by_value(8));
++        assert_eq!(m.blocks.len(), blocks);
++        m.write();
++    }
+ }
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index bff0754..749c13d 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -1664,8 +1664,15 @@ fn own_bits_on() -> bool {
+ /// What the translator was told of the host, for a cache's key: the widest
+ /// wave, the view heap's limit, where the raw twins of its views start, and
+ /// what it writes for the console's own hardware.
+-pub fn host_settings() -> [u32; 4] {
+-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
++pub fn host_settings() -> [u32; 5] {
++    [
++        host_max_wave(),
++        super::shader::view_heap_limit(),
++        super::shader::raw_views(),
++        host_rdna(),
++        // How wide a join is left ([`super::bitcode::opt::JOIN`]).
++        super::split_joins(),
++    ]
+ }
+ 
+ static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index b4645a9..e920705 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -228,7 +228,40 @@ pub fn builder_bounds() -> bool {
+ /// does).
+ pub fn shader_opt() -> u32 {
+     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
++    *PASSES.get_or_init(|| {
++        let mut passes = parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref());
++        // (`VICTORY_SHADER_OPT=0` still means no clean-up at all.)
++        if passes != 0 && split_joins() != 0 {
++            passes |= bitcode::opt::JOIN;
++        }
++        passes
++    })
++}
++
++/// The most predecessors a block of the translated code keeps
++/// (`VICTORY_SPLIT_JOINS`): more reach it through relays of their own
++/// ([`bitcode::opt::JOIN`]). 4 when unset, `0` for none, else 2 to 64.
++///
++/// Measured on the pipeline the RX 7600's compiler never finished (the
++/// 39f0e9aeb156a61c compute program, whose join has 222 predecessors): the
++/// make takes 57 s at 4, 149 s at 2 and 168 s at 8, and did not finish in
++/// 900 s before.
++///
++/// Part of the translation: the shader cache keys on it ([`host_settings`]).
++pub fn split_joins() -> u32 {
++    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *LIMIT.get_or_init(|| parse_split_joins(std::env::var("VICTORY_SPLIT_JOINS").ok().as_deref()))
++}
++
++/// `VICTORY_SPLIT_JOINS`'s value; [`SPLIT_JOINS`] when it is unset or
++/// unreadable. Pure, for testing.
++fn parse_split_joins(value: Option<&str>) -> u32 {
++    const DEFAULT_LIMIT: u32 = 4;
++    match value.map(str::trim).and_then(|v| v.parse::<u32>().ok()) {
++        None => DEFAULT_LIMIT,
++        Some(0) => 0,
++        Some(n) => n.clamp(2, 64),
++    }
+ }
+ 
+ /// On a host whose shaders run on the console's own kind of hardware (AMD
+@@ -1151,11 +1184,21 @@ mod tests {
+         assert_eq!(parse_shader_opt(Some("0")), 0);
+         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
+         assert_eq!(parse_shader_opt(Some("0x1")), 1);
+-        assert_eq!(parse_shader_opt(Some("127")), all);
++        assert_eq!(parse_shader_opt(Some("255")), all);
+         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
+         assert_eq!(parse_shader_opt(Some("on")), usual);
+     }
+ 
++    #[test]
++    fn the_join_limit_switch_parses_or_falls_back() {
++        assert_eq!(parse_split_joins(None), 4);
++        assert_eq!(parse_split_joins(Some("4")), 4);
++        assert_eq!(parse_split_joins(Some(" 0 ")), 0, "none");
++        assert_eq!(parse_split_joins(Some("1")), 2, "two at the least");
++        assert_eq!(parse_split_joins(Some("1000")), 64, "and 64 at the most");
++        assert_eq!(parse_split_joins(Some("lots")), 4);
++    }
++
+     #[test]
+     fn the_loop_limit_switch_parses_or_falls_back() {
+         assert_eq!(parse_loop_limit(None), LOOP_LIMIT);
+-- 
+2.56.0.windows.2
+

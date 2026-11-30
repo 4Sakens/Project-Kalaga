@@ -1263,3 +1263,47 @@ game-slot queue; median of the last 25 frame lines with 1,000+ draws:
 
 **Status: exported as `patches/rdna/0129`, `VICTORY_INDIRECT_MERGE=2` on in
 `rx7600-rdna-quality`; `=1` kept, proven inert in this title.**
+
+## The pipeline the driver's compiler never finished: joins through relays (rdna 0136, 2026-11-29)
+
+No upstream PR covers this and none of the sibling trees has it: it came out of
+reading this tree's own record. Of the **83,582 pipelines** the title's book
+holds and the 191 run logs on this machine, exactly **one** pipeline the title
+asks for never had a host pipeline — `0743af219ca9056114e8d5aa6f099523`, a
+32x1x1 compute program (`39f0e9aeb156a61c`) dispatched once a frame in Chapter
+I. On the RX 7600 the driver's compiler (amdxc64.dll) never finishes it: 900 s
+with no result offline, an access violation under it in the title, and
+`victory warm` killing it at 180 s.
+
+The program's translated DXIL has a loop header with **222 predecessors and 17
+phis of 222 operands**, 208 of those predecessors carrying an identical value
+tuple (17 distinct tuples). That width is the trigger: a 1,056,140-byte DXIL
+whose widest join has 37 predecessors compiles in 128 s. Turning the wave ops,
+the LDS atomics, the structuriser or the loop limit off changes nothing.
+
+`bitcode::opt::JOIN` gathers predecessors that carry the same values behind a
+relay block (which needs no phi), cuts a set still wider than the limit into
+chunks of the limit through relays of its own, and repeats until the join is at
+or under it. Exact by construction — every value forwarded, every edge
+redirected, nothing moved across a phi — and tested on the translator's own
+interpreter, input by input, with every join checked at or under the limit.
+`VICTORY_SPLIT_JOINS` picks the width (4 by default, `0` off, 2 to 64
+otherwise; ORed into `VICTORY_SHADER_OPT`'s bits and part of the translation
+cache key).
+
+Driver compile of the same pipeline, measured on this card: **never** before,
+168 s at 8, **88 s at 4**, 149 s at 2 (57 s at 4 with the gathering alone, but
+then a join whose predecessors carry a value each cannot be narrowed). Offline it now validates (`dxv`) and
+`victory translate … --pipelines` prints `pipeline created`; `victory warm
+--these 51034` (its index in the book) makes it.
+
+Two smaller fixes ride along, both of which this needed: `warm-bad.txt` is now
+`{fingerprint} {key} …` like `warm-done.txt`, so the pipeline the compiler died
+on is retried after a translator change instead of being skipped for good; and
+the frame line counts the ray-tracing structure builder's drops apart from
+those for want of a host pipeline — they are off by design, not missing.
+
+**Status: rdna 0136, on by default (`VICTORY_SPLIT_JOINS=4`).** The evidence,
+the enumeration and the per-reason drop counts are in `docs/shader-coverage.md`
+("The pipeline the driver's compiler never finished").
+
