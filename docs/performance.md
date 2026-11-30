@@ -1747,8 +1747,10 @@ proxy's own present count, generated frames included.
 ### What runs so far (2026-11-30): no generated frame yet
 
 The port is built and unit-tested, but it has not put a generated frame on
-screen, and this section says so rather than a number. Diag build `ca97c1e`
-(the patch below), the quality preset (`VICTORY_FSR_4K=quality`, 4K output at
+screen, and this section says so rather than a number. The runs used the
+diag build of 2026-11-30 17:59; patch 0144 is the same code plus one later
+move of the arming guard below the input check (the proxy swap chain is
+untouched by it). The quality preset (`VICTORY_FSR_4K=quality`, 4K output at
 2/3), configs `logs/rdna-config.framegen{,-fsr,-notearing,-fence,-debug}.toml`
 over a copy of the saves (`logs/pc-data-framegen`), all through the game-slot
 queue:
@@ -1778,11 +1780,11 @@ wake, HUD, subtitles, camera turns) unmeasured: there is nothing to measure.
 `VICTORY_FRAMEGEN` stays off by default, so no run that does not ask for it is
 affected — the FSR 4K runs above are the same build and preset without it.
 
-What the next run has to separate: the proxy's own presentation thread against
-the title's watchdog (a plain flip swap chain without `ALLOW_TEARING`, the
-fence-wait pacing, and the D3D12 debug layer's message are queued as
-`logs/probe-framegen3.sh`). Until one of those runs reaches gameplay, this is
-an experimental, opt-in port, not a measured frame generator.
+Until that run reaches gameplay, this is an experimental, opt-in port, not a
+measured frame generator. The patch applies clean on 0143 (`git am`); the
+whole series' plain `git am` stops at 0123 for a reason that predates it
+(0122 and 0123 both rewrite `shader_cache.rs`), so the series check records
+0143 -> 0144, not a clean 0001 -> 0144.
 
 ## Allocation churn: what a frame creates, and the 25 ms a warm pool takes off it (rdna 0147, 2026-11-30)
 
@@ -1790,8 +1792,11 @@ The prepare section above prices the submitting thread's milliseconds. This one
 goes after the kernel calls inside a frame — `CreateCommittedResource`,
 `CreateHeap`, `CreatePlacedResource`, `Map`/`Unmap`, the release at the end of
 the list — and after the title's own page mappings, `XMemMapPhysicalPages` and
-`XMemMapPhysicalPagesScatter`. Then it measures what serving those resources
-from a warm pool does to the frame.
+`XMemMapPhysicalPagesScatter`. The churn line has fields for all of those; what
+is wired today is the host's upload and read-back buffers (`host::upload_buffer`,
+`Host::read_back_buffer` — two of the tree's 47 `CreateCommittedResource`
+sites), and the table marks the fields that are not instrumented. Then it
+measures what serving those buffers from a warm pool does to the frame.
 
 The interest came from elsewhere: RAZDA4A-XEN's changelog reports a median
 WDDM allocation overhead of 16.30 -> 0.69 ms (-95.8%) from returning
@@ -1841,18 +1846,26 @@ frame, so the same boat):
 
 | a frame, the measured window | base 1 | base 2 |
 |---|---:|---:|
-| **CreateCommittedResource, all** | **22.07** | **20.81** |
+| **host upload + read-back buffers** | **22.07** | **20.81** |
 | — upload buffers | 4.14 | 1.93 |
 | — read-back buffers | 18.94 | 19.62 |
-| — shared, card-visible, UAV | 0 | 0 |
-| CreateHeap / CreatePlacedResource | 0 / 0 | 0 / 0 |
-| Map / Unmap | 22.00 / 19.62 | 20.80 / 19.71 |
+| shared, card-visible, UAV buffers | not instrumented | not instrumented |
+| CreateHeap / CreatePlacedResource | not instrumented | not instrumented |
+| Map / Unmap (of those buffers) | 22.00 / 19.62 | 20.80 / 19.71 |
 | release at the end of the list | one per resource | one per resource |
 | ms inside the creates (all threads) | 65.9 | 27.5 |
 | fps / preparing / draws | 6.90 / 120.7 / 3,944 | 6.90 / 119.1 / 3,849 |
 
 The milliseconds are the creates and their `Map` together (`created_ms`);
-`Map`/`Unmap` are counted but not timed apart, and no heap was made to time.
+`Map`/`Unmap` are counted but not timed apart.
+
+What is *not* counted: the shared, card-visible and UAV buffers the host also
+makes, and every `CreateHeap`/`CreatePlacedResource` in the tree. Their
+counters and report fields exist (`churn.rs`'s `SHARED`/`CARD`/`UAV`,
+`made_heap`, `made_placed`) and nothing calls them yet, so the report's 0 for
+them is "not instrumented", not "none made" — the module's own doc says so.
+The numbers above are a measurement of the two pooled kinds, and the pools act
+on exactly those.
 
 The read-backs are the churn: 18.9-19.6 a frame, each a committed READBACK
 resource, made on the threads that record the title's read-backs (the list's
@@ -1862,8 +1875,7 @@ frame across the threads that record them. Releases are one per resource, so
 22.07 and 20.81 a frame: in the base runs the pools kept nothing (`pool_given`
 0). The patch's `released` count — added after the measured binary — prints
 what is let go *without* a pool; a pooled run's resources go to the pool
-instead, and the pool's own let-goes are counted apart. Nothing placed, no heap made: the descriptors and staging this tree
-already pools stay pooled.
+instead, and the pool's own let-goes are counted apart.
 
 The title's own mappings are not a gameplay cost: at the boat `base 1` made
 0.57 `XMemMapPhysicalPages` calls a frame and `base 2` 0.50 (0.8-0.9 ms). They
@@ -1925,7 +1937,7 @@ Phase 3 against phase 4 of every run (same run, adjacent phases, the same
 | map, `map1` | 133.6 | 130.9 | 228.1 | 223.4 | 118.2 | 114.7 | 7.30 | 7.30 |
 | map, `map2` | 144.7 | 143.7 | 241.2 | 249.0 | 119.5 | 121.1 | 6.50 | 6.80 |
 
-The pools remove 18-19 committed resources and 25 ms of `CreateCommittedResource`
+The pools remove 18-19 of those buffers and 25 ms of `CreateCommittedResource`
 a frame, and the frame time does not notice: +0.1 and +0.3 ms on the pool pairs
 (in the *worse* direction), p99 within 12 ms either way, fps within 0.1. The
 same for the map switches (+1.0 and +2.7 ms, both in the worse direction; 0.0 and -0.3 fps). That is the honest result: **at the boat, this churn is not on
@@ -1961,7 +1973,7 @@ and neither is in the preset.
 | `VICTORY_READBACK_POOL=1` | off | read-back buffers from the same pool |
 | `VICTORY_MAP_SKIP=1` | off | a remap of pages already in place is skipped |
 | `VICTORY_MAP_SCATTER=1` | off | the scatter path's pages in groups under one lock |
-| `VICTORY_UPLOAD_FLOOR` | `2` | buffers kept a class past the cap |
+| `VICTORY_UPLOAD_FLOOR` | `2` | buffers kept of a class even when the pool is at its cap |
 | `VICTORY_UPLOAD_POOL_MB` | `64` | the most bytes either pool keeps |
 
 No switch is added to `rx7600-rdna-quality`: nothing here moved the frame.

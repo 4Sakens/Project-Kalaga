@@ -95,11 +95,13 @@ preset:
 
 > **Status, 2026-11-30: no generated frame yet.** The port builds, its unit
 > tests pass, and `VICTORY_FSR_4K` alone runs; with `VICTORY_FRAMEGEN=1` on
-> top the title aborts 36 s into boot, inside its own abort path, before its
-> first upscale. The proxy swap chain's presence is the only difference, and
-> the run that isolates it is queued. Nothing off this path is affected —
-> see [docs/performance.md](docs/performance.md) ("Frame generation") for the
-> two runs and the offset.
+> top the title presents three frames through FSR's proxy swap chain and then
+> aborts 30.7 s later inside its own abort path, before its first upscale.
+> Four runs — the plain config, tearing off, fence-wait pacing and the D3D12
+> debug layer — abort at the same offset, so tearing and pacing are ruled
+> out. Nothing off this path is affected — see
+> [docs/performance.md](docs/performance.md) ("Frame generation") for the
+> runs, the offset and the next step.
 
 ```powershell
 python -m kalaga launch --preset rx7600-rdna-framegen-6core
@@ -109,10 +111,11 @@ python -m kalaga launch --framegen          # on top of the preset in use
 `kalaga launch` downloads AMD's FidelityFX SDK 2.4.0 DLLs once from the
 GPUOpen release, checks their SHA-256, keeps them in `deps/fidelityfx/` and
 stages them next to `victory.exe` like DXC; they are MIT-licensed and not in
-this repository. The HUD, subtitles and menus are composited on every
-displayed frame, not interpolated; without the DLLs or without the upscale
-the runtime presents exactly as before. Details, switches and the
-measurements: [docs/performance.md](docs/performance.md) ("Frame generation").
+this repository. Once a frame is generated, the HUD, subtitles and menus are
+meant to be composited on every displayed frame, not interpolated (no frame
+has been generated yet); without the DLLs or without the upscale the runtime
+presents exactly as before. Details, switches and what the game runs showed:
+[docs/performance.md](docs/performance.md) ("Frame generation").
 
 ## Quick start
 
