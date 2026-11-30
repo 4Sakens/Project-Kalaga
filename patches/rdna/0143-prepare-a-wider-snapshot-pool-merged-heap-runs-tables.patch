@@ -1,0 +1,362 @@
+From 9510574e4065b31db3d2baaefc372fb8fe4ed52d Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sun, 29 Nov 2026 21:15:33 -0500
+Subject: [PATCH] prepare: a wider snapshot pool, merged heap runs, tables left
+ to their draws
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The boat's submitting thread spends 115 ms a frame preparing while the card
+does about 127: the frame line's phases put 52.7 ms in the snapshots (240 MB
+of title memory copied before each submission's lists go up), 34.6 in the
+refreshes (5,414 spans a frame, 5,305 of them known to copy nothing) and 15.5
+in asking the write watch (4.9 GB of pages, 4,922 MB of them unchanged).
+
+Four switches, all off by default:
+- VICTORY_WIDE_THREADS=n widens the pool that takes the snapshots and finds
+  what differs (3 threads here, a quarter of the machine's);
+- VICTORY_SYNC_BATCH=1 reads a heap's changed pages as merged runs of up to
+  256 KiB instead of a part per 64 KiB page (Marvisak#3139, by hand);
+- VICTORY_TABLED_ALL=1 leaves a changed record to the draws of a table that
+  held its slot within TABLED_ALL_FRAMES frames, not only one a draw read
+  within 8 (fxceless/victory-fork#1414, by hand);
+- VICTORY_ASK_SPREAD=1 gathers what a submission asks the write watch about
+  on the view threads, in pieces of 128 steps.
+
+Also the snapshots' own account (MB, jobs, pool width) in the diagnostics
+frame report, and docs in docs/performance.md.
+
+🤖 Generated with Codebuff
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+ crates/victory-gpu/src/copystat.rs        |  2 +
+ crates/victory-gpu/src/descriptor.rs      | 54 ++++++++++++--
+ crates/victory-gpu/src/descriptor/host.rs | 38 +++++++++-
+ crates/victory-gpu/src/host.rs            | 85 +++++++++++++++++++----
+ crates/victory-gpu/src/shadow.rs          | 53 +++++++++++++-
+ 5 files changed, 211 insertions(+), 21 deletions(-)
+
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+index d0334af..8487163 100644
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -1588,6 +1588,8 @@ pub(crate) fn log(frames: f64) {
+         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
+         .collect();
+     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
++    #[cfg(feature = "diagnostics")]
++    crate::shadow::snapshot_line(frames);
+     log_memory();
+     #[cfg(feature = "diagnostics")]
+     crate::watch::alone_line(frames);
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index b70bb17..4479ca1 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -451,11 +451,22 @@ pub(crate) fn sync_heaps() {
+             let taken = written.take(start as usize, end as usize);
+             phase.end();
+             spent[0] += since(began);
+-            for (range_from, range_end) in taken {
+-                let mut page = range_from & !(crate::watch::PAGE - 1);
+-                while page < range_end {
+-                    parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end), false));
+-                    page += crate::watch::PAGE;
++            if sync_batch() {
++                // Marvisak#3139 ("sync_ranges scan 1.48 -> 0.61 ms on an RX
++                // 9070 XT"), by hand: the changed ranges as runs of the heap,
++                // merged where they touch, instead of a part per 64 KiB page.
++                // One read, one compare and one lock of the records a run,
++                // where a page got each.
++                for (from, to) in merged_runs(&taken, start as usize, end as usize) {
++                    parts.push((from, to, false));
++                }
++            } else {
++                for (range_from, range_end) in taken {
++                    let mut page = range_from & !(crate::watch::PAGE - 1);
++                    while page < range_end {
++                        parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end), false));
++                        page += crate::watch::PAGE;
++                    }
+                 }
+             }
+         }
+@@ -812,6 +823,39 @@ pub(crate) fn sync_line(frames: f64) {
+     );
+ }
+ 
++/// Whether the changed pages of a heap are read as merged runs
++/// (`VICTORY_SYNC_BATCH=1`; off by default).
++fn sync_batch() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_BATCH").is_some_and(|v| v == "1"))
++}
++
++/// The parts of a heap's records a run of changed ranges is read in, when
++/// they are merged ([`sync_batch`]): the ranges clamped to `[start, end)`,
++/// sorted, and joined where they touch, each joined run at most
++/// [`SYNC_BATCH_MAX`] bytes so a job's buffer stays small.
++#[cfg(windows)]
++fn merged_runs(taken: &[(usize, usize)], start: usize, end: usize) -> Vec<(usize, usize)> {
++    let mut runs: Vec<(usize, usize)> = taken
++        .iter()
++        .map(|&(from, to)| (from.max(start).min(end), to.min(end)))
++        .filter(|&(from, to)| from < to)
++        .collect();
++    runs.sort_unstable();
++    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
++    for (from, to) in runs {
++        match merged.last_mut() {
++            Some((_, last)) if from <= *last && to.saturating_sub(*last) <= SYNC_BATCH_MAX => *last = (*last).max(to),
++            _ => merged.push((from, to)),
++        }
++    }
++    merged
++}
++
++/// The most a merged run of [`merged_runs`] is, in bytes.
++#[cfg(windows)]
++const SYNC_BATCH_MAX: usize = 256 << 10;
++
+ /// Title descriptor slots in a changed byte range that have host counterparts.
+ /// `range_end` is exclusive.
+ #[cfg(windows)]
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 2694c41..cfcfa5d 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -1093,6 +1093,37 @@ fn tabled_out() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_TEXTURES").is_none_or(|v| v != "1"))
+ }
+ 
++/// `VICTORY_TABLED_ALL=1`: a changed record in a slot that was a table's at
++/// all lately is left to the draws that table serves, not only one a draw
++/// read within [`COPIED_FRAMES`] ([`HostHeap::copied_tabled`]).
++///
++/// fxceless/victory-fork#1414, by hand: upstream widens the rule from the
++/// table's texture slots to any slot of a table a draw wrote within
++/// [`TABLED_ALL_FRAMES`], and measured 80-91 -> 56-62 ms frames on an RTX 3090
++/// Ti -- but slower on the 8 GB laptop it was written for. Off by default
++/// here for that reason, and because a record left to a draw that never reads
++/// it would keep the bytes it had.
++fn tabled_all() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_ALL").is_some_and(|v| v == "1"))
++}
++
++/// [`tabled_all`]'s window, in frames: `VICTORY_TABLED_ALL_FRAMES`, 1 to
++/// [`TABLED_FRAMES`]; 60 unless set (upstream's [`TABLED_ALL_FRAMES`]).
++fn tabled_all_frames() -> u64 {
++    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *N.get_or_init(|| {
++        std::env::var("VICTORY_TABLED_ALL_FRAMES")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .map_or(TABLED_ALL_FRAMES, |n| n.clamp(1, TABLED_FRAMES))
++    })
++}
++
++/// [`tabled_all_frames`]'s default, upstream's: the title writes its per-draw
++/// tables in the frames before their draws.
++const TABLED_ALL_FRAMES: u64 = 60;
++
+ /// What the queue of textures picked by index knows of a title slot.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct Waiting {
+@@ -3580,7 +3611,12 @@ impl HostHeap {
+         }
+         let stamp = self.tabled_stamp(index) & !TABLED_READ;
+         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+-        stamp != 0 && now.wrapping_sub(stamp) & !TABLED_READ <= COPIED_FRAMES
++        if stamp != 0 && u64::from(now.wrapping_sub(stamp) & !TABLED_READ) <= u64::from(COPIED_FRAMES) {
++            return true;
++        }
++        // [`tabled_all`] (fxceless/victory-fork#1414): any slot a table a draw
++        // was written in holds, for as long as that table's window.
++        stamp != 0 && tabled_all() && u64::from(now.wrapping_sub(stamp) & !TABLED_READ) <= tabled_all_frames()
+     }
+ 
+     /// New records the title copied into slots `slots` in `frame` wait for
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index ce31fa9..9008360 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -8622,25 +8622,86 @@ fn scan_fronts(runs: &[&HostList], ask: bool) -> Vec<ListFront> {
+     fronts.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()).collect()
+ }
+ 
++/// Whether a submission's asking ranges are gathered on the pool's threads
++/// (`VICTORY_ASK_SPREAD=1`; off by default): the submitting thread's own scan
++/// of its steps was 1.7 to 8.9 ms of the boat's frame (2026-11-29).
++///
++/// One copy's span is the least and the most of the ranges that name it, and
++/// a minimum and a maximum add in any order, so pieces of the steps can be
++/// scanned apart and their spans merged after.
++fn ask_spread() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPREAD").is_some_and(|v| v == "1"))
++}
++
++/// The span of `[from, to)` in `spans`, for a copy shaders ask about ahead
++/// ([`crate::shadow::Shadow::asked_ahead`]).
++fn ask_span(
++    spans: &mut ByCopy<(usize, usize)>,
++    shadow: &std::sync::Arc<crate::shadow::Shadow>,
++    from: usize,
++    to: usize,
++) {
++    if shadow.asked_ahead() {
++        let key = std::sync::Arc::as_ptr(shadow) as usize;
++        spans.entry(key).and_modify(|span| {
++            *span = (span.0.min(from), span.1.max(to));
++        }).or_insert((from, to));
++    }
++}
++
+ fn ask_ranges(runs: &[&HostList], fronts: Option<&[ListFront]>) -> Vec<(usize, usize)> {
+     let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+-    let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, from, to| {
+-        if shadow.asked_ahead() {
+-            let key = std::sync::Arc::as_ptr(shadow) as usize;
+-            spans.entry(key).and_modify(|span| {
+-                *span = (span.0.min(from), span.1.max(to));
+-            }).or_insert((from, to));
+-        }
+-    };
+     if let Some(fronts) = fronts {
+         for (shadow, (from, to)) in fronts.iter().flat_map(|front| &front.refreshes) {
+-            add(shadow, *from, *to);
++            ask_span(&mut spans, shadow, *from, *to);
++        }
++        return spans.into_values().collect();
++    }
++    // The steps as pieces of about this many: a job each for the pool. (A
++    // submission has some 500 steps at the boat, 8,819 refreshes a frame over
++    // 17 submissions, so a piece has to be small for there to be several.)
++    const STEPS_A_PIECE: usize = 128;
++    let deferred: Vec<_> = runs.iter().map(|list| list.deferred()).collect();
++    let pieces: Vec<&[Step]> = deferred.iter().flat_map(|d| d.copies.chunks(STEPS_A_PIECE)).collect();
++    if ask_spread() && pieces.len() > 3 {
++        let found: Vec<std::sync::OnceLock<ByCopy<(usize, usize)>>> =
++            pieces.iter().map(|_| Default::default()).collect();
++        /// The pieces, for the pool's threads.
++        struct Pieces<'a>(Vec<&'a [Step]>);
++        // SAFETY: the steps are only read, and nothing changes them while a
++        // submission is prepared (the lists that hold them are the caller's).
++        unsafe impl Sync for Pieces<'_> {}
++        impl<'a> Pieces<'a> {
++            fn len(&self) -> usize {
++                self.0.len()
++            }
++            fn piece(&self, n: usize) -> &'a [Step] {
++                self.0[n]
++            }
++        }
++        let shared = Pieces(pieces);
++        crate::land::each_view(false, shared.len(), &|n| {
++            let mut mine: ByCopy<(usize, usize)> = ByCopy::default();
++            for step in shared.piece(n) {
++                if let Step::Refresh(shadow, from, len) = step {
++                    ask_span(&mut mine, shadow, *from, *from + *len);
++                }
++            }
++            let _ = found[n].set(mine);
++        });
++        for mine in found.into_iter().filter_map(std::sync::OnceLock::into_inner) {
++            for (key, (from, to)) in mine {
++                spans.entry(key).and_modify(|span| {
++                    *span = (span.0.min(from), span.1.max(to));
++                }).or_insert((from, to));
++            }
+         }
+     } else {
+-        for list in runs {
+-            for step in &list.deferred().copies {
++        for piece in pieces {
++            for step in piece {
+                 if let Step::Refresh(shadow, from, len) = step {
+-                    add(shadow, *from, *from + *len);
++                    ask_span(&mut spans, shadow, *from, *from + *len);
+                 }
+             }
+         }
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index a93823f..e3a3aa9 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -1913,9 +1913,51 @@ fn spin(there: impl Fn() -> bool) {
+     }
+ }
+ 
+-/// How many threads are kept for [`wide`].
++/// How many threads are kept for [`wide`]: a quarter of the machine's,
++/// between 2 and 6, unless `VICTORY_WIDE_THREADS` says (2 to 16).
++///
++/// The pool's work is a submission's snapshots and the compare of what its
++/// shaders wrote: both must finish before its lists go to the card, so the
++/// submitting thread waits for them however wide it is. Measured on the boat
++/// (2026-11-29): the snapshots' 240 MB were 48-53 ms of the frame's 117 ms of
++/// preparing on three threads and the submitting one, 1.2 GB/s a thread, which
++/// is not what a copy of that memory costs: a wider pool is the whole of that
++/// phase's lever.
+ fn wide_threads() -> usize {
+-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
++    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *N.get_or_init(|| {
++        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
++        // (0 or an unreadable value: as before, so the switch's off arm is
++        // the pool this build had.)
++        match std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
++            Some(n) if n >= 2 => n.clamp(2, 16),
++            _ => (cpus / 4).clamp(2, 6),
++        }
++    })
++}
++
++/// The snapshots taken since the last line ([`take_snapshots`]): bytes
++/// copied, jobs they were cut into, calls.
++static SNAP_TAKEN: [std::sync::atomic::AtomicU64; 3] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
++
++/// What the snapshots took, per frame, and how wide the pool that took them
++/// is: the phase's own account, so a wider pool can be told from a cheaper
++/// snapshot. (The frame account is a diagnostics build's.)
++#[cfg(feature = "diagnostics")]
++pub(crate) fn snapshot_line(frames: f64) {
++    use std::sync::atomic::Ordering::Relaxed;
++    let [bytes, jobs, calls] = SNAP_TAKEN.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
++    if calls == 0.0 {
++        return;
++    }
++    tracing::info!(
++        target: "victory_gpu::host",
++        "snapshots per frame: {:.1} MB in {jobs:.1} jobs over {calls:.1} calls ({:.0} KiB a job) on {} wide threads",
++        bytes / 1e6,
++        if jobs > 0.0 { bytes / jobs / 1024.0 } else { 0.0 },
++        wide_threads(),
++    );
+ }
+ 
+ fn workers() -> &'static Workers {
+@@ -2063,11 +2105,16 @@ static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+ /// its lists go to the card: takes the snapshots [`Shadow::writing`] noted.
+ /// Nothing to do without the switch.
+ pub(crate) fn take_snapshots() {
++    use std::sync::atomic::Ordering::Relaxed;
+     let snaps = std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner()));
+     if snaps.is_empty() {
+         return;
+     }
+-    wide(copy_jobs(snaps));
++    SNAP_TAKEN[0].fetch_add(snaps.iter().map(|&(_, _, len)| len as u64).sum(), Relaxed);
++    let jobs = copy_jobs(snaps);
++    SNAP_TAKEN[1].fetch_add(jobs.len() as u64, Relaxed);
++    SNAP_TAKEN[2].fetch_add(1, Relaxed);
++    wide(jobs);
+ }
+ 
+ /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
+-- 
+2.56.0.windows.2
+

@@ -1477,3 +1477,162 @@ blurry or missing texture.
 turns it on at) plays exactly as before. Upstream measured 3.4 -> 14.9 fps on an
 RTX 4060 Ti 8 GB; on this RX 7600, at 0.9-1.9 GB over budget, the hint changes
 nothing measurable, and that is what it is judged by here.
+## CPU prepare: the submitting thread's 115 ms, by phase and by thread (rdna 0143, 2026-11-29)
+
+The card's time had been brought from ~93 % to ~88 % busy (rdna 0129, one clamp
+and one ExecuteIndirect for a run of records), and the frame then sat where
+`docs/performance.md`'s earlier account left it: **preparing about as long as
+the card works**. This section prices the preparing itself — where the
+submitting thread's milliseconds go, which of them are its own and which are
+waits for the pools beside it, and what each of the CPU-side upstream ideas is
+worth on this machine (Ryzen 5 5600X, 6 cores/12 threads, RX 7600 8 GB).
+
+### How it was read
+
+One diag build (`D:\VIctory-RDNA-prepare`, branch `prepare`, from `kalaga-prs`
+f87c33f), the `rx7600-rdna-quality` preset, the Chapter I boat, A/B/A/B/A/B in
+one game-slot booking (`logs/measure-prepare.sh`). `scripts/prepreport.py`
+reads the runtime's own lines: the frame line, "preparing per frame, the
+submitting thread", the snapshot account, and the heap pass. The window is the
+project's (median of the last 25 frame-log lines with 1,000+ draws a frame).
+
+`scripts/bench.py` (the repeatable benchmark) cannot measure this branch: its
+driver needs the runtime's `VICTORY_BENCH` and `VICTORY_INPUT_REPLAY`, which are
+not in `kalaga-prs` — the benchmark chat's runtime side lives on its own tree.
+The numbers here are therefore the frame-line medians, against a same-build
+baseline, as the handoff's rule 6 says.
+
+### The account
+
+A frame at the boat submits **17.1 times**, so each prepare below is a sum over
+~17 preparings of 5-7 ms each. Medians of the last 25 world frame lines
+(`logs/victory-20261129-193339.log`, the same preset's diag build):
+
+| | ms a frame | on which thread | waits for |
+|---|---:|---|---|
+| **snapshots** | **52.7** | `wide` pool (3 workers) + the submitting thread | — (a barrier: the lists cannot go to the card before it) |
+| **the lists' steps: refreshes** | **34.6** | planned on the submitting thread; the flushes on `land`'s 6 record threads | the flush's last copy |
+| asking the write watch (`ask_once`) | 15.5 | the submitting thread; GetWriteWatch over runs on `spread_each` | the journal's lock |
+| ... of it: finding what to ask | 3.6 | the submitting thread (a scan of every list's steps) | — |
+| the heaps' records, and what is swept | 5.4 | `victory-heap-sync` thread; the submit thread waits at the end | a round of `sync_heaps` |
+| putting title bytes under flights' writes | 3.3 | the submitting thread | flights of the relay thread landing |
+| copies in the card's memory | 2.0 | the submitting thread | — |
+| sending the lists | 2.1 | the submitting thread | the queue |
+| waiting for the heaps' records at the end | 1.1 | the submitting thread | `sync_heaps` |
+| **preparing (sum)** | **115-117** | | |
+
+Two things are counted outside "preparing" because they run beside it, and
+both compete for the same cores and memory bandwidth:
+
+| | ms a frame | thread |
+|---|---:|---|
+| copying back (the relay) | 63-80 | `victory-relay` |
+| the pass over the heap's views ("heap buffers") | 15.5-19.5 | `victory-heap-pass` (aside) |
+
+The card: **nothing of ours queued 15.6 ms of a 143 ms frame (89 % busy)**. So
+the frame is `card work (~127 ms) + the idle the CPU causes`, and the preparing
+(115 ms) is close enough to the card's work that every millisecond of it that
+runs late leaves the card idle.
+
+### What the phases are, and why they cost what they cost
+
+- **Snapshots (52.7 ms) are the biggest single item, and they are pure copying.**
+  Before a submission's lists go to the card, every byte of title memory its
+  shaders may write is copied into a snapshot, so that after the card runs the
+  bytes that changed can be told and put back (240 MB a frame, `BACK_CLASS`).
+  240 MB in 52.7 ms is 4.5 GB/s across four threads — 1.1 GB/s a thread, which
+  is a quarter of what a memcpy of that memory costs, so the copy is bound by
+  the pieces it is cut into and the pages it touches, not by DRAM.
+- **The refreshes (34.6 ms) are mostly a search that finds nothing.** 5,414
+  spans a frame are checked against the write watch's notes and **5,305 of them
+  are known to copy nothing** — 98 %. The checking is the cost; the copying is
+  18.6 MB.
+- **Asking the write watch (15.5 ms) is 4.9 GB of pages a frame.** `GetWriteWatch`
+  reports 4,922.5 MB of the 4,939.6 MB it is asked about as unchanged, every
+  frame. That is the design: the whole of what the frame's draws read is asked
+  about again each frame, because a shader may have written any of it.
+- **The heaps' records and the heap pass** are the descriptor side, and this
+  tree already has the fast paths upstream added for it (`quick_record`,
+  a lock-free path for unmade slots, per-slot locks, batched page reads with
+  `copied_begin`/`changes`, `VICTORY_TABLED_TEXTURES`'s per-slot stamps). They
+  are 5-20 ms of *other* threads, not of the submitting thread.
+
+### The changes, each behind a switch
+
+| switch | what it does | from |
+|---|---|---|
+| `VICTORY_WIDE_THREADS=n` | the pool that takes the snapshots and finds the differing pieces: `n` threads (2-16) instead of a quarter of the machine's (3 here) | this work |
+| `VICTORY_SYNC_BATCH=1` | a heap's changed pages are read as **merged runs** of up to 256 KiB (one read, one compare, one lock of the records a run) instead of a part per 64 KiB page | Marvisak#3139, by hand |
+| `VICTORY_TABLED_ALL=1` | a changed record in a slot that a table held within `VICTORY_TABLED_ALL_FRAMES` (60) frames is left to the draws that table serves, not only one a draw *read* within 8 frames | fxceless/victory-fork#1414, by hand |
+| `VICTORY_ASK_SPREAD=1` | the scan that gathers what to ask about is cut into pieces of 4,096 steps and run on `land`'s view threads, merged after (a span's ends are a min and a max, which add in any order) | this work, from RAZDA4A-XEN's "fused single-pass ask_once/scan" idea |
+
+All four are off by default. What each is worth on this machine, and what the
+A/B/A/B/A/B made of them, is the next subsection.
+
+### What the A/B/A/B/A/B made of it
+
+`logs/measure-prepare.sh` ran six 640 s arms in one booking, base and all-four-on
+alternating, the same build both sides (`logs/measure-prepare.log`), the world
+window each arm's last 25 frame lines with 1,000+ draws (3,756-4,185 a frame;
+the camera drifts, so it is not the same window twice):
+
+| arm | fps | frame | preparing | snapshots | steps | ask_once | heap pass |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| base 1 | 7.60 | 131.7 | 106.4 | 47.2 | 32.7 | 14.6 | 16.9 |
+| on 1 | 8.10 | 122.9 | 101.5 | 43.6 | 30.8 | 19.8 | 2.0 |
+| base 2 | 8.00 | 125.7 | 107.5 | 54.4 | 30.7 | 16.5 | 13.9 |
+| on 2 | 7.40 | 134.4 | 105.2 | 44.6 | 32.8 | 19.6 | 2.1 |
+| base 3 | 6.90 | 145.8 | 117.6 | 52.3 | 35.0 | 17.4 | 17.0 |
+| on 3 | 7.20 | 139.6 | 110.7 | 45.8 | 34.4 | 21.3 | 2.1 |
+| **median of the three pairwise differences (on - base)** | **+0.3** | **-2.1** | **-4.7** | **-6.6** | **0.0** | **+4.1** | **-14.9** |
+
+- **The heap pass falls 87 %: 16.9 → 2.1 ms.** That is `VICTORY_TABLED_ALL`'s
+  target — the pass stops asking about records whose slots a table the title
+  writes held recently — and it is the largest, most consistent effect here.
+  It is a thread *beside* the submitting one, so it does not shorten preparing
+  by that much; what it frees is a core and its share of the memory bus, which
+  is why preparing's own fall (-4.7 ms) is smaller than the snapshot's.
+- **The snapshots fall 13 % a byte: 5.0 → 5.7 GB/s** across four versus seven
+  threads (the pool's three plus the submitting thread). `VICTORY_WIDE_THREADS=6`
+  is worth 6.6 ms a frame at the boat, and it is the only one of the four that
+  shortens the submitting thread without touching what is copied.
+- **The refreshes' steps do not move** (`VICTORY_SYNC_BATCH`'s target, 0.0 ms):
+  the boat's heaps have too few changed pages a round for merging them to be
+  visible, so the switch is a wash here, not a win — on a scene whose heaps
+  change more, it is the one to retest first.
+- **`VICTORY_ASK_SPREAD` is a loss: +4.1 ms a frame** (+5.2/+3.1/+3.9, never
+  once a win). The scan is 3-4 ms of a 110 ms prepare and the pool's dispatch
+  and merges cost more than the spread saves. It stays in the tree (it is off
+  by default) as the answer to "would the pools take it?" — no.
+- **fps does not move: +0.3 of a frame a second, and the arms drift by 1.1**
+  (6.9-8.0 on the *same* build). The frame is not CPU-bound in this window:
+  preparing is 108 ms against ~127 ms of card work (89-95 % busy), so 4.7 ms
+  off preparing buys nothing. This is the mirror of the earlier test that cut
+  the card 113 → 87 ms and gained no fps — there the preparing was the longer
+  one, here the card is. A CPU-side change can only show where preparing
+  exceeds the card's time, and at the boat it does not.
+
+### What this says about the CPU side of a frame
+
+The pressing work is **copying title memory and then asking whether it
+changed** — 52.7 + 34.6 + 15.5 ms of the 115, with 98-99.7 % of the asking
+finding nothing — and it is nearly all *ahead of* the card, so its price is
+only paid when it outlasts the card. The lever with room left is the design,
+not the threads: a snapshot per submission of every byte a shader may write is
+240 MB a frame, and the write watch re-asks 4.9 GB a frame to find 17-19 MB.
+Cutting that (a page table the title itself maintains, or trusting the watch's
+notes across frames) is a different project from widening pools, and nothing
+in the three upstream works attempts it.
+
+What this booking did buy: 15 ms of a side thread (`TABLED_ALL`) and 6.6 ms of
+the submitting thread (`WIDE_THREADS=6`) for free at the boat, and a measured
+"no" for the one idea that looked obviously parallel (`ASK_SPREAD`). None of
+the four is in `rx7600-rdna-quality`: a switch that does not move the frame at
+the boat is not proven, and `TABLED_ALL` trades picture risk (a slot left to
+its table for 60 frames) for time that this scene does not need. They are one
+env line away for a scene where preparing is the longer half.
+
+### The pictures
+
+`logs/prepare-{base,on}{1,2,3}-shot{1,2}.png`, 300 s and 450 s into each arm:
+both arms, same preset, no missing or stale texture, no geometry left out.

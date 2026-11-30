@@ -1595,3 +1595,44 @@ carry it, and `docs/performance.md` gets the table.**
   In game at the boat (one run): no errors, no device removal, picture unchanged, fps inside
   the scene's spread; the shore is too far from the camera there to see the sand, so the
   visible effect is not confirmed on this PC yet (their users saw sand and water plants).
+## CPU prepare: #1414, #3139 and RAZDA4A-XEN's ideas, by hand (rdna 0143, 2026-11-29)
+
+Three upstream works were named for the CPU side of a frame, and none of them
+applies here as a diff: fxceless/victory-fork has its own `descriptor/host.rs`
+and `sync_heaps`, Marvisak's `sync_ranges` sits on a different `HostHeap`, and
+RAZDA4A-XEN ships a binary with a changelog. All were rebuilt on this tree's
+own code, each behind a switch that is **off by default**.
+
+The account they were aimed at (`docs/performance.md`, "CPU prepare: the
+submitting thread's 115 ms"): the boat's preparing is 115 ms a frame against a
+card ~89 % busy, and 98-99.7 % of the bytes the write watch is asked about are
+unchanged — 4.9 GB a frame asked, 17 MB changed.
+
+| upstream | here | switch |
+|---|---|---|
+| fxceless#1414 `VICTORY_TABLED_ALL`: every slot of a table a draw wrote counts as the draws' own, not only one a draw read | this tree already stamps a slot when a draw reads it through a table (`VICTORY_TABLED_TEXTURES`, `copied_tabled`, `COPIED_FRAMES` = 8). #1414 widens the *same* stamps to "in a table a draw wrote within 60 frames" (`HostHeap::copied_tabled`'s second test, `tabled_all_frames`) | `VICTORY_TABLED_ALL=1`, `VICTORY_TABLED_ALL_FRAMES` |
+| Marvisak#3139 `sync_ranges`: one call per heap over merged slot ranges, records pre-read before the locks ("1.48 -> 0.61 ms on an RX 9070 XT") | this tree's `sync_heaps` already reads pages on several threads and compares with `copied_begin`/`changes`; what it did not do was *merge* the changed pages: it built one part per 64 KiB page. `merged_runs` sorts the changed ranges, clamps them to the heap, joins them where they touch (up to 256 KiB a run) and hands each run to one job | `VICTORY_SYNC_BATCH=1` |
+| RAZDA4A-XEN changelog: "fast-path slot skipping in `heap_buffer_pass`, bypassing ~22.7k unchanged slots a frame", lock-free `mirror`, batched descriptor mirroring, canonical placed SRV/UAV views | the slot skipping is already here (`HostHeap::buffer_changes` + `buffer_slots_of::<16>`'s sixteenth a pass + `quick_record`'s lock-free path), so nothing was ported for it. What was taken is the *asking* side the changelog names beside it ("fused single-pass `ask_once`/scan"): the scan that gathers what a submission asks the write watch about runs on the view threads, in pieces of 128 steps, and the pieces' spans are merged after | `VICTORY_ASK_SPREAD=1` |
+
+Not ported from RAZDA4A-XEN: its content-addressed SRV table (`FreshTable`'s
+128-bit key, `TemplateTable` reuse) and its multi-range `CopyDescriptors`
+mirroring. Both are rewrites of `ListViews`/`HostHeap` against a tree that has
+already replaced the per-slot mirror path with `quick_record` and sharded
+`made` locks; there is no measured gap here for them to close (the heap pass is
+15-20 ms of a thread *beside* the submitting one, `docs/performance.md`).
+
+A fourth switch is this work's own, and the largest lever the profile showed:
+`VICTORY_WIDE_THREADS=n` widens the pool that takes a submission's snapshots
+and finds the bytes that differ. The pool was a quarter of the machine's (3
+threads of 12), and the snapshots — 240 MB a frame copied before every
+submission's lists may go to the card — were 52.7 ms of the 115.
+
+**Status: rdna 0143, all four off by default; the A/B/A/B/A/B and its pictures
+are in `docs/performance.md`. Measured at the boat: `VICTORY_TABLED_ALL` cut
+the heap pass 16.9 -> 2.1 ms (a thread beside the submitting one),
+`VICTORY_WIDE_THREADS=6` cut the snapshots 6.6 ms a frame (5.0 -> 5.7 GB/s a
+byte), `VICTORY_SYNC_BATCH` was a wash (the boat's heaps change too few pages
+a round), and `VICTORY_ASK_SPREAD` was **worse** +4.1 ms in all three pairs.
+Preparing fell 4.7 ms and fps did not move (+0.3, frames drift 1.1): the frame
+at the boat is card-bound, prepare 108 ms against ~127 ms of card work. None
+is in `rx7600-rdna-quality` — nothing moved the frame.**
