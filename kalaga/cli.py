@@ -262,6 +262,12 @@ def cmd_launch(args) -> int:
         cfg.launch.warp = True
     if args.preset:
         cfg.launch.preset = args.preset
+    if getattr(args, "framegen", False):
+        # Opt-in on the command line: frame generation needs the title's
+        # upscale through our FidelityFX path (VICTORY_FSR_4K) and Series X.
+        cfg.launch.extra_env["VICTORY_FRAMEGEN"] = "1"
+        cfg.launch.extra_env.setdefault("VICTORY_FSR_4K", "quality")
+        cfg.launch.console = "series-x"
     directory = _ensure_game_dir(cfg)
     scan = gamefs.scan(
         directory,
@@ -1100,6 +1106,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=int, default=0, help="stop the title after N seconds")
     p.add_argument("--dry-run", action="store_true", help="print the command without starting it")
     p.add_argument("--preset", choices=sorted(presets.PRESETS), help="named console + switch set")
+    p.add_argument("--framegen", action="store_true",
+                   help="AMD FSR 3.1 frame generation: VICTORY_FRAMEGEN=1 with "
+                        "VICTORY_FSR_4K=quality, Series X (stages the FidelityFX SDK)")
     p.add_argument("--slot", metavar="NAME",
                    help="hold the shared game slot while the title runs "
                         "(the queue of scripts/gameslot.py)")

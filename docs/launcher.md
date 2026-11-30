@@ -121,7 +121,16 @@ python -m kalaga launch
 `runtime.dxc_dir` is set, exports `VICTORY_DXC_DIR`/`XCL_DXC_DIR`, sets
 `VICTORY_LOG`, runs from the runtime checkout with `VICTORY_CONFIG` pointed at
 its `victory.toml`, honours `--warp` and `--timeout`, and tees output to
-`logs/<runtime>-<stamp>.log`. On exit it prints the code in hex, the last lines
+`logs/<runtime>-<stamp>.log`.
+`--framegen` turns on AMD FSR 3.1 frame generation for the run: it adds
+`VICTORY_FRAMEGEN=1` and (unless already set) `VICTORY_FSR_4K=quality` to the
+launch, forces `console = 'series-x'`, and stages AMD's two FidelityFX SDK
+2.4.0 DLLs next to `victory.exe` from a SHA-256 pinned copy of the GPUOpen
+release (`kalaga/fidelityfx.py`, kept in `deps/fidelityfx/`, git-ignored). The
+preset `rx7600-rdna-framegen-6core` is the same thing in preset form. Without
+the DLLs or without `VICTORY_FSR_4K`, the runtime presents as before (one line
+says why); `docs/performance.md` has the switches and the measurements.
+ On exit it prints the code in hex, the last lines
 of the runtime's `crashes.log`, and a hint for the common Windows/D3D12 failure
 codes.
 

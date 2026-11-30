@@ -84,6 +84,28 @@ run: [docs/optimization-plan.md](docs/optimization-plan.md). AMD driver and
 Windows settings (AFMF frame generation, Anti-Lag, page file):
 [docs/amd-settings.md](docs/amd-settings.md).
 
+### Frame generation (opt-in, `VICTORY_FRAMEGEN`)
+
+The rdna runtime can insert AMD FSR 3.1 generated frames between the title's
+own, so the screen shows about twice the frames the title renders. It is off
+by default and needs the title's upscale to be ours (`VICTORY_FSR_4K`): that
+dispatch is where the depth, motion vectors and camera come from. The
+launcher's preset does both, and its `--framegen` switch turns it on for any
+preset:
+
+```powershell
+python -m kalaga launch --preset rx7600-rdna-framegen-6core
+python -m kalaga launch --framegen          # on top of the preset in use
+```
+
+`kalaga launch` downloads AMD's FidelityFX SDK 2.4.0 DLLs once from the
+GPUOpen release, checks their SHA-256, keeps them in `deps/fidelityfx/` and
+stages them next to `victory.exe` like DXC; they are MIT-licensed and not in
+this repository. The HUD, subtitles and menus are composited on every
+displayed frame, not interpolated; without the DLLs or without the upscale
+the runtime presents exactly as before. Details, switches and the
+measurements: [docs/performance.md](docs/performance.md) ("Frame generation").
+
 ## Quick start
 
 ```powershell

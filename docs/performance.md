@@ -1636,3 +1636,113 @@ env line away for a scene where preparing is the longer half.
 
 `logs/prepare-{base,on}{1,2,3}-shot{1,2}.png`, 300 s and 450 s into each arm:
 both arms, same preset, no missing or stale texture, no geometry left out.
+
+## Frame generation: FSR 3.1's second frame, from the title's own upscale (rdna 0144, 2026-11-30)
+
+The runtime can now put a generated frame between the ones the title makes
+(`VICTORY_FRAMEGEN=1`, off by default). AMD's FidelityFX frame generation
+runs as a proxy swap chain in the presenter: the title still renders,
+streams and reacts at its own rate, and the screen receives about two frames
+for each one it makes.
+
+### What it needs, and why the switches travel together
+
+Frame generation is not an effect the title asks for. FSR needs a frame's
+colour, depth, motion vectors and camera, and a title that neither renders
+FSR nor asks for it exposes none of them. This runtime has exactly one place
+where all four exist: the title's upscale when it is ours (`VICTORY_FSR_4K`,
+through the HLE FidelityFX module). So the switches are used together:
+
+```text
+VICTORY_FSR_4K=quality     the title's FidelityFX upscale, 4K output at 2/3
+VICTORY_FRAMEGEN=1         frame generation on
+VICTORY_FSR_VERSION=3.1    FSR 3.1.6 (the default; 4 is the ML upscaler)
+```
+
+`VICTORY_FIDELITYFX_DIR` points at AMD's two DLLs; `kalaga launch` stages them
+next to `victory.exe` from a SHA-256 pinned copy of the FidelityFX SDK 2.4.0
+release (`kalaga/fidelityfx.py`), and `--framegen` on `kalaga launch` sets the
+two switches and Series X. They are not in this repository. Without
+`VICTORY_FSR_4K` the presenter says so once and presents as before, because
+there would be no depth or motion vectors to give FSR.
+
+FSR 3.1.6 is the right generator for this card. `VICTORY_FSR_VERSION=4` asks
+for FSR 4's ML upscaler, which asks for an RX 9000 series card; the RX 7600
+runs the analytical 3.1 path (SlaktarnVI's choice, and the reason its README
+says "FSR 3.1 by itself on cards that are not RX 9000").
+
+### How a frame is made
+
+- **The upscale's inputs are kept.** At each host upscale the HLE FidelityFX
+  module records the dispatch's settings — frame time, reset, the camera's
+  position/up/right/forward and near/far or field of view, and the flags —
+  with the depth and motion-vector resources. The last submitted list's
+  copies are given to the next present (`VICTORY_FRAMEGEN_INPUTS=1`, the
+  default: the copies are made in the upscale's own list, from its own pool;
+  `0` reads the title's resources at the present, which a later list may
+  already have overwritten).
+- **The proxy swap chain.** The presenter creates the swap chain through
+  `ffxCreateContext`'s frame-generation swap chain on
+  `amd_fidelityfx_framegeneration_dx12.dll`, configures the generator's
+  3.1.7 provider, and presents through it: `Present(1, 0)` on a present that
+  was given a frame to generate (`0` otherwise). Its `Present` is where FSR
+  inserts the generated frame and paces both.
+- **The HUD is never interpolated.** The title lays its interface over the
+  frame in one full-screen premultiplied layer (`HostPipeline::over`, a
+  three-vertex draw). At that draw the target as it is *before* it is copied
+  as the HUD-less colour, the layer is copied to an RGBA8 texture, the draw
+  is left out of the frame, and the layer goes to the proxy
+  (`RegisterUiResource`) to be composited over both the real and the
+  generated frame. Subtitles, the minimap, health and menus therefore reach
+  every displayed frame as the title drew them. A present that cannot
+  generate still registers the layer, so its HUD is not lost either.
+- **The frame before the UI is the generated frame's colour.** The presenter
+  also keeps the back buffer before its own diagnostics panel is drawn
+  (`VICTORY_FRAMEGEN_HUDLESS=0` turns both off), so that panel is not
+  blended between two frames either; while frames are being generated the
+  panel is left off.
+
+If no full-screen UI draw has been found yet, no frame is generated: the real
+frame is presented with its HUD, and the counters say so. A run in which the
+layer is never found is a run with frame generation effectively off, not one
+with a smeared HUD. `VICTORY_FRAMEGEN_UI=0` asks for the opposite (the HUD
+interpolated), for looking at what the generator does with it.
+
+### Switches
+
+| switch | default | what it does |
+|---|---|---|
+| `VICTORY_FRAMEGEN=1` | off | frame generation (alias `VICTORY_FIDELITYFX_FRAMEGEN=1`) |
+| `VICTORY_FSR_4K` | off | the title's FidelityFX upscale, whose dispatch carries the inputs; required |
+| `VICTORY_FSR_VERSION` | `3.1` | `3.1` FSR 3.1.6 (this card), `4` the ML upscaler (RX 9000) |
+| `VICTORY_FRAMEGEN_HUDLESS=0` | on | stop keeping the title's pre-UI colour and our pre-panel buffer |
+| `VICTORY_FRAMEGEN_UI=0` | on | stop taking the UI layer; generated frames then interpolate the HUD |
+| `VICTORY_FRAMEGEN_UI_DROP=1` | off | a present without generated frames drops the layer copies made for it |
+| `VICTORY_FRAMEGEN_INPUTS=0` | on | read depth/motion at the present instead of copying them in the upscale's list |
+| `VICTORY_FRAMEGEN_AHEAD` | `2` | how many presents a kept HUD-less colour may wait for its present (1-4) |
+| `VICTORY_FRAMEGEN_FENCE_WAIT` | `0` | wait on the generator's fence each present (debugging) |
+| `VICTORY_FRAMEGEN_DEBUG_VIEW=1` | off | each generated frame is the generator's own view |
+
+The launcher side is opt-in twice: the preset
+`rx7600-rdna-framegen-6core` is the quality preset plus FSR 4K and frame
+generation, and `kalaga launch --framegen` adds the two switches to any preset
+(Series X, the console FSR needs). `+safe` drops both switches, so a crashed
+run is retried without frame generation.
+
+### Fallbacks, counted
+
+Nothing here is required for the title to run. Without the two DLLs the
+presenter makes its plain swap chain and one line says why. Without an
+upscale (or with its title-side path, the console upscaler) there are no
+inputs and no frame is generated. A failed `ffxConfigure`/`ffxPrepare`, a
+failed present, or a swap chain that is not RGBA8 turns generation off and
+keeps presenting the real frames; the log's `FidelityFX frame generation:`
+lines carry `without_upscale`, `ui_lost`, `ui_early`, `inputs_not_kept` and
+`waited_ms` for the presents since the last report, and
+`FidelityFX frame generation: N frames shown in ... (X fps displayed)` is the
+proxy's own present count, generated frames included.
+
+### Measured (2026-11-30)
+
+Pending the booking's runs (the queue is shared); this section is filled from
+`logs/measure-framegen.log` and the captures in `logs/framegen-run/`.

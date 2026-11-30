@@ -142,6 +142,26 @@ _WINDOW_SHAPE = {
 # at 300/450 s); patches/UPSTREAM-PRS.md.
 _SMALL_CULL = {"VICTORY_SMALL_CULL": "2.0"}
 
+# AMD FSR 3.1 frame generation (rdna, opt-in): the launcher stages AMD's
+# FidelityFX SDK DLLs next to victory.exe (kalaga/fidelityfx.py, SHA-256
+# checked, from GPUOpen's release) and the runtime's presenter becomes
+# FSR's proxy swap chain, which inserts one generated frame for each real
+# one. The title asks for no frame generation: its own upscale's depth,
+# motion vectors and constants are given to FSR, so the title must run its
+# upscale through our PC FidelityFX path (VICTORY_FSR_4K below) rather than
+# its console upscaler. FSR 3.1.6/3.1.7 by itself: the ML 4.x generator asks
+# for an RX 9000, this card runs the analytical one.
+#   VICTORY_FRAMEGEN=1          frame generation on (off by default)
+#   VICTORY_FSR_4K=quality      the title's FidelityFX upscale, 4K output at 2/3
+#   VICTORY_FSR_VERSION=3.1     FSR 3.1.6 (the default; 4 is the ML upscaler)
+# VICTORY_RENDER_SCALE is left out: it patches the title's own upscaler, and
+# under the FidelityFX renderer the FSR profile sets the render size itself.
+_FRAMEGEN = {
+    "VICTORY_FSR_4K": "quality",
+    "VICTORY_FRAMEGEN": "1",
+}
+_SERIES_X_4K_FSR = {k: v for k, v in _SERIES_X_4K.items() if k != "VICTORY_RENDER_SCALE"}
+
 # How it plays, for every VIctory-RDNA and Belobug preset:
 # - The world at real speed below 15 fps. The title never steps the world
 #   more than 1/15 s a frame, so at 8 fps it runs at half speed (Vice-Tay
@@ -339,6 +359,16 @@ PRESETS: dict[str, Preset] = {
             env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_1080P_BALANCED, **_EIGHT_GB_SERIES_X},
         ),
         Preset(
+            name="rx7600-rdna-framegen-6core",
+            summary="VIctory-RDNA quality at 4K, plus AMD FSR 3.1 frame generation (opt-in: one generated frame for each real one)",
+            checkout="rdna",
+            console="series-x",
+            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K_FSR, **_EIGHT_GB_SERIES_X, **_SIX_CORES,
+                 **_SMALL_CULL, **_WINDOW_SHAPE, "VICTORY_ASK_GAP_KB": "1024",
+                 "VICTORY_PC_KEYCAPS": "1", "VICTORY_RESIDENCY_PRIORITY": "0",
+                 **_FRAMEGEN},
+        ),
+        Preset(
             name="rx7600-rdna-xlite",
             summary="VIctory-RDNA, Series X textures and effects drawn at Series S's pixel count (1080p at 0.67)",
             checkout="rdna",
@@ -441,7 +471,9 @@ PATH_VARIABLES = frozenset({
 # What each runtime's own -Safe leaves out (its newer, faster ways still on
 # trial) and puts in instead; see play.ps1 / play-rdna.ps1.
 _SAFE_DROP = {
-    "rdna": set(_RDNA_FAST),
+    # Frame generation and the FidelityFX path it reads are this preset's
+    # own (rx7600-rdna-framegen-6core): a crashed run is retried without them.
+    "rdna": set(_RDNA_FAST) | set(_FRAMEGEN),
     "belobug": set(_BELOBUG_FAST_WAYS) | set(_BELOBUG_PORT),
 }
 _SAFE_ADD = {

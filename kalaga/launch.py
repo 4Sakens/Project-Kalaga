@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import doctor, gamefs, presets
+from . import doctor, fidelityfx, gamefs, presets
 from .config import Config
 from .plan import Assessment
 
@@ -69,6 +69,48 @@ def stage_dependencies(assessment: Assessment, cfg: Config) -> list[Path]:
         shutil.copy2(candidate, destination)
         staged.append(destination)
     return staged
+
+
+def frame_generation_requested(env: dict[str, str]) -> bool:
+    """Whether the run asks for frame generation (either name it is known by)."""
+
+    return any(env.get(name, "0") not in ("", "0")
+               for name in ("VICTORY_FRAMEGEN", "VICTORY_FIDELITYFX_FRAMEGEN"))
+
+
+def fsr_requested(env: dict[str, str]) -> bool:
+    """Whether the run asks for the title's FidelityFX upscale profile."""
+
+    return env.get("VICTORY_FSR_4K", "0") not in ("", "0")
+
+
+def stage_fidelityfx(assessment: Assessment, env: dict[str, str]) -> list[str]:
+    """AMD's FidelityFX DLLs beside the runtime when FSR or frame generation needs them.
+
+    The runtime loads them from ``VICTORY_FIDELITYFX_DIR``; they are copied
+    next to ``victory.exe`` as DXC is, so nothing depends on PATH. The
+    download is pinned to AMD's GPUOpen release and SHA-256 checked
+    (``kalaga/fidelityfx.py``). Problems are notes, not launch failures: a
+    run without the DLLs is the run this PC had before frame generation.
+    """
+
+    if assessment.executable is None:
+        return []
+    if not (fsr_requested(env) or frame_generation_requested(env)):
+        return []
+    exe_dir = Path(assessment.executable).parent
+    try:
+        staged = fidelityfx.stage_next_to(exe_dir)
+    except OSError as exc:
+        return [f"FidelityFX SDK {fidelityfx.VERSION} not staged: {exc}"]
+    env.setdefault(fidelityfx.ENV_VARIABLE, str(exe_dir))
+    notes = [f"FidelityFX SDK {fidelityfx.VERSION} staged next to the runtime: "
+             + ", ".join(p.name for p in staged)]
+    if frame_generation_requested(env) and not fsr_requested(env):
+        notes.append("VICTORY_FRAMEGEN needs VICTORY_FSR_4K and the staged FidelityFX "
+                     "upscaler (the title's own upscaler gives frame generation no depth "
+                     "or motion vectors); this run has no frame generation")
+    return notes
 
 
 def shared_saves_dir() -> str:
@@ -206,6 +248,7 @@ def compose(assessment: Assessment, scan: gamefs.GameScan, cfg: Config) -> Launc
             cwd = str(Path(cfg.runtime.victory_dir))
         argv += cfg.launch.extra_args
         env.update(cfg.launch.extra_env)  # still the last word, over VICTORY_LOG too
+        notes.extend(stage_fidelityfx(assessment, env))
     else:
         env = dict(os.environ)
         notes = []
