@@ -1636,3 +1636,115 @@ a round), and `VICTORY_ASK_SPREAD` was **worse** +4.1 ms in all three pairs.
 Preparing fell 4.7 ms and fps did not move (+0.3, frames drift 1.1): the frame
 at the boat is card-bound, prepare 108 ms against ~127 ms of card work. None
 is in `rx7600-rdna-quality` — nothing moved the frame.**
+
+## The prompt movie: every button prompt as a PC key (ProjectLeonida/mandy)
+
+**Credit, and the licence.** The method, the movie's format and the generator are
+[ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) (`docs/prompt_glyphs.md`,
+`tools/pc_prompt_glyphs.py`, `tools/ps_prompt_glyphs.py`, `d3d12/crates/leonida-hle/src/modules/glyphs.rs`),
+which builds on NotRexed's original Leonida. mandy is **GPL-3.0**; the two ported Python
+modules say so in their headers and keep the port's provenance
+(`kalaga/promptgfx.py`, from `tools/ps_prompt_glyphs.py` — the SWF/GFX writer, `read_tags`,
+`exports_of`, `build_over`; `kalaga/promptpics.py`, from `tools/pc_prompt_glyphs.py` — the
+picture tracer, the shared-outline builder and the built-in key caps). `kalaga/promptmovie.py`
+is this project's glue (archive scan, meta, prepare, CLI); the runtime module
+(`crates/victory-hle/src/modules/promptmovie.rs`) is written against this tree's DirectStorage
+and device state, not copied.
+
+**What it does here.** The title draws every prompt from one Scaleform movie in `data.rpf`,
+`input_icons.gfx`: 28,148 bytes inflated, 38 vector sprites exported as
+`platform_xbsx.input_icons.Main_Button_<N>`. The HUD, map and generic movies load it once and
+pick `"platform_" + os + ".input_icons.Main_Button_" + iconID` for every prompt. `kalaga
+prepare` builds a movie with the same export and class names and the title's own non-drawing
+tags, but this PC's key caps and a mouse; the runtime answers the title's zlib DirectStorage
+read of the stream with it. No draw is patched, no game art is used, and the archive is never
+written.
+
+**What was changed from mandy.** The key map is `victory-gpu/src/keymap.rs`'s default (Enter,
+R, Space, F, Tab, Q, Ctrl, C, Esc, V, W/A/S/D, the arrows, the mouse's buttons and motion)
+instead of mandy's on-foot table; the stream is found by scanning the player's own `data.rpf`
+for the zlib stream that exports the 38 sprites instead of a fixed offset (0x117d7000 on this
+build, checked 2026-11-30); the movie is written beside `victory.exe` with a `.meta` naming the
+archive, offset and inflated size, which is what the runtime matches; the service is chosen by
+this tree's last-device state (`keymap::pc_last`) and the key caps stand down while it is on.
+
+**Switch.** `VICTORY_PC_PROMPT_MOVIE=<file>` or `0`; unset, it is on while `VICTORY_KBM_GTA=1`,
+as the caps are. Patch `patches/rdna/0145`. Docs: `docs/pc-prompts.md` ("The prompt movie").
+
+## Frame generation: whose work this is (rdna 0144, 2026-11-30)
+
+`VICTORY_FRAMEGEN` is a hand port, not a pulled patch. The runtime's frame
+generation — the FidelityFX frame-generation API loading and provider choice,
+the proxy swap chain, the recording of the upscale's depth/motion/constants,
+the HUD-less colour and the UI layer — is **Slaktarn700/SlaktarnVI**
+(`crates/victory-gpu/src/framegen.rs`, `crates/victory-gpu/src/framegen/inputs.rs`,
+`camera.rs`, `depth.rs`; <https://github.com/Slaktarn700/SlaktarnVI>, GPL-3.0
+like VIctory itself; read at commit `1afad58`, 2026-11-30). Its README's
+"FSR 3.1 is used by itself on cards that are not of the RX 9000 series" and
+its launcher are where `VICTORY_FSR_VERSION=3.1` and the 3.1.6/3.1.7 provider
+choice come from; the two-DLL layout next to the executable is its
+`linux/keep/fidelityfx/` arrangement. Changed here: this tree's upscale
+dispatch (`victory-hle`'s FidelityFX module) is the input source instead of a
+reimplemented FSR pass, the presenter's own copies and states instead of
+theirs, and the UI layer is found at this title's full-screen draw
+(`HostPipeline::over`) rather than by shader hash.
+
+**crossducking/RAZDA4A-XEN** is binary-only; no code was read. Its changelog's
+ideas are credited where used: a HUD-less colour captured beside the frame
+(here the title's pre-UI target, RAZDA's "3-slot" idea trimmed to what the
+proxy double-buffers), `VICTORY_FIDELITYFX_FRAMEGEN` kept as an alias of
+`VICTORY_FRAMEGEN`, `VICTORY_FRAMEGEN_HUDLESS` and `VICTORY_FRAMEGEN_AHEAD`
+as its names, and "the SDK's own frame-gen timing" in place of an EMA of ours
+(the FSR 3.1.7 provider times the pair; no EMA is added in `framegen.rs`).
+
+**foxhound** (`readmet3xt-lab/foxhound`) was read for design only — its DLSS
+frame-generation notes on what a presenter must do between two presented
+frames — and contributed no code to this port.
+
+**AMD's FidelityFX SDK 2.4.0** (MIT) supplies the API headers and the two
+signed DLLs, from AMD's official GPUOpen release
+(`Kits/FidelityFX/signedbin`); nothing AMD ships is committed here, and the
+launcher verifies each file's SHA-256 before use (`kalaga/fidelityfx.py`).
+
+## A recomp layer over the title's own code (rdna 0146, 2026-11-30)
+
+Not a port, and not upstream's: this tree's own framework for replacing the
+title's hot functions one at a time. No upstream repository was read for it.
+
+The premise is that the title's CPU code is already native x86-64 and already
+runs in our process, so there is nothing to recompile — but the console's
+model underneath it is what the PC pays for. Its writes into memory a card
+copy covers are guarded, opened and copied; its command lists are clamped.
+A *replacement* is one title function that stops doing that: verified bytes
+at its entry, a jump to code of ours, the same result written where the PC
+wants it.
+
+What the patch adds:
+
+* **one registry** (`crates/victory-loader/src/recomp/`): `Entry` with the
+  id, the RVA, the bytes verified, what the replacement does and its switch;
+  every patching module that already existed (`engine.rs`, `resolution.rs`,
+  `frame_rate.rs`, `descriptor_sites.rs`, `write_sites.rs`) declares its
+  entries and records what it installs, so one report at load names the lot;
+* **the title's function bounds** (`crates/victory-core/src/recomp.rs`,
+  `crates/victory-pe/src/image.rs`): its `.pdata`, 299,257 functions in this
+  build, shared by the loader and the write-watch handler;
+* **the hot list** (`crates/victory-gpu/src/sites.rs`,
+  `scripts/recompsites.py`): exact write-watch faults per instruction, per
+  function, with the blocks each opened and the handler's nanoseconds, plus
+  D3D12.X call sites sampled 1 in 16 and attributed to the title function
+  that made them — written to a file every five seconds and once more as the
+  benchmark window ends.
+
+The patch is off by itself: it changes no behaviour (Phase 0's proof is an
+A/B of the same build with the layer's registry only), and the attribution
+only runs in diagnostics builds with `VICTORY_RECOMP_SITES` set.
+
+### What the first measurement taught the meter
+
+Started at `main`, the meter counted the loading screens too: 80 % of 88,538
+faults in one window were Bink Video's decoder writing video frames into a
+buffer a card copy covers (`bink2scarlett.dll`, RVA `0x1c200`-`0x1ca6b`).
+The meter now counts only the measured benchmark window's frames when
+`VICTORY_BENCH` asks for one, so the hot list is the scene's and not the
+loading screen's.

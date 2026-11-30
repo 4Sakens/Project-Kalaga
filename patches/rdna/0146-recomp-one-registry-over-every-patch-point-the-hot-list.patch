@@ -1,0 +1,1795 @@
+From d0a2b58b578e854ff86927b04168352680175c17 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Mon, 30 Nov 2026 17:00:57 -0500
+Subject: [PATCH] recomp: one registry over every patch point, the title's
+ function bounds, and the hot list
+
+Phase 0 puts the nine patch sites that already existed behind one registry
+(Entry: id, RVA, bytes verified, what it does, its switch) with a load-time
+report and a build gate, and installs the title's .pdata so a write-watch
+fault can be named as the function that made it.
+
+Phase 1 adds the attribution meter: exact faults per instruction and function
+(blocks opened, handler time) and sampled D3D12.X call sites, written to a
+file every five seconds and once more at the end of a benchmark window. The
+meter counts only the measured window when VICTORY_BENCH asks for one: the
+first run proved why, with 80% of its faults in Bink Video's decoder while
+the loading screens played.
+---
+ apps/victory/src/run.rs                       |  21 +
+ crates/victory-core/src/lib.rs                |   3 +
+ crates/victory-core/src/recomp.rs             | 194 +++++++++
+ crates/victory-gpu/src/bench.rs               |  22 +-
+ crates/victory-gpu/src/draw.rs                |  10 +
+ crates/victory-gpu/src/host.rs                |   3 +
+ crates/victory-gpu/src/lib.rs                 |   4 +
+ crates/victory-gpu/src/list.rs                |   4 +
+ crates/victory-gpu/src/resource.rs            |   3 +
+ crates/victory-gpu/src/sites.rs               | 371 ++++++++++++++++++
+ crates/victory-gpu/src/watch.rs               |   3 +
+ crates/victory-loader/src/descriptor_sites.rs |  73 +++-
+ crates/victory-loader/src/engine.rs           |  40 ++
+ crates/victory-loader/src/frame_rate.rs       |  31 +-
+ crates/victory-loader/src/lib.rs              |   3 +
+ crates/victory-loader/src/recomp/mod.rs       | 363 +++++++++++++++++
+ crates/victory-loader/src/resolution.rs       |  53 ++-
+ crates/victory-loader/src/write_sites.rs      |  14 +
+ crates/victory-pe/src/image.rs                |  87 ++++
+ crates/victory-pe/src/lib.rs                  |   4 +-
+ 20 files changed, 1298 insertions(+), 8 deletions(-)
+ create mode 100644 crates/victory-core/src/recomp.rs
+ create mode 100644 crates/victory-gpu/src/sites.rs
+ create mode 100644 crates/victory-loader/src/recomp/mod.rs
+
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index 0f76f5a..ca99b1a 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -66,6 +66,10 @@ pub fn run(
+         Some(build) => println!("build          {} ({hash})", build.label),
+         None => println!("build          unknown ({hash})"),
+     }
++    // The recomp layer only ever runs against the known build (1.0.2.1):
++    // every replacement verifies its bytes, and every one is refused on any
++    // other build (docs/recomp.md).
++    victory_loader::recomp::begin(build.map(|build| build.label));
+     // The known build's Series S upscaler choice (victory-loader's
+     // `resolution`): both pickers return the title's own upscaler.
+     let upscaler_default = build.is_some()
+@@ -95,6 +99,19 @@ pub fn run(
+     // and their patched copy are not read again, and were held for the
+     // whole run (two blocks of 114.7 MB each for the title, in
+     // physical memory: run 65's memory map).
++    // The title's function bounds (its exception directory), so the write-watch
++    // handler can name the function a faulting instruction is in (the hot
++    // list, docs/recomp.md).
++    if execute {
++        match victory_loader::recomp::install_functions(
++            image.base(),
++            image.info().size_of_image as usize,
++            &original,
++        ) {
++            Ok(count) => println!("functions      {count} in the title's exception directory"),
++            Err(error) => println!("functions      none: the exception directory could not be read ({error})"),
++        }
++    }
+     let image_name = prepared.file_name();
+     drop(prepared);
+     drop(original);
+@@ -289,6 +306,10 @@ pub fn run(
+             }
+         }
+     }
++    // One line at load, naming every replaced function that is active.
++    if execute {
++        victory_loader::recomp::report();
++    }
+     if !execute {
+         println!("not executing (pass --execute to start the title)");
+         return Ok(());
+diff --git a/crates/victory-core/src/lib.rs b/crates/victory-core/src/lib.rs
+index 2c5f771..7043aff 100644
+--- a/crates/victory-core/src/lib.rs
++++ b/crates/victory-core/src/lib.rs
+@@ -8,6 +8,9 @@
+ 
+ pub mod config;
+ pub mod fuzz;
++/// The title's function bounds (its `.pdata`), shared by the loader that
++/// installs them and the runtime that attributes work to them.
++pub mod recomp;
+ pub mod logging;
+ pub mod policy;
+ 
+diff --git a/crates/victory-core/src/recomp.rs b/crates/victory-core/src/recomp.rs
+new file mode 100644
+index 0000000..b63b639
+--- /dev/null
++++ b/crates/victory-core/src/recomp.rs
+@@ -0,0 +1,194 @@
++//! The title's functions, as its own PE exception directory (`.pdata`) tells
++//! them: which image they are in, and where each starts and ends.
++//!
++//! Two sides need the same answer, and they cannot see each other's crates:
++//! the loader (which reads the exception directory at load) and the runtime's
++//! write-watch handler (which has the faulting instruction's address and must
++//! name the title function it belongs to). So the table lives here, in the
++//! crate both depend on: [`install`] once at load, [`function`] from the
++//! handler, [`site`] for an RVA.
++//!
++//! Nothing of the title's code is kept: bounds and RVAs only.
++
++use std::sync::{OnceLock, RwLock};
++
++/// One function of the title's code: its image RVAs, `[start, end)`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Function {
++    pub start: u32,
++    pub end: u32,
++}
++
++/// The functions of the title image, sorted by start.
++#[derive(Default)]
++struct Table {
++    base: usize,
++    size: usize,
++    /// Sorted by `start`, disjoint.
++    functions: Vec<Function>,
++}
++
++static TABLE: OnceLock<RwLock<Table>> = OnceLock::new();
++
++fn table() -> &'static RwLock<Table> {
++    TABLE.get_or_init(|| RwLock::new(Table::default()))
++}
++
++/// Installs the title image's functions: where its first byte is mapped
++/// (`base`), how long the image is (`size`), and the bounds the exception
++/// directory gives. Replaces any earlier table; called once per image.
++pub fn install(base: usize, size: usize, mut functions: Vec<Function>) {
++    functions.retain(|f| f.start < f.end);
++    functions.sort_unstable_by_key(|f| f.start);
++    functions.dedup_by_key(|f| f.start);
++    let mut table = table().write().unwrap_or_else(|e| e.into_inner());
++    table.base = base;
++    table.size = size;
++    table.functions = functions;
++}
++
++/// Whether a table is installed and not empty.
++pub fn installed() -> bool {
++    !table()
++        .read()
++        .unwrap_or_else(|e| e.into_inner())
++        .functions
++        .is_empty()
++}
++
++/// How many functions the table holds.
++pub fn count() -> usize {
++    table()
++        .read()
++        .unwrap_or_else(|e| e.into_inner())
++        .functions
++        .len()
++}
++
++/// The image RVA of an address in the title's image, if it is one.
++pub fn rva(address: usize) -> Option<u32> {
++    let table = table().read().unwrap_or_else(|e| e.into_inner());
++    if table.functions.is_empty() {
++        return None;
++    }
++    let offset = address.checked_sub(table.base)?;
++    (offset < table.size).then(|| u32::try_from(offset).ok()).flatten()
++}
++
++/// The function an address in the title's image belongs to, and the address's
++/// RVA. `None` outside the image, or where the exception directory has no
++/// function (data, or code without unwind data).
++pub fn function(address: usize) -> Option<(Function, u32)> {
++    let table = table().read().unwrap_or_else(|e| e.into_inner());
++    let offset = address.checked_sub(table.base)?;
++    if offset >= table.size {
++        return None;
++    }
++    let rva = u32::try_from(offset).ok()?;
++    let found = table
++        .functions
++        .binary_search_by(|f| {
++            if rva < f.start {
++                std::cmp::Ordering::Greater
++            } else if rva >= f.end {
++                std::cmp::Ordering::Less
++            } else {
++                std::cmp::Ordering::Equal
++            }
++        })
++        .ok()?;
++    Some((table.functions[found], rva))
++}
++
++/// The function holding `rva`, if any.
++pub fn at(rva: u32) -> Option<Function> {
++    let table = table().read().unwrap_or_else(|e| e.into_inner());
++    let found = table
++        .functions
++        .binary_search_by(|f| {
++            if rva < f.start {
++                std::cmp::Ordering::Greater
++            } else if rva >= f.end {
++                std::cmp::Ordering::Less
++            } else {
++                std::cmp::Ordering::Equal
++            }
++        })
++        .ok()?;
++    Some(table.functions[found])
++}
++
++/// Forgets the table (tests).
++pub fn clear() {
++    let mut table = table().write().unwrap_or_else(|e| e.into_inner());
++    *table = Table::default();
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The table is process-wide: these tests take a lock so they do not
++    /// install over each other.
++    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
++
++    fn with_functions(functions: Vec<Function>, f: impl FnOnce()) {
++        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
++        clear();
++        install(0x1000_0000, 0x20_0000, functions);
++        f();
++        clear();
++    }
++
++    #[test]
++    fn an_address_finds_its_function_and_rva() {
++        with_functions(
++            vec![
++                Function { start: 0x100, end: 0x180 },
++                Function { start: 0x200, end: 0x2f0 },
++                // Out of order on purpose: install sorts.
++                Function { start: 0x40, end: 0x60 },
++            ],
++            || {
++                assert!(installed());
++                assert_eq!(count(), 3);
++                let (found, at_rva) = function(0x1000_0120).unwrap();
++                assert_eq!(found, Function { start: 0x100, end: 0x180 });
++                assert_eq!(at_rva, 0x120);
++                assert_eq!(at(0x2ef).map(|f| f.start), Some(0x200));
++                assert_eq!(at(0x2f0), None);
++                assert_eq!(rva(0x1000_0010), Some(0x10));
++            },
++        );
++    }
++
++    #[test]
++    fn outside_the_image_or_between_functions_is_none() {
++        with_functions(vec![Function { start: 0x100, end: 0x180 }], || {
++            assert!(function(0x0fff_ffff).is_none(), "before the image");
++            assert!(function(0x1020_0000).is_none(), "past its size");
++            // A gap: data or code the exception directory does not cover.
++            assert!(function(0x1000_0181).is_none());
++            assert!(rva(0x1020_0000).is_none());
++        });
++    }
++
++    #[test]
++    fn empty_functions_are_dropped_and_nothing_is_claimed_without_a_table() {
++        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
++        clear();
++        assert!(!installed());
++        assert_eq!(rva(0x1000_0100), None);
++        assert_eq!(function(0x1000_0100), None);
++        install(
++            0x1000_0000,
++            0x1000,
++            vec![
++                Function { start: 0x200, end: 0x200 },
++                Function { start: 0x300, end: 0x100 },
++            ],
++        );
++        assert_eq!(count(), 0);
++        clear();
++    }
++}
+diff --git a/crates/victory-gpu/src/bench.rs b/crates/victory-gpu/src/bench.rs
+index 0c1db18..d170e3a 100644
+--- a/crates/victory-gpu/src/bench.rs
++++ b/crates/victory-gpu/src/bench.rs
+@@ -28,7 +28,7 @@
+ 
+ use std::sync::Mutex;
+ use std::sync::OnceLock;
+-use std::sync::atomic::Ordering;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::Instant;
+ 
+ /// A frame with fewer draws than this is a menu, a loading screen or a
+@@ -89,6 +89,16 @@ pub(crate) fn tracking() -> bool {
+     })
+ }
+ 
++/// Whether the write-watch attribution counts what it sees now.  With a
++/// benchmark window asked for, only the measured frames are the scene's: the
++/// loading screens play videos, and a video decoder's writes are not the
++/// boat's.  Without a window, everything a run does is counted.
++static COUNTING: AtomicBool = AtomicBool::new(true);
++
++pub(crate) fn counting() -> bool {
++    COUNTING.load(Ordering::Relaxed)
++}
++
+ /// The title's frame (`frame::presented`) when the world was first reached -
+ /// the first presented frame with 1000+ draws.  The input tape rebases its
+ /// recording on it, so a replay starts at the same frame whatever the load
+@@ -196,6 +206,7 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
+     }
+     let Some(asked) = asked() else {
+         // A replay without a benchmark: only the world's frame is wanted.
++        COUNTING.store(true, Ordering::Relaxed);
+         let mut run = RUN.lock().unwrap_or_else(|e| e.into_inner());
+         let run = run.get_or_insert_with(Run::default);
+         let frame = run.frames;
+@@ -217,6 +228,7 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
+     let (prep, idle) = counters(&mut run.seen);
+     match run.stage {
+         Stage::Waiting => {
++            COUNTING.store(false, Ordering::Relaxed);
+             if draws >= WORLD_DRAWS {
+                 // The tape's clock, not the frames presented so far: an input
+                 // record is stamped with `frame::presented()`, so the anchor
+@@ -235,6 +247,7 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
+             }
+         }
+         Stage::Warming => {
++            COUNTING.store(false, Ordering::Relaxed);
+             run.warm += 1;
+             if run.warm >= asked.warm {
+                 run.stage = Stage::Measuring;
+@@ -249,6 +262,7 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
+             }
+         }
+         Stage::Measuring => {
++            COUNTING.store(true, Ordering::Relaxed);
+             run.totals.frames += 1;
+             run.totals.drawn += draws;
+             run.totals.prep += prep;
+@@ -281,11 +295,15 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
+                     // The measurement is written; the run has nothing left to
+                     // show.  Ending here keeps every booking the length the
+                     // window asks for, not a time-out's.
++                    #[cfg(feature = "diagnostics")]
++                    crate::sites::write_if_asked();
+                     std::process::exit(0);
+                 }
+             }
+         }
+-        Stage::Done => {}
++        Stage::Done => {
++            COUNTING.store(false, Ordering::Relaxed);
++        }
+     }
+ }
+ 
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 7b981b9..9f0843f 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -1559,6 +1559,8 @@ impl State {
+     }
+ 
+     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
++        #[cfg(feature = "diagnostics")]
++        crate::sites::call(crate::sites::Api::SetTable);
+         set(self.roots(compute), slot, Root::Table(handle));
+     }
+ 
+@@ -1567,6 +1569,8 @@ impl State {
+     }
+ 
+     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
++        #[cfg(feature = "diagnostics")]
++        crate::sites::call(crate::sites::Api::SetConstants);
+         let roots = self.roots(compute);
+         let s = slot as usize;
+         if !matches!(roots.get(s), Some(Root::Constants(_))) {
+@@ -4628,6 +4632,8 @@ impl State {
+         first: u32,
+         first_instance: u32,
+     ) {
++        #[cfg(feature = "diagnostics")]
++        crate::sites::call(crate::sites::Api::Draw);
+         self.window = None;
+         #[cfg(feature = "diagnostics")]
+         self.trace("draw", vertices, first);
+@@ -4813,6 +4819,8 @@ impl State {
+         base: i32,
+         first_instance: u32,
+     ) {
++        #[cfg(feature = "diagnostics")]
++        crate::sites::call(crate::sites::Api::DrawIndexed);
+         self.window = None;
+         #[cfg(feature = "diagnostics")]
+         self.trace("indexed", indices, first);
+@@ -4972,6 +4980,8 @@ impl State {
+         arguments: u64,
+         count: Option<u64>,
+     ) -> bool {
++        #[cfg(feature = "diagnostics")]
++        crate::sites::call(crate::sites::Api::ExecuteIndirect);
+         // Skip before the argument clamp can mutate the indirect buffer.
+         #[cfg(feature = "diagnostics")]
+         if crate::pipeline::is_skipped(self.pipeline as This) {
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 1c984cf..6a482dd 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -10367,6 +10367,9 @@ impl Meter {
+                     );
+                     traffic::line(copy_stats_frames);
+                     crate::copystat::log(copy_stats_frames);
++                    // The recomp layer's attribution, for the run's report
++                    // (`VICTORY_RECOMP_SITES`, docs/recomp.md).
++                    crate::sites::write_if_asked();
+                     for (why, n) in drops.iter().take(40) {
+                         tracing::info!(
+                             "dropped {:.1}/frame without a host pipeline: {why}",
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index db502c6..70597ba 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -40,6 +40,10 @@ pub mod keymap;
+ mod copystat;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod faultbook;
++/// Attribution of the runtime's work to the title functions that cause it
++/// (`VICTORY_RECOMP_SITES`; diagnostics builds: `docs/recomp.md`).
++#[cfg(windows)]
++mod sites;
+ #[cfg(windows)]
+ mod cores;
+ pub mod descriptor;
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index 33a24ff..ba0bc80 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -1926,12 +1926,14 @@ mod state {
+         first: u32,
+         first_instance: u32,
+     ) {
++        crate::sites::call(crate::sites::Api::Draw);
+         super::count_draw();
+         with_state(this, |list, s| {
+             s.draw(list, vertices, instances, first, first_instance)
+         });
+     }
+     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
++        crate::sites::call(crate::sites::Api::Dispatch);
+         super::count_dispatch();
+         with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
+     }
+@@ -1971,6 +1973,7 @@ mod state {
+         base: i32,
+         first_instance: u32,
+     ) {
++        crate::sites::call(crate::sites::Api::DrawIndexed);
+         super::count_draw();
+         with_state(this, |list, s| {
+             s.draw_indexed(list, indices, instances, first, base, first_instance)
+@@ -2047,6 +2050,7 @@ extern "system" fn execute_indirect(
+     count: This,
+     count_offset: u64,
+ ) {
++    crate::sites::call(crate::sites::Api::ExecuteIndirect);
+     count_draw();
+     TOTALS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     let Some((stride, args)) = crate::signature::layout(signature) else {
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index ac536b7..cccc21b 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -3251,6 +3251,7 @@ pub(crate) extern "system" fn create_committed(
+     iid: *const Iid,
+     out: *mut This,
+ ) -> HRESULT {
++    crate::sites::call(crate::sites::Api::CreateCommitted);
+     // SAFETY: the title passes both descriptions (null is tolerated).
+     let (Some(&heap), Some(&desc)) = (unsafe { (heap.as_ref(), desc.as_ref()) }) else {
+         return E_INVALIDARG;
+@@ -3563,6 +3564,7 @@ pub(crate) extern "system" fn create_placed(
+     iid: *const Iid,
+     out: *mut This,
+ ) -> HRESULT {
++    crate::sites::call(crate::sites::Api::CreatePlaced);
+     // SAFETY: the title passes a description (null is tolerated).
+     let Some(&desc) = (unsafe { desc.as_ref() }) else {
+         return E_INVALIDARG;
+@@ -3615,6 +3617,7 @@ extern "system" fn resource_release(this: This) -> u32 {
+ /// Memory is always mapped (subresources are not told apart yet); a null
+ /// `out` only asks for residency.
+ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
++    crate::sites::call(crate::sites::Api::Map);
+     if !out.is_null() {
+         // SAFETY: checked non-null; the title passes room for a pointer.
+         unsafe { out.write(resource(this).data()) };
+diff --git a/crates/victory-gpu/src/sites.rs b/crates/victory-gpu/src/sites.rs
+new file mode 100644
+index 0000000..a70445b
+--- /dev/null
++++ b/crates/victory-gpu/src/sites.rs
+@@ -0,0 +1,371 @@
++//! Attribution: which of the title's functions make the runtime work
++//! (`VICTORY_RECOMP_SITES=<file>`; diagnostics builds only).
++//!
++//! The runtime's per-frame CPU cost is mostly its write watch: a guard fault
++//! for every write the title makes into memory a card copy covers, the block
++//! opened by it, and the copy refreshed later. `docs/recomp.md` needs to know
++//! *whose* writes those are, and which title code calls the D3D12.X methods
++//! that cost the rest.
++//!
++//! - [`fault`] is called by the write-watch handler with the faulting
++//!   instruction's address (Windows reports it) and the time the open took;
++//!   faults are grouped by the title function the address falls in, using
++//!   the exception directory the loader installed in
++//!   [`victory_core::recomp`].
++//! - [`call`] is called at the top of the D3D12.X methods that matter and
++//!   samples the stack for the first return address inside the title's image
++//!   (1 call in [`SAMPLE`]: an exact caller for a sample, not for every
++//!   call).
++//!
++//! Once every five-second frame report the tables are written to the file as
++//! plain lines, so a run that ends itself at the benchmark's window still
++//! leaves them behind:
++//!
++//! ```text
++//! f <function start> <function end> <rip rva> <faults> <handler ns> <blocks opened> <module> <offset>
++//! c <api> <function start> <function end> <caller rva> <samples>
++//! ```
++//!
++//! Addresses are image RVAs; `0 0` for a function the exception directory
++//! does not cover. `module` is `.` for the title's own image and the DLL's
++//! file name for a write from outside it (the title ships its own DLLs, and
++//! the runtime's own code is a module too), with the offset in that module:
++//! a fault the title's image does not explain is never left unnamed. Nothing
++//! of the title's code is kept.
++
++#[cfg(feature = "diagnostics")]
++pub(crate) use meter::{call, fault, write_if_asked};
++
++/// The D3D12.X methods sampled, by name in the report.
++#[derive(Clone, Copy)]
++pub(crate) enum Api {
++    ExecuteIndirect = 0,
++    DrawIndexed = 1,
++    Draw = 2,
++    Dispatch = 3,
++    CreateCommitted = 4,
++    CreatePlaced = 5,
++    Map = 6,
++    SetConstants = 7,
++    SetTable = 8,
++}
++
++impl Api {
++    #[cfg(feature = "diagnostics")]
++    fn name(self) -> &'static str {
++        match self {
++            Api::ExecuteIndirect => "ExecuteIndirect",
++            Api::DrawIndexed => "DrawIndexedInstanced",
++            Api::Draw => "DrawInstanced",
++            Api::Dispatch => "Dispatch",
++            Api::CreateCommitted => "CreateCommittedResource",
++            Api::CreatePlaced => "CreatePlacedResource",
++            Api::Map => "Map",
++            Api::SetConstants => "SetGraphicsRoot32BitConstants",
++            Api::SetTable => "SetGraphicsRootDescriptorTable",
++        }
++    }
++
++    /// The method a stored value names, for the report.
++    #[cfg(feature = "diagnostics")]
++    fn from_index(value: u64) -> Api {
++        match value {
++            0 => Api::ExecuteIndirect,
++            1 => Api::DrawIndexed,
++            2 => Api::Draw,
++            3 => Api::Dispatch,
++            4 => Api::CreateCommitted,
++            5 => Api::CreatePlaced,
++            7 => Api::SetConstants,
++            8 => Api::SetTable,
++            _ => Api::Map,
++        }
++    }
++}
++
++#[cfg(not(feature = "diagnostics"))]
++pub(crate) fn fault(_rip: usize, _opened: usize, _ns: u64) {}
++
++#[cfg(not(feature = "diagnostics"))]
++pub(crate) fn call(_api: Api) {}
++
++#[cfg(not(feature = "diagnostics"))]
++pub(crate) fn write_if_asked() {}
++
++#[cfg(feature = "diagnostics")]
++mod meter {
++    use super::Api;
++    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++    use std::sync::OnceLock;
++
++    /// One write fault in 1 is sampled for the D3D12 call sites (faults are
++    /// counted exactly: the handler already has the address).
++    pub(super) const SAMPLE: u64 = 16;
++
++    const FAULT_ROWS: usize = 4096;
++    const CALL_ROWS: usize = 1024;
++    const PROBE: usize = 8;
++
++    struct FaultRow {
++        /// The faulting instruction's address plus one (0: unused).
++        key: AtomicU64,
++        /// The function's `[start, end)` RVAs, packed; 0 when unknown.
++        function: AtomicU64,
++        count: AtomicU64,
++        ns: AtomicU64,
++        opened: AtomicU64,
++    }
++
++    impl FaultRow {
++        const fn new() -> Self {
++            Self {
++                key: AtomicU64::new(0),
++                function: AtomicU64::new(0),
++                count: AtomicU64::new(0),
++                ns: AtomicU64::new(0),
++                opened: AtomicU64::new(0),
++            }
++        }
++    }
++
++    struct CallRow {
++        /// The caller's address plus one (0: unused).
++        key: AtomicU64,
++        /// The method, as [`Api`].
++        api: AtomicU64,
++        count: AtomicU64,
++    }
++
++    impl CallRow {
++        const fn new() -> Self {
++            Self {
++                key: AtomicU64::new(0),
++                api: AtomicU64::new(0),
++                count: AtomicU64::new(0),
++            }
++        }
++    }
++
++    static FAULTS: [FaultRow; FAULT_ROWS] = [const { FaultRow::new() }; FAULT_ROWS];
++    static CALLS: [CallRow; CALL_ROWS] = [const { CallRow::new() }; CALL_ROWS];
++    /// Faults that found no room in the table (reported, so a full table is
++    /// never mistaken for the whole picture).
++    static DROPPED: AtomicU64 = AtomicU64::new(0);
++    static SAMPLED: AtomicU64 = AtomicU64::new(0);
++    static ON: AtomicBool = AtomicBool::new(false);
++
++    /// Whether the meter runs: `VICTORY_RECOMP_SITES` names a file.
++    fn on() -> bool {
++        static ASKED: OnceLock<bool> = OnceLock::new();
++        *ASKED.get_or_init(|| {
++            let asked = std::env::var_os("VICTORY_RECOMP_SITES").is_some_and(|v| !v.is_empty());
++            ON.store(asked, Relaxed);
++            asked
++        })
++    }
++
++    fn hash(address: usize) -> usize {
++        (address as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize
++    }
++
++    fn packed(rip: usize) -> Option<u64> {
++        victory_core::recomp::function(rip).map(|(f, _)| u64::from(f.start) << 32 | u64::from(f.end))
++    }
++
++    /// One guard fault at `rip`: `opened` blocks were opened by it, `ns` was
++    /// spent in the handler.
++    pub(crate) fn fault(rip: usize, opened: usize, ns: u64) {
++        if !on() || !crate::bench::counting() {
++            return;
++        }
++        let key = rip as u64 + 1;
++        let first = hash(rip) % FAULT_ROWS;
++        for step in 0..PROBE {
++            let row = &FAULTS[(first + step) % FAULT_ROWS];
++            let there = row.key.load(Relaxed);
++            if there == key {
++                row.count.fetch_add(1, Relaxed);
++                row.ns.fetch_add(ns, Relaxed);
++                row.opened.fetch_add(opened as u64, Relaxed);
++                if row.function.load(Relaxed) == 0
++                    && let Some(function) = packed(rip)
++                {
++                    row.function.store(function, Relaxed);
++                }
++                return;
++            }
++            if there == 0
++                && row
++                    .key
++                    .compare_exchange(0, key, Relaxed, Relaxed)
++                    .is_ok()
++            {
++                row.count.fetch_add(1, Relaxed);
++                row.ns.fetch_add(ns, Relaxed);
++                row.opened.fetch_add(opened as u64, Relaxed);
++                if let Some(function) = packed(rip) {
++                    row.function.store(function, Relaxed);
++                }
++                return;
++            }
++        }
++        DROPPED.fetch_add(1, Relaxed);
++    }
++
++    /// The first return address on the stack that lies in the title's image:
++    /// the title code that called us.
++    #[inline(never)]
++    fn title_caller() -> Option<usize> {
++        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
++        let mut frames = [std::ptr::null_mut(); 12];
++        // SAFETY: an array of addresses, sized; the walk writes only into it.
++        let n = unsafe {
++            RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
++        } as usize;
++        frames[..n.min(frames.len())]
++            .iter()
++            .map(|f| *f as usize)
++            .find(|f| victory_core::recomp::function(*f).is_some())
++    }
++
++    /// One D3D12.X call of `api` (sampled: see [`SAMPLE`]).
++    pub(crate) fn call(api: Api) {
++        if !on() || !crate::bench::counting() {
++            return;
++        }
++        if SAMPLED.fetch_add(1, Relaxed) % SAMPLE != 0 {
++            return;
++        }
++        let Some(rip) = title_caller() else {
++            return;
++        };
++        let key = rip as u64 + 1;
++        let first = hash(rip) % CALL_ROWS;
++        for step in 0..PROBE {
++            let row = &CALLS[(first + step) % CALL_ROWS];
++            let there = row.key.load(Relaxed);
++            if there == key {
++                row.count.fetch_add(1, Relaxed);
++                return;
++            }
++            if there == 0
++                && row
++                    .key
++                    .compare_exchange(0, key, Relaxed, Relaxed)
++                    .is_ok()
++            {
++                row.api.store(api as u64, Relaxed);
++                row.count.fetch_add(1, Relaxed);
++                return;
++            }
++        }
++        DROPPED.fetch_add(1, Relaxed);
++    }
++
++    /// The module an address is in, and where in it: its file name and the
++    /// offset from the module's base.
++    fn module_of(address: usize) -> Option<(String, usize)> {
++        use windows_sys::Win32::System::LibraryLoader::{
++            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++            GetModuleFileNameW, GetModuleHandleExW,
++        };
++        const FLAGS: u32 =
++            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
++        let mut module = std::ptr::null_mut();
++        let mut name = [0u16; 1024];
++        // SAFETY: an address, and room for the answers.
++        let n = unsafe {
++            if GetModuleHandleExW(FLAGS, address as *const u16, &mut module) == 0 {
++                return None;
++            }
++            GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32)
++        } as usize;
++        let path = String::from_utf16_lossy(&name[..n]);
++        let file = path.rsplit(['\\', '/']).next()?.to_owned();
++        (!file.is_empty()).then(|| (file, address.saturating_sub(module as usize)))
++    }
++
++    /// Writes the tables to `VICTORY_RECOMP_SITES`'s file, if it named one.
++    /// Called from the frame report; a rewrite, not an append.
++    pub(crate) fn write_if_asked() {
++        static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
++        let Some(file) = FILE.get_or_init(|| {
++            let path = std::path::PathBuf::from(std::env::var_os("VICTORY_RECOMP_SITES")?);
++            if path.as_os_str().is_empty() {
++                return None;
++            }
++            match victory_core::ensure_outside_repo(&path) {
++                Ok(()) => Some(path),
++                Err(error) => {
++                    tracing::warn!(%error, "VICTORY_RECOMP_SITES: not written");
++                    None
++                }
++            }
++        }) else {
++            return;
++        };
++        if !on() {
++            return;
++        }
++        let rva = |address: usize| victory_core::recomp::rva(address).unwrap_or(0);
++        let mut out = String::with_capacity(256 << 10);
++        out.push_str("# victory recomp sites: faulting instructions of the title's, by function,\n");
++        out.push_str("# and sampled D3D12.X call sites. f <function start> <function end> <rip rva> <faults> <handler ns> <blocks opened>\n");
++        out.push_str("# c <api> <function start> <function end> <caller rva> <samples>\n");
++        out.push_str("# counted: the measured benchmark window only when VICTORY_BENCH asks for one\n");
++        out.push_str(&format!(
++            "# functions {}; call samples 1 in {}; dropped {}\n",
++            if victory_core::recomp::installed() {
++                victory_core::recomp::count()
++            } else {
++                0
++            },
++            SAMPLE,
++            DROPPED.load(Relaxed)
++        ));
++        for row in &FAULTS {
++            let key = row.key.load(Relaxed);
++            if key == 0 {
++                continue;
++            }
++            let rip = (key - 1) as usize;
++            let function = row.function.load(Relaxed);
++            let (module, offset) = match victory_core::recomp::rva(rip) {
++                Some(rva) => (".".to_owned(), rva as usize),
++                None => module_of(rip).unwrap_or_else(|| ("?".to_owned(), rip)),
++            };
++            out.push_str(&format!(
++                "f {} {} {} {} {} {} {} {}\n",
++                function >> 32,
++                function & 0xffff_ffff,
++                rva(rip),
++                row.count.load(Relaxed),
++                row.ns.load(Relaxed),
++                row.opened.load(Relaxed),
++                module,
++                offset,
++            ));
++        }
++        for row in &CALLS {
++            let key = row.key.load(Relaxed);
++            if key == 0 {
++                continue;
++            }
++            let rip = (key - 1) as usize;
++            let function = packed(rip).unwrap_or(0);
++            let api = Api::from_index(row.api.load(Relaxed));
++            out.push_str(&format!(
++                "c {} {} {} {} {}\n",
++                api.name(),
++                function >> 32,
++                function & 0xffff_ffff,
++                rva(rip),
++                row.count.load(Relaxed),
++            ));
++        }
++        if let Err(error) = std::fs::write(file, &out) {
++            static ONCE: std::sync::Once = std::sync::Once::new();
++            ONCE.call_once(|| tracing::warn!(%error, file = %file.display(), "VICTORY_RECOMP_SITES: not written"));
++        }
++    }
++}
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 257b66a..8af8106 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -4131,6 +4131,9 @@ pub(crate) fn install() {
+                     let held = began.elapsed().saturating_sub(waited).as_nanos() as u64;
+                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
+                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
++                    // Who wrote it: the title function the faulting instruction is in
++                    // (`VICTORY_RECOMP_SITES`, docs/recomp.md).
++                    crate::sites::fault(r.ExceptionAddress as usize, opened as usize, waited.as_nanos().min(u128::from(u64::MAX)) as u64 + held);
+                 }
+                 return EXCEPTION_CONTINUE_EXECUTION;
+             }
+diff --git a/crates/victory-loader/src/descriptor_sites.rs b/crates/victory-loader/src/descriptor_sites.rs
+index 083808e..642961a 100644
+--- a/crates/victory-loader/src/descriptor_sites.rs
++++ b/crates/victory-loader/src/descriptor_sites.rs
+@@ -129,7 +129,7 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
+     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+     let mut room: Option<(usize, usize)> = None;
+     let mut out = Vec::new();
+-    for site in sites {
++    for (index, site) in sites.iter().enumerate() {
+         let done = (|| {
+             if site.window.checked_add(site.bytes.len()).is_none_or(|end| end > size) || site.store + site.len > site.bytes.len() {
+                 return Hooked::Failed("outside the image");
+@@ -172,6 +172,9 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
+             *used += body.len().next_multiple_of(16);
+             Hooked::Done
+         })();
++        if done == Hooked::Done && let Some(entry) = REPLACED.get(index) {
++            crate::recomp::install(entry);
++        }
+         let offset = format_args!("{:#x}", site.window + site.store);
+         match done {
+             Hooked::Done => tracing::info!(site = %offset, "renderer port 2: the title's descriptor record store at title+site patched to tell the layer its slot (VICTORY_PORT_DESCRIPTORS)"),
+@@ -230,6 +233,66 @@ pub const COPY_128: Site = Site {
+     ],
+ };
+ 
++/// The catalogue of the renderer's descriptor sites this module replaces,
++/// for the replaced-function registry ([`crate::recomp`], `docs/recomp.md`).
++/// The bytes are the window's, checked by [`apply`] and [`apply_copies`].
++pub static REPLACED: &[crate::recomp::Entry] = &[
++    crate::recomp::Entry::place(
++        "descriptor-sites::store-1",
++        SITES[0].window,
++        "VICTORY_PORT_DESCRIPTORS",
++        "a table filler's record store, made to mark its slot",
++    ),
++    crate::recomp::Entry::place(
++        "descriptor-sites::store-2",
++        SITES[1].window,
++        "VICTORY_PORT_DESCRIPTORS",
++        "a table filler's record store, made to mark its slot",
++    ),
++    crate::recomp::Entry::place(
++        "descriptor-sites::store-3",
++        SITES[2].window,
++        "VICTORY_PORT_DESCRIPTORS",
++        "a table filler's record store, made to mark its slot",
++    ),
++    crate::recomp::Entry::place(
++        "descriptor-sites::store-4",
++        SITES[3].window,
++        "VICTORY_PORT_DESCRIPTORS",
++        "a table filler's record store, made to mark its slot",
++    ),
++    crate::recomp::Entry::place(
++        "descriptor-sites::store-5",
++        SITES[4].window,
++        "VICTORY_PORT_DESCRIPTORS",
++        "a table filler's record store, made to mark its slot",
++    ),
++    crate::recomp::Entry::place(
++        "descriptor-sites::store-6",
++        SITES[5].window,
++        "VICTORY_PORT_DESCRIPTORS",
++        "a table filler's record store, made to mark its slot",
++    ),
++    crate::recomp::Entry::place(
++        "descriptor-sites::copy-call-1",
++        COPY_CALLS[0].window,
++        "VICTORY_PORT_COPIES",
++        "the frame allocator's memcpy call, made to mark the slots it writes",
++    ),
++    crate::recomp::Entry::place(
++        "descriptor-sites::copy-call-2",
++        COPY_CALLS[1].window,
++        "VICTORY_PORT_COPIES",
++        "the frame allocator's second memcpy call, made to mark the slots it writes",
++    ),
++    crate::recomp::Entry::place(
++        "descriptor-sites::copy-128",
++        COPY_128.window,
++        "VICTORY_PORT_COPIES",
++        "the frame allocator's 128-byte table copy, made to mark its four slots",
++    ),
++];
++
+ /// The code at `to` for [`COPY_128`] at `at` (its 9 bytes replaced): the last
+ /// two stores, the four slots of `[rbx..rbx+128)` marked if they lie in the
+ /// heap, back to the `mov rcx, r15`.
+@@ -317,7 +380,7 @@ fn place_for(at: usize, body: &[u8], room: &mut Option<(usize, usize)>) -> Optio
+ pub unsafe fn apply_copies(base: usize, size: usize, marks: usize, hook: usize) -> Vec<Hooked> {
+     let mut room: Option<(usize, usize)> = None;
+     let mut out = Vec::new();
+-    for site in &COPY_CALLS {
++    for (index, site) in COPY_CALLS.iter().enumerate() {
+         let done = (|| {
+             if site.window.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
+                 return Hooked::Failed("outside the image");
+@@ -346,10 +409,16 @@ pub unsafe fn apply_copies(base: usize, size: usize, marks: usize, hook: usize)
+             }
+             Hooked::Done
+         })();
++        if done == Hooked::Done && let Some(entry) = REPLACED.get(6 + index) {
++            crate::recomp::install(entry);
++        }
+         say(site.window + site.call, done, "the title's memcpy of descriptor tables");
+         out.push(done);
+     }
+     let done = copy_128(base, size, marks, &COPY_128, &mut room);
++    if done == Hooked::Done && let Some(entry) = REPLACED.get(8) {
++        crate::recomp::install(entry);
++    }
+     say(COPY_128.window + COPY_128.store, done, "the title's 128-byte copy of a descriptor table");
+     out.push(done);
+     out
+diff --git a/crates/victory-loader/src/engine.rs b/crates/victory-loader/src/engine.rs
+index 58d5949..cec53a3 100644
+--- a/crates/victory-loader/src/engine.rs
++++ b/crates/victory-loader/src/engine.rs
+@@ -346,6 +346,41 @@ pub const VEHICLE_LOD_BIAS: Site = Site {
+ 
+ /// Replacement bytes for [`VOLUMETRIC_RES`]: NOPs out `setg al` (`+16..+19`)
+ /// so `eax` remains `0`, fixing resolution to `128` and mip count to `7`.
++/// The catalogue of the engine settings this module replaces, for the
++/// replaced-function registry ([`crate::recomp`], `docs/recomp.md`).
++pub static REPLACED: &[crate::recomp::Entry] = &[
++    crate::recomp::Entry::of(
++        "engine::shadow-res",
++        &SHADOW_RES,
++        "VICTORY_LOW_SHADOWS",
++        "the shadow map resolution the title asks for, replaced with the preset's tier",
++    ),
++    crate::recomp::Entry::of(
++        "engine::volumetric-res",
++        &VOLUMETRIC_RES,
++        "VICTORY_LOW_VOLUMETRIC",
++        "the volumetric map resolution and mip count the title sets",
++    ),
++    crate::recomp::Entry::of(
++        "engine::lod-scale",
++        &LOD_SCALE,
++        "VICTORY_LOD_SCALE",
++        "the world LOD scale the settings applier reads",
++    ),
++    crate::recomp::Entry::of(
++        "engine::small-cull",
++        &SMALL_CULL,
++        "VICTORY_SMALL_CULL",
++        "the small-object cull threshold the settings applier reads",
++    ),
++    crate::recomp::Entry::of(
++        "engine::vehicle-lod-bias",
++        &VEHICLE_LOD_BIAS,
++        "VICTORY_VEHICLE_LOD_BIAS",
++        "the vehicle LOD bias the settings applier reads",
++    ),
++];
++
+ pub fn low_volumetric_code() -> Vec<u8> {
+     let mut code = VOLUMETRIC_RES.bytes.to_vec();
+     code[16..19].copy_from_slice(&[0x90, 0x90, 0x90]);
+@@ -409,6 +444,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
+         let offset = format!("{:#x}", SHADOW_RES.at);
+         match done {
+             Patched::Done => {
++                crate::recomp::install_site(SHADOW_RES.at, SHADOW_RES.bytes);
+                 tracing::info!(site = %offset, preset = preset.label(), "engine: low shadows patched")
+             }
+             Patched::Differs => {
+@@ -435,6 +471,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
+         let offset = format!("{:#x}", VOLUMETRIC_RES.at);
+         match done {
+             Patched::Done => {
++                crate::recomp::install_site(VOLUMETRIC_RES.at, VOLUMETRIC_RES.bytes);
+                 tracing::info!(site = %offset, "engine: low volumetric patched (128px / 7 mips)")
+             }
+             Patched::Differs => {
+@@ -461,6 +498,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
+         let dist_m = scale.clamp(0.0, 1.0) * 950.0 + 50.0;
+         match done {
+             Patched::Done => {
++                crate::recomp::install_site(LOD_SCALE.at, LOD_SCALE.bytes);
+                 tracing::info!(site = %offset, scale, dist_m, "engine: world LOD scale patched")
+             }
+             Patched::Differs => {
+@@ -486,6 +524,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
+         let offset = format!("{:#x}", SMALL_CULL.at);
+         match done {
+             Patched::Done => {
++                crate::recomp::install_site(SMALL_CULL.at, SMALL_CULL.bytes);
+                 tracing::info!(site = %offset, threshold, "engine: small-object cull threshold patched")
+             }
+             Patched::Differs => {
+@@ -511,6 +550,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
+         let offset = format!("{:#x}", VEHICLE_LOD_BIAS.at);
+         match done {
+             Patched::Done => {
++                crate::recomp::install_site(VEHICLE_LOD_BIAS.at, VEHICLE_LOD_BIAS.bytes);
+                 tracing::info!(site = %offset, bias, "engine: vehicle LOD bias patched")
+             }
+             Patched::Differs => {
+diff --git a/crates/victory-loader/src/frame_rate.rs b/crates/victory-loader/src/frame_rate.rs
+index f9baa3d..ef07579 100644
+--- a/crates/victory-loader/src/frame_rate.rs
++++ b/crates/victory-loader/src/frame_rate.rs
+@@ -142,6 +142,32 @@ pub const SITES: [Site; 3] = [
+     },
+ ];
+ 
++/// The catalogue of the frame-rate reads this module replaces, for the
++/// replaced-function registry ([`crate::recomp`], `docs/recomp.md`).
++pub static REPLACED: &[crate::recomp::Entry] = &[
++    crate::recomp::Entry::at(
++        "frame-rate::settings-load",
++        SITES[0].at,
++        SITES[0].bytes,
++        "VICTORY_FRAME_INTERVAL_MS",
++        "the title's read of its own frame rate setting (first site)",
++    ),
++    crate::recomp::Entry::at(
++        "frame-rate::settings-load-2",
++        SITES[1].at,
++        SITES[1].bytes,
++        "VICTORY_FRAME_INTERVAL_MS",
++        "the title's read of its own frame rate setting (second site)",
++    ),
++    crate::recomp::Entry::at(
++        "frame-rate::sim-rate",
++        SITES[2].at,
++        SITES[2].bytes,
++        "VICTORY_FRAME_INTERVAL_MS",
++        "the shortest simulation step the timers are made with",
++    ),
++];
++
+ /// Title data worth seeing while it runs (`VICTORY_TIMER_LOG=1`): the frame
+ /// time (+0x98f84ac) and the limiter's flag (+0x7453ec9).
+ pub const FRAME_US: usize = 0x98f84ac;
+@@ -215,7 +241,10 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
+             })();
+             let offset = format_args!("{:#x}", site.at);
+             match done {
+-                Patched::Done => tracing::info!(site = %offset, kind = ?site.kind, rate, "frame rate: the title's read of its frame rate setting patched (VICTORY_FRAME_INTERVAL_MS)"),
++                Patched::Done => {
++                    crate::recomp::install_site(site.at, site.bytes);
++                    tracing::info!(site = %offset, kind = ?site.kind, rate, "frame rate: the title's read of its frame rate setting patched (VICTORY_FRAME_INTERVAL_MS)")
++                }
+                 Patched::Differs => tracing::warn!(site = %offset, "frame rate: not patched, the title's bytes there are not the ones expected (another build?)"),
+                 Patched::Failed(why) => tracing::warn!(site = %offset, why, "frame rate: not patched"),
+             }
+diff --git a/crates/victory-loader/src/lib.rs b/crates/victory-loader/src/lib.rs
+index 8efa786..f774b8e 100644
+--- a/crates/victory-loader/src/lib.rs
++++ b/crates/victory-loader/src/lib.rs
+@@ -31,6 +31,9 @@ pub mod engine;
+ pub mod frame_rate;
+ pub mod prepare;
+ pub(crate) mod publish;
++/// The replaced-function registry: every title site the layer patches, what
++/// it verifies, its switch, and what is active at load (`docs/recomp.md`).
++pub mod recomp;
+ pub mod resolution;
+ pub mod resolve;
+ /// Byte-verified, all-or-nothing patches of the title image ([`engine`]).
+diff --git a/crates/victory-loader/src/recomp/mod.rs b/crates/victory-loader/src/recomp/mod.rs
+new file mode 100644
+index 0000000..894d4e6
+--- /dev/null
++++ b/crates/victory-loader/src/recomp/mod.rs
+@@ -0,0 +1,363 @@
++//! The recomp layer: the title functions we replace, one at a time.
++//!
++//! The title's code is already x86-64, so nothing is translated. What costs
++//! the PC is the console's model underneath it: data the title writes for the
++//! card lands in memory the runtime must watch and copy, and command lists in
++//! the console's format must be walked and rewritten. A *replacement* is one
++//! site in the title's image that stops doing that: the bytes there are
++//! verified against the known build, a jump to our code takes over, and our
++//! code produces the same result where the PC wants it.
++//!
++//! This module is the one registry of those sites. Every module that patches
++//! the title declares its entries ([`Entry`]: the RVA, the bytes verified, the
++//! replacement, its switch), records each one it actually installed
++//! ([`install`]), and [`report`] writes the load line naming what is active.
++//! [`install_functions`] also gives the runtime the title's function bounds
++//! (its `.pdata`), which is how a faulting instruction's address becomes a
++//! title function in `docs/recomp.md`'s hot list.
++//!
++//! Nothing of the title's code is kept here: RVAs, the bytes a patch verifies
++//! itself against, and our own code.
++
++use std::sync::Mutex;
++
++use victory_pe::PeError;
++
++/// One place in the title's image the layer can replace: its id (the module
++/// and site, e.g. `engine::shadow-res`), the image RVA, the bytes the site is
++/// verified against before anything is written, what our code does there, and
++/// the switch that asks for it (`""` for one that is always on).
++pub struct Entry {
++    pub id: &'static str,
++    pub rva: usize,
++    pub bytes: &'static [u8],
++    pub what: &'static str,
++    pub switch: &'static str,
++}
++
++impl Entry {
++    /// An entry for a [`crate::site_patch::Site`] of one of the patching
++    /// modules, usable in a `static` catalogue.
++    pub const fn of(
++        id: &'static str,
++        site: &'static crate::site_patch::Site,
++        switch: &'static str,
++        what: &'static str,
++    ) -> Entry {
++        Entry {
++            id,
++            rva: site.at,
++            bytes: site.bytes,
++            what,
++            switch,
++        }
++    }
++
++    /// An entry for a site of a module whose `Site` type is its own (the
++    /// frame-rate and resolution modules keep their own): its RVA, the bytes
++    /// verified and what the replacement does, named one by one.
++    pub const fn at(
++        id: &'static str,
++        rva: usize,
++        bytes: &'static [u8],
++        switch: &'static str,
++        what: &'static str,
++    ) -> Entry {
++        Entry {
++            id,
++            rva,
++            bytes,
++            what,
++            switch,
++        }
++    }
++
++    /// An entry for a place the loader decides on (a window of the title's
++    /// code, not one fixed site), or one whose bytes are checked elsewhere.
++    pub const fn place(
++        id: &'static str,
++        rva: usize,
++        switch: &'static str,
++        what: &'static str,
++    ) -> Entry {
++        Entry {
++            id,
++            rva,
++            bytes: &[],
++            what,
++            switch,
++        }
++    }
++}
++
++/// One install: the catalogue entry (or a place the layer found while it
++/// ran), and where it went.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Active {
++    pub id: &'static str,
++    pub rva: usize,
++    pub switch: &'static str,
++    pub what: &'static str,
++}
++
++static ACTIVE: Mutex<Vec<Active>> = Mutex::new(Vec::new());
++/// The known build's label, once [`begin`] has named it. A lock rather than a
++/// `OnceLock` so the tests (one process) can set and clear it.
++static BUILD: Mutex<Option<&'static str>> = Mutex::new(None);
++
++/// Names the build the layer is running on, before anything is installed:
++/// `Some(label)` for the known build (`victory_game::identify`), `None` for
++/// any other. Every [`install`] on an unknown build is refused: the layer
++/// verifies bytes, but it only ever runs against the build those bytes are
++/// from.
++pub fn begin(build: Option<&'static str>) {
++    *BUILD.lock().unwrap_or_else(|e| e.into_inner()) = build;
++    match build {
++        Some(label) => tracing::info!(build = label, "recomp: the layer runs on the known build"),
++        None => tracing::warn!(
++            "recomp: not the known build of the title (1.0.2.1): no function is replaced"
++        ),
++    }
++}
++
++/// Whether the layer may install anything: [`begin`] has named the known
++/// build.
++pub fn known() -> bool {
++    BUILD
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .is_some()
++}
++
++/// The build the layer runs on, if it is the known one.
++pub fn build() -> Option<&'static str> {
++    *BUILD.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// Records a catalogue entry as installed. `false` (and a warning) when the
++/// build is not the known one, or the same id was already recorded.
++pub fn install(entry: &'static Entry) -> bool {
++    install_place(entry.id, entry.rva, entry.switch, entry.what)
++}
++
++/// Records a place installed that the catalogue could not name ahead of time
++/// (a window of the title's code found while it runs, for example). `false`
++/// when the build is not the known one, or the id was already recorded.
++pub fn install_place(id: &'static str, rva: usize, switch: &'static str, what: &'static str) -> bool {
++    if !known() {
++        tracing::warn!(
++            id,
++            rva = format_args!("{rva:#x}"),
++            "recomp: not installed: this is not the known build of the title"
++        );
++        return false;
++    }
++    let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
++    if active.iter().any(|a| a.id == id) {
++        return false;
++    }
++    active.push(Active {
++        id,
++        rva,
++        switch,
++        what,
++    });
++    tracing::info!(
++        id,
++        rva = format_args!("{rva:#x}"),
++        switch,
++        what,
++        "recomp: replaced function installed"
++    );
++    true
++}
++
++/// Records the catalogue entry for `site` as installed, by its RVA and the
++/// bytes it verified. A site the catalogue does not name (the title-step
++/// patch, for example) is not this layer's and is left out.
++pub fn install_site(rva: usize, bytes: &[u8]) -> bool {
++    let found = catalogue()
++        .into_iter()
++        .find(|e| e.rva == rva && (e.bytes.is_empty() || e.bytes == bytes));
++    match found {
++        Some(entry) => install(entry),
++        None => {
++            tracing::debug!(
++                rva = format_args!("{rva:#x}"),
++                "recomp: a site the catalogue does not name was patched; not recorded"
++            );
++            false
++        }
++    }
++}
++
++/// What is installed now, in the order it was recorded.
++pub fn active() -> Vec<Active> {
++    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone()
++}
++
++/// How many replaced functions are active.
++pub fn active_count() -> usize {
++    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).len()
++}
++
++/// The whole catalogue: every place any module knows how to replace. The
++/// entries that are active are the ones whose id [`active`] also holds.
++pub fn catalogue() -> Vec<&'static Entry> {
++    let mut all: Vec<&'static Entry> = Vec::new();
++    all.extend(crate::engine::REPLACED.iter());
++    all.extend(crate::resolution::REPLACED.iter());
++    all.extend(crate::frame_rate::REPLACED.iter());
++    #[cfg(windows)]
++    {
++        all.extend(crate::descriptor_sites::REPLACED.iter());
++        all.extend(crate::write_sites::REPLACED.iter());
++    }
++    all
++}
++
++/// Writes the load line: one line saying how many replaced functions are
++/// active and which, then one line each with its RVA and switch.
++pub fn report() {
++    let active = active();
++    let total = catalogue().len();
++    let ids: Vec<&str> = active.iter().map(|a| a.id).collect();
++    let list = if ids.is_empty() {
++        "none".to_owned()
++    } else {
++        ids.join(", ")
++    };
++    println!(
++        "recomp         {} of {} replaced functions active: {list}",
++        active.len(),
++        total
++    );
++    tracing::info!(
++        active = active.len(),
++        catalogue = total,
++        functions = %list,
++        build = build().unwrap_or("not the known build"),
++        "recomp: the layer at load"
++    );
++    for entry in &active {
++        tracing::info!(
++            id = entry.id,
++            rva = format_args!("{:#x}", entry.rva),
++            switch = entry.switch,
++            what = entry.what,
++            "recomp: active"
++        );
++    }
++}
++
++/// Reads the title image's exception directory and gives the runtime its
++/// functions, so a faulting instruction's address can be named as a title
++/// function (the hot list). Returns how many functions the table holds.
++///
++/// `base` is where the image is mapped now; `size` its size in memory; `pe`
++/// the original file's bytes.
++pub fn install_functions(base: usize, size: usize, pe: &[u8]) -> Result<usize, PeError> {
++    let info = victory_pe::ImageInfo::parse(pe)?;
++    let functions: Vec<victory_core::recomp::Function> = info
++        .runtime_functions(pe)?
++        .into_iter()
++        .map(|f| victory_core::recomp::Function {
++            start: f.begin,
++            end: f.end,
++        })
++        .collect();
++    let count = functions.len();
++    victory_core::recomp::install(base, size, functions);
++    tracing::info!(
++        functions = count,
++        base = format_args!("{base:#x}"),
++        "recomp: the title's function bounds installed (its .pdata)"
++    );
++    Ok(count)
++}
++
++/// Forgets what was installed and the build (tests only: the registry is
++/// process-wide).
++#[cfg(test)]
++pub fn reset() {
++    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clear();
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::Mutex;
++
++    /// `BUILD` is a `OnceLock`, so the tests that need it on run under one
++    /// lock and in order; the ones that need it off use the other state.
++    static ONE: Mutex<()> = Mutex::new(());
++
++    static SITE: crate::site_patch::Site = crate::site_patch::Site {
++        at: 0x1234,
++        what: "a test site",
++        bytes: &[0x48, 0x89, 0xc0],
++    };
++    static ENTRY: Entry = Entry::of("test::one", &SITE, "VICTORY_TEST", "does the thing");
++
++    #[test]
++    fn an_entry_carries_the_site_it_replaces() {
++        assert_eq!(ENTRY.rva, 0x1234);
++        assert_eq!(ENTRY.bytes, &[0x48, 0x89, 0xc0]);
++        assert_eq!(ENTRY.switch, "VICTORY_TEST");
++        assert_eq!(ENTRY.what, "does the thing");
++    }
++
++    #[test]
++    fn an_unknown_build_installs_nothing() {
++        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
++        begin(None);
++        reset();
++        assert!(!known());
++        assert!(!install(&ENTRY));
++        assert!(!install_place("test::two", 0x2000, "VICTORY_TEST", "another"));
++        assert_eq!(active_count(), 0);
++        reset();
++    }
++
++    #[test]
++    fn the_known_build_installs_once_and_reports_what_is_active() {
++        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
++        begin(Some("Xbox Series master"));
++        reset();
++        assert!(known());
++        assert!(install(&ENTRY));
++        assert!(!install(&ENTRY), "the same id is not recorded twice");
++        assert!(install_place("test::two", 0x2000, "", "another"));
++        let active = active();
++        assert_eq!(active.len(), 2);
++        assert_eq!(active[0].id, "test::one");
++        assert_eq!(active[1].rva, 0x2000);
++        report();
++        reset();
++    }
++
++    #[test]
++    fn the_catalogue_names_every_site_once_with_its_switch() {
++        let all = catalogue();
++        assert!(all.len() > 10, "every patching module declares its sites");
++        let mut ids: Vec<&str> = all.iter().map(|e| e.id).collect();
++        ids.sort_unstable();
++        let len = ids.len();
++        ids.dedup();
++        assert_eq!(ids.len(), len, "ids are unique");
++        for entry in &all {
++            assert!(
++                entry.id.contains("::"),
++                "an id names its module: {}",
++                entry.id
++            );
++            assert!(!entry.what.is_empty(), "{} says what it does", entry.id);
++        }
++        // The engine's settings sites are all in the catalogue.
++        assert!(all.iter().any(|e| e.id == "engine::shadow-res"));
++        assert!(all.iter().any(|e| e.id == "resolution::output"));
++        assert!(all.iter().any(|e| e.id == "frame-rate::settings-load"));
++        assert!(all.iter().any(|e| e.id == "descriptor-sites::copy-128"));
++        assert!(all.iter().any(|e| e.id == "write-sites::places"));
++    }
++}
+diff --git a/crates/victory-loader/src/resolution.rs b/crates/victory-loader/src/resolution.rs
+index 6c8e6b9..d5a18a2 100644
+--- a/crates/victory-loader/src/resolution.rs
++++ b/crates/victory-loader/src/resolution.rs
+@@ -201,6 +201,54 @@ pub const PICKER_FRAME: Site = Site {
+     ],
+ };
+ 
++/// The catalogue of the resolution and render-scale sites this module
++/// replaces, for the replaced-function registry ([`crate::recomp`],
++/// `docs/recomp.md`).
++pub static REPLACED: &[crate::recomp::Entry] = &[
++    crate::recomp::Entry::at(
++        "resolution::output",
++        OUTPUT.at,
++        OUTPUT.bytes,
++        "VICTORY_OUTPUT",
++        "the output size the title sets up",
++    ),
++    crate::recomp::Entry::at(
++        "resolution::pool-check",
++        POOL_CHECK.at,
++        POOL_CHECK.bytes,
++        "VICTORY_OUTPUT",
++        "the back-buffer pool check, so a smaller output keeps its pool",
++    ),
++    crate::recomp::Entry::at(
++        "resolution::own-scale",
++        OWN_SCALE.at,
++        OWN_SCALE.bytes,
++        "VICTORY_RENDER_SCALE",
++        "the title's own render scale constant",
++    ),
++    crate::recomp::Entry::at(
++        "resolution::ffx-scale",
++        FFX_SCALE.at,
++        FFX_SCALE.bytes,
++        "VICTORY_FFX_SCALE",
++        "FidelityFX's render scale load",
++    ),
++    crate::recomp::Entry::at(
++        "resolution::picker",
++        PICKER.at,
++        PICKER.bytes,
++        "VICTORY_UPSCALER",
++        "the upscaler picker's answer",
++    ),
++    crate::recomp::Entry::at(
++        "resolution::picker-frame",
++        PICKER_FRAME.at,
++        PICKER_FRAME.bytes,
++        "VICTORY_UPSCALER",
++        "the per-frame upscaler picker's answer",
++    ),
++];
++
+ /// The upscaler both pickers are made to return: `VICTORY_UPSCALER` if set;
+ /// else, on a Series S of the known build (`series_s_default`), 6, the
+ /// title's own: FidelityFX's (7) output never reaches the screen here, and
+@@ -372,7 +420,10 @@ pub unsafe fn apply_asked(base: usize, size: usize, series_s_default: bool) {
+         let done = unsafe { write(base, size, site, &code) };
+         let offset = format!("{:#x}", site.at);
+         match done {
+-            Patched::Done => tracing::info!(site = %offset, what = site.what, value, "resolution: patched"),
++            Patched::Done => {
++                crate::recomp::install_site(site.at, site.bytes);
++                tracing::info!(site = %offset, what = site.what, value, "resolution: patched")
++            }
+             Patched::Differs => tracing::warn!(site = %offset, what = site.what, "resolution: not patched, the title's bytes there are not the ones expected (another build?)"),
+             Patched::Failed(why) => tracing::warn!(site = %offset, what = site.what, why, "resolution: not patched"),
+         }
+diff --git a/crates/victory-loader/src/write_sites.rs b/crates/victory-loader/src/write_sites.rs
+index 7420a36..542b638 100644
+--- a/crates/victory-loader/src/write_sites.rs
++++ b/crates/victory-loader/src/write_sites.rs
+@@ -280,6 +280,17 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
+     done
+ }
+ 
++/// The catalogue entry of this module, for the replaced-function registry
++/// ([`crate::recomp`], `docs/recomp.md`): its places are not known ahead of
++/// time (they are found by faults and written into `VICTORY_WRITE_SITES`'s
++/// file), so one entry stands for all of them.
++pub static REPLACED: &[crate::recomp::Entry] = &[crate::recomp::Entry::place(
++    "write-sites::places",
++    0,
++    "VICTORY_WRITE_SITES",
++    "stores of the title's that mostly change nothing, made to look first",
++)];
++
+ /// [`apply`] with the file `VICTORY_WRITE_SITES` names.
+ ///
+ /// # Safety
+@@ -293,6 +304,9 @@ pub unsafe fn apply_asked(name: &str, base: usize, size: usize) {
+     };
+     // SAFETY: by the caller.
+     let places = unsafe { apply(name, base, size, &list) };
++    if places > 0 {
++        crate::recomp::install(&REPLACED[0]);
++    }
+     tracing::info!(image = name, places, "writes of the title's that look first (VICTORY_WRITE_SITES)");
+ }
+ 
+diff --git a/crates/victory-pe/src/image.rs b/crates/victory-pe/src/image.rs
+index 600a0d7..38ce675 100644
+--- a/crates/victory-pe/src/image.rs
++++ b/crates/victory-pe/src/image.rs
+@@ -30,6 +30,9 @@ pub struct ImageInfo {
+     pub tls: Option<TlsInfo>,
+     pub has_relocations: bool,
+     pub has_exception_table: bool,
++    /// The exception directory (`.pdata`): its file RVA and size. The
++    /// functions it lists are read by [`ImageInfo::runtime_functions`].
++    pub exception_directory: Option<(u32, u32)>,
+     pub has_load_config: bool,
+     pub codeview: Option<CodeViewInfo>,
+ }
+@@ -220,6 +223,10 @@ impl ImageInfo {
+                     layout::file_flags::RELOCS_STRIPPED,
+                 ),
+             has_exception_table: dir_present(dir::EXCEPTION),
++            exception_directory: file
++                .data_directory(dir::EXCEPTION)
++                .filter(|d| d.virtual_address.get(LE) != 0 && d.size.get(LE) != 0)
++                .map(|d| (d.virtual_address.get(LE), d.size.get(LE))),
+             has_load_config: dir_present(dir::LOAD_CONFIG),
+             codeview,
+         })
+@@ -229,6 +236,33 @@ impl ImageInfo {
+         has_flag(self.characteristics, layout::file_flags::DLL)
+     }
+ 
++    /// The functions the exception directory lists: `[start, end)` image
++    /// RVAs, in the directory's order.
++    ///
++    /// An x64 image's `.pdata` is an array of 12-byte `RUNTIME_FUNCTION`s
++    /// (`BeginAddress`, `EndAddress`, `UnwindInfoAddress`). Leaf functions
++    /// may have no entry; entries whose range is empty or reversed are
++    /// dropped, since nothing can be said about them.
++    pub fn runtime_functions(&self, data: &[u8]) -> Result<Vec<RuntimeFunction>, PeError> {
++        let Some((rva, size)) = self.exception_directory else {
++            return Ok(Vec::new());
++        };
++        let offset = self
++            .rva_to_file_offset(rva)
++            .ok_or_else(|| {
++                PeError::Malformed(format!("exception directory at {rva:#x} is not in the file"))
++            })? as usize;
++        let size = usize::try_from(size)
++            .map_err(|_| PeError::Malformed("exception directory size".into()))?;
++        let end = offset
++            .checked_add(size)
++            .filter(|end| *end <= data.len())
++            .ok_or_else(|| {
++                PeError::Malformed(format!("exception directory at {rva:#x} runs past the file"))
++            })?;
++        Ok(parse_runtime_functions(&data[offset..end]))
++    }
++
+     /// Maps an RVA to an offset in the file, if it is backed by file data.
+     pub fn rva_to_file_offset(&self, rva: u32) -> Option<u32> {
+         self.sections.iter().find_map(|s| {
+@@ -260,6 +294,30 @@ impl ImageInfo {
+     }
+ }
+ 
++/// One entry of an x64 exception directory: the function's `[begin, end)`
++/// image RVAs and the RVA of its unwind info.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
++pub struct RuntimeFunction {
++    pub begin: u32,
++    pub end: u32,
++    pub unwind: u32,
++}
++
++/// Reads `RUNTIME_FUNCTION` records (12 bytes each) out of `bytes`, keeping
++/// the ones that name a non-empty range. A trailing partial record is
++/// ignored.
++fn parse_runtime_functions(bytes: &[u8]) -> Vec<RuntimeFunction> {
++    bytes
++        .chunks_exact(12)
++        .filter_map(|c| {
++            let begin = u32::from_le_bytes(c[0..4].try_into().ok()?);
++            let end = u32::from_le_bytes(c[4..8].try_into().ok()?);
++            let unwind = u32::from_le_bytes(c[8..12].try_into().ok()?);
++            (begin != 0 && begin < end).then_some(RuntimeFunction { begin, end, unwind })
++        })
++        .collect()
++}
++
+ fn has_flag(value: u16, flag: u16) -> bool {
+     value & flag != 0
+ }
+@@ -465,6 +523,35 @@ mod tests {
+         assert!(info.tls.is_some());
+     }
+ 
++    #[test]
++    fn the_exception_directory_names_the_code_around_the_entry_point() {
++        let data = own_image();
++        let info = ImageInfo::parse(&data).unwrap();
++        let functions = info.runtime_functions(&data).unwrap();
++        assert!(functions.len() > 100, "a Rust test binary has many functions");
++        assert!(
++            functions.iter().any(|f| f.begin <= info.entry_rva && info.entry_rva < f.end),
++            "the entry point is inside a function the directory lists"
++        );
++        assert!(functions.iter().all(|f| f.begin < f.end));
++    }
++
++    #[test]
++    fn runtime_function_records_are_twelve_bytes_and_empty_ones_are_dropped() {
++        let mut bytes = Vec::new();
++        for (begin, end, unwind) in [(0x1000u32, 0x1100u32, 0x9000u32), (0x1100, 0x1100, 0x9010), (0x1200, 0x1180, 0x9020)] {
++            bytes.extend(begin.to_le_bytes());
++            bytes.extend(end.to_le_bytes());
++            bytes.extend(unwind.to_le_bytes());
++        }
++        // A trailing partial record is ignored, not misread.
++        bytes.extend([1, 2, 3]);
++        assert_eq!(
++            parse_runtime_functions(&bytes),
++            [RuntimeFunction { begin: 0x1000, end: 0x1100, unwind: 0x9000 }]
++        );
++    }
++
+     #[test]
+     fn rva_to_file_offset_maps_entry_point() {
+         let data = own_image();
+diff --git a/crates/victory-pe/src/lib.rs b/crates/victory-pe/src/lib.rs
+index 89cd915..2c5984d 100644
+--- a/crates/victory-pe/src/lib.rs
++++ b/crates/victory-pe/src/lib.rs
+@@ -10,8 +10,8 @@ pub mod implib;
+ pub mod layout;
+ 
+ pub use image::{
+-    CodeViewInfo, ExportInfo, ImageInfo, ImportEntry, ImportModule, ImportSymbol, SectionInfo,
+-    TlsInfo,
++    CodeViewInfo, ExportInfo, ImageInfo, ImportEntry, ImportModule, ImportSymbol, RuntimeFunction,
++    SectionInfo, TlsInfo,
+ };
+ 
+ /// Errors produced while parsing an image or import library.
+-- 
+2.56.0.windows.2
+
