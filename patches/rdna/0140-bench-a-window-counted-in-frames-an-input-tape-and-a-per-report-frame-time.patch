@@ -1,4 +1,4 @@
-From ba1b4cb3f9997a835b65f164e684f5c0f366b106 Mon Sep 17 00:00:00 2001
+From 951ce8c96e7fb34a511802ae137828b35570ffce Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Sun, 29 Nov 2026 20:25:58 -0500
 Subject: [PATCH] bench: a window counted in frames, an input tape and a
@@ -440,7 +440,7 @@ index 2b78808..8889fb8 100644
  #[cfg(test)]
  pub(crate) fn test_advance() {
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index f3f4b09..afab9d3 100644
+index 14d1c58..8bde73d 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
 @@ -776,7 +776,7 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
@@ -545,8 +545,8 @@ index f3f4b09..afab9d3 100644
 +                    objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
 +                    period = period
                  );
-                 #[cfg(feature = "diagnostics")]
-                 {
+                 // The windows the card reads, and the hot ones on the card
+                 // (`VICTORY_WINDOW_HOT`, `VICTORY_CARD_WINDOWS_HOT_MB`).
 diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
 index b5d9b2b..db502c6 100644
 --- a/crates/victory-gpu/src/lib.rs
