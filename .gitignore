@@ -50,6 +50,9 @@ desktop.ini
 /logs/
 /reports/
 
+# AMD's FidelityFX SDK DLLs, staged by `kalaga launch` (never commit)
+/deps/fidelityfx/
+
 # Game data (never commit)
 **/game/
 **/games/

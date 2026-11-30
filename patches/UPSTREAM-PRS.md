@@ -1666,7 +1666,8 @@ instead of mandy's on-foot table; the stream is found by scanning the player's o
 for the zlib stream that exports the 38 sprites instead of a fixed offset (0x117d7000 on this
 build, checked 2026-11-30); the movie is written beside `victory.exe` with a `.meta` naming the
 archive, offset and inflated size, which is what the runtime matches; the service is chosen by
-this tree's last-device state (`keymap::pc_last`) and the key caps stand down while it is on.
+this tree's last-device state (`keymap::pc_last`), and the key caps are left as they are: a served
+movie has no disc for them, and a movie the title rejects still gets them.
 
 **Switch.** `VICTORY_PC_PROMPT_MOVIE=<file>` or `0`; unset, it is on while `VICTORY_KBM_GTA=1`,
 as the caps are. Patch `patches/rdna/0145`. Docs: `docs/pc-prompts.md` ("The prompt movie").
@@ -1748,3 +1749,57 @@ buffer a card copy covers (`bink2scarlett.dll`, RVA `0x1c200`-`0x1ca6b`).
 The meter now counts only the measured benchmark window's frames when
 `VICTORY_BENCH` asks for one, so the hot list is the scene's and not the
 loading screen's.
+
+## Allocation churn: counts, warm pools and remap skips (rdna 0147, 2026-11-30)
+
+Not a pulled patch: our tree's instrument and two of its own ideas, measured
+here. No upstream repository's code was read.
+
+**crossducking/RAZDA4A-XEN** (binary-only, changelog read) is where the work
+came from: its changelog reports a median WDDM allocation overhead of
+16.30 -> 0.69 ms (-95.8%) by returning single-reference upload buffers to a
+warm pool — dropping the `Deferred`'s clones before the give — and keeping warm
+pool floors instead of 1 Hz wipes (-542x kernel allocation churn), plus -84% of
+remap calls from batching `XMemMapPhysicalPagesScatter` and skipping pages
+already in place. **eikkapine/victory-amd** `ecd57c1d` (and its issue #13) did
+the same pooling fix for the same reason; read for design, no code taken.
+
+What this patch adds (`crates/victory-gpu/src/churn.rs`, `host.rs`,
+`texback.rs`, `ab.rs`, `crates/victory-hle/src/modules/xmem.rs`):
+
+* **the counts** (`VICTORY_CHURN=1`): `CreateCommittedResource` by kind
+  (upload, read-back, shared, card-visible, UAV), `CreateHeap`,
+  `CreatePlacedResource`, `Map`/`Unmap`, releases, the pools' takes/gives, the
+  title's `XMemMapPhysicalPages`(Scatter) calls, pages, no-ops and
+  milliseconds, and the milliseconds inside the creates — a sentence and a
+  machine line (`churn counts:`) once a second, the latter read by
+  `scripts/churnreport.py`;
+* **two size-class pools** (`VICTORY_UPLOAD_POOL`, `VICTORY_READBACK_POOL`),
+  warm floor two a class, 64 MB cap, a buffer filed at its class and given
+  back only when the list that held it is dropped, after the wait; the fence
+  is `host::submissions().1`, and `Pool::take` hands a buffer out only when the
+  submission it was given back under has finished (`a_buffer_is_not_reused_while_the_card_may_still_read_it`);
+* **`VICTORY_MAP_SKIP`**: `XMemMapPhysicalPages`, and the scatter path's
+  per-page loop, return early when the pages asked for are already where they
+  are asked to be;
+* **`VICTORY_MAP_SCATTER`**: the scatter path's pages in groups under one lock
+  rather than one `XMemMapPhysicalPages` call a page;
+* **p99 in the `A/B phase` line** (`crates/victory-gpu/src/ab.rs`), so a phase
+  reports stutter as well as its median.
+
+All four switches are off by default; `rdna 0147` changes no behaviour without
+them. The pools' fences are the part that is ours: a kept buffer carries the
+submission number it was given back under and is not handed out until the
+completion counter has reached it.
+
+Measured at Chapter I's boat (six runs in one booking, diag build,
+`docs/performance.md`'s "Allocation churn" section): a frame commits 21-22
+resources, 19 of them read-backs, and maps/unmaps about as many, 25-66 ms of
+kernel time on the threads that record texture read-backs; the read-back pool
+serves 98.7% of 40,112 asks from 17-26 kept buffers and turns 27-28 ms of
+creation into 2; the upload pool serves none of its 7,567 asks as filed; the
+title's remaps are a loading cost (1,884,914 calls, 192 s, 0 already in place).
+**No frame time was gained**: the paired phases moved +0.1 to +2.7 ms in the
+worse direction, p99 within +/-12 ms, fps within 0.1. So the switches stay out
+of `rx7600-rdna-quality`; the patch is the instrument and the proven-safe
+pooling for whoever wants them where the recording threads are the limit.

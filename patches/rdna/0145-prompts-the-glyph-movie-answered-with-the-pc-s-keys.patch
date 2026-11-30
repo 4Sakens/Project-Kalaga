@@ -1,0 +1,484 @@
+From c584f16629f5ef9face565f99a8067dcb9732f36 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Mon, 30 Nov 2026 16:58:48 -0500
+Subject: [PATCH] prompts: the title's glyph movie answered with this PC's keys
+ and mouse
+
+The title draws every button prompt from one Scaleform movie in data.rpf,
+input_icons.gfx: 38 vector sprites exported as
+platform_xbsx.input_icons.Main_Button_<N> that the HUD, map and generic
+movies load once and pick per prompt. A movie with the same export and class
+names but original key caps and a mouse therefore turns every prompt on every
+screen into a PC one, with no draw patched: the DirectStorage zlib read of
+the stream at the archive's offset (found by `kalaga prepare`, which builds
+it with the ported generator) is answered with it, at the very same length.
+A pad as the last device used gets the title's own movie back.
+
+The movie and its .meta (the archive, the offset and the inflated size) sit
+beside victory.exe. VICTORY_PC_PROMPT_MOVIE names another file, and off (or
+0) turns the answer off; unset, it is on when VICTORY_KBM_GTA is. A read of
+a same-sized stream at another offset warns once, which is what a game
+update that moves the movie looks like. The key caps are deliberately left
+alone: a served movie has no Xbox discs for them to redraw, and if the title
+rejects a replacement its prompts still get the caps.
+---
+ crates/victory-hle/src/modules/dstorage.rs    |  31 +-
+ crates/victory-hle/src/modules/mod.rs         |   1 +
+ crates/victory-hle/src/modules/promptmovie.rs | 370 ++++++++++++++++++
+ 3 files changed, 401 insertions(+), 1 deletion(-)
+ create mode 100644 crates/victory-hle/src/modules/promptmovie.rs
+
+diff --git a/crates/victory-hle/src/modules/dstorage.rs b/crates/victory-hle/src/modules/dstorage.rs
+index 90b94c3..63b9147 100644
+--- a/crates/victory-hle/src/modules/dstorage.rs
++++ b/crates/victory-hle/src/modules/dstorage.rs
+@@ -150,7 +150,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
+     // SAFETY: a handle we just opened and nobody else owns.
+     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+     let files = Files::new(file, Io::chosen());
+-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
++    let file = Instance::create(
++        Object::new("dstorage file", &FILE_VTABLE),
++        File { files, name: kept.clone() },
++    );
+     if stream_log::on() {
+         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
+     }
+@@ -277,6 +280,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
+ 
+ struct File {
+     files: Files,
++    /// The path the title opened it by (the prompt movie's matcher needs it).
++    name: String,
+ }
+ 
+ /// How files are read (`VICTORY_DSTORAGE_IO`).
+@@ -1427,6 +1432,24 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
+     if request.source.is_null() || request.destination.is_null() {
+         return Err(fail(E_INVALIDARG, "no source or destination"));
+     }
++    // The title's button glyph movie: a zlib read of `data.rpf` at the
++    // stream's offset, answered with this PC's own keys and mouse where
++    // `kalaga prepare` built one (project Kalaga, `promptmovie`). The read is
++    // the title's; nothing in the archive changes.
++    if options & (ZLIB | MEMORY_SOURCE) == ZLIB
++        && let Some(movie) = super::promptmovie::replacement(
++            opened_name(request),
++            request.offset,
++            request.destination_size,
++        )
++    {
++        let len = movie.len();
++        return into_destination(request, len, |out| {
++            out.copy_from_slice(movie);
++            Ok(len)
++        })
++        .map_err(|hr| fail(hr, "writing the prompt movie"));
++    }
+     let bc = ((options & BCPACK) >> 1) as u8;
+     let size = request.destination_size as usize;
+     if options & (ZLIB | BCPACK) == 0 {
+@@ -1570,6 +1593,12 @@ static READING: AtomicU64 = AtomicU64::new(0);
+ /// How often a read the host refuses is tried again (about 0.25 s in all).
+ const READ_RETRIES: u32 = 8;
+ 
++/// The path the title opened a request's file by.
++fn opened_name(request: &Request) -> &str {
++    // SAFETY: a file object we created; the title keeps it open.
++    &unsafe { &*request.source.cast::<Instance<File>>() }.state.name
++}
++
+ /// Fills `out` (the source size) from the request's file or memory.
+ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+     if request.options & MEMORY_SOURCE != 0 {
+diff --git a/crates/victory-hle/src/modules/mod.rs b/crates/victory-hle/src/modules/mod.rs
+index 4aba794..94735c1 100644
+--- a/crates/victory-hle/src/modules/mod.rs
++++ b/crates/victory-hle/src/modules/mod.rs
+@@ -28,6 +28,7 @@ pub mod lifecycle;
+ pub mod media;
+ #[cfg(windows)]
+ pub mod net;
++pub mod promptmovie;
+ pub mod rpcrt4;
+ pub mod speech;
+ pub mod storage;
+diff --git a/crates/victory-hle/src/modules/promptmovie.rs b/crates/victory-hle/src/modules/promptmovie.rs
+new file mode 100644
+index 0000000..79c869b
+--- /dev/null
++++ b/crates/victory-hle/src/modules/promptmovie.rs
+@@ -0,0 +1,370 @@
++//! PC key and mouse prompts by replacing the title's button glyph movie.
++//!
++//! The title draws every prompt from one Scaleform movie, `input_icons.gfx`,
++//! stored as one zlib stream in `data.rpf`: 38 vector sprites exported as
++//! `platform_xbsx.input_icons.Main_Button_<N>` (N = 4..39, 58, 59), the pad's
++//! discs and letters and nothing of the keyboard. The HUD, map and generic
++//! movies load it once through a `Loader` and look up
++//! `"platform_" + Capabilities.os + ".input_icons.Main_Button_" + iconID`, so
++//! the symbols in this movie are what every prompt on every screen shows.
++//!
++//! A movie with the same export and class names but this PC's key caps and
++//! mouse, drawn from scratch, therefore turns every prompt in the title into
++//! a PC prompt at once (`kalaga prepare`, `docs/pc-prompts.md`). This module
++//! answers the title's read of the original stream with that movie; nothing
++//! in the archive changes, and no draw is touched.
++//!
++//! How the stream is found: the title asks DirectStorage for a zlib request
++//! on `data.rpf` at the stream's offset, with the size it inflates to. Both
++//! are measured on this PC's archive by `kalaga prepare` and written beside
++//! the movie in `<movie>.meta`; a request for that file at that offset and
++//! that size is the movie. The stored size does not matter (the replacement
++//! is served inflated) and the archive's table of contents is not needed.
++//!
++//! `VICTORY_PC_PROMPT_MOVIE` names the movie file, or `off` (`0`) to leave
++//! the title's own glyphs in place. Without it the movie is looked for beside
++//! the runtime — where `kalaga prepare` writes it — and up to six folders
++//! above it, then in the game folder (`VICTORY_GAME_DIR`) and the working
++//! folder. It is served while the keyboard and mouse are the last device
++//! used (`keymap::pc_last`), and the title's own Xbox glyphs while a pad is.
++//! Once the title has read the movie it keeps it: a switch of device after
++//! that shows on the next start, as on the console the movie is read once.
++
++use std::path::{Path, PathBuf};
++use std::sync::OnceLock;
++
++/// The file `kalaga prepare` writes, and the meta file beside it.
++pub const MOVIE_FILE: &str = "pc_prompt_glyphs.gfx";
++
++/// Where the title's own stream is, and how long it is inflated: what
++/// `kalaga prepare` measured on this PC's archive (the archive's table of
++/// contents is encrypted and never read).
++#[derive(Debug, PartialEq, Eq)]
++pub struct Place {
++    pub archive: String,
++    pub offset: u64,
++    pub inflated: u32,
++}
++
++/// One replacement: the movie, and where the title reads the one it replaces.
++#[derive(Debug, PartialEq, Eq)]
++pub struct Movie {
++    pub bytes: Vec<u8>,
++    pub place: Place,
++}
++
++/// Whether the replacement is used: `VICTORY_PC_PROMPT_MOVIE` names a file or
++/// turns it off; unset, it is on while the keyboard and mouse layer is
++/// (`VICTORY_KBM_GTA`, as the key caps are).
++#[derive(Debug, PartialEq, Eq)]
++enum Source {
++    Off,
++    File(PathBuf),
++    Search,
++}
++
++fn flag(value: &str) -> bool {
++    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
++}
++
++fn source(value: Option<std::ffi::OsString>) -> Source {
++    match value {
++        Some(v) if v == "off" || v == "0" => Source::Off,
++        Some(v) if v.is_empty() => Source::Search,
++        Some(v) if flag(&v.to_string_lossy()) => Source::Search,
++        Some(v) => Source::File(PathBuf::from(v)),
++        None => {
++            if std::env::var("VICTORY_KBM_GTA").is_ok_and(|v| flag(&v)) {
++                Source::Search
++            } else {
++                Source::Off
++            }
++        }
++    }
++}
++
++fn configured() -> Source {
++    source(std::env::var_os("VICTORY_PC_PROMPT_MOVIE"))
++}
++
++/// Where a movie named `file` is looked for: beside the runtime and up to six
++/// folders above it, then the game folder and the working folder (the two
++/// places a player who unzipped it by hand would put it).
++fn candidates(file: &str) -> Vec<PathBuf> {
++    let mut found = Vec::new();
++    if let Ok(exe) = std::env::current_exe() {
++        let mut at = exe.parent().map(Path::to_path_buf);
++        for _ in 0..7 {
++            let Some(dir) = at else { break };
++            found.push(dir.join(file));
++            at = dir.parent().map(Path::to_path_buf);
++        }
++    }
++    if let Some(game) = std::env::var_os("VICTORY_GAME_DIR").filter(|p| !p.is_empty()) {
++        found.push(PathBuf::from(game).join(file));
++    }
++    found.push(PathBuf::from(file));
++    found
++}
++
++/// The `.meta` file of a movie: `#` comments and `key = value` lines.
++fn parse_meta(text: &str) -> Result<Place, String> {
++    let (mut archive, mut offset, mut inflated) = (None, None, None);
++    for (number, line) in text.lines().enumerate() {
++        let line = line.split('#').next().unwrap_or("").trim();
++        if line.is_empty() {
++            continue;
++        }
++        let Some((key, value)) = line.split_once('=') else {
++            return Err(format!("line {}: no '=': {line}", number + 1));
++        };
++        let value = value.trim();
++        match key.trim() {
++            "archive" => {
++                if value.is_empty() {
++                    return Err(format!("line {}: no archive name", number + 1));
++                }
++                archive = Some(value.to_string());
++            }
++            "offset" => {
++                let parsed = value
++                    .strip_prefix("0x")
++                    .or_else(|| value.strip_prefix("0X"))
++                    .map_or_else(
++                        || value.parse::<u64>(),
++                        |hex| u64::from_str_radix(hex, 16),
++                    );
++                offset = Some(parsed.map_err(|_| format!("line {}: {:?} is not an offset", number + 1, value))?);
++            }
++            "inflated" => {
++                let parsed = value
++                    .parse::<u32>()
++                    .map_err(|_| format!("line {}: {:?} is not a size", number + 1, value))?;
++                inflated = Some(parsed);
++            }
++            other => return Err(format!("line {}: unknown key {:?}", number + 1, other)),
++        }
++    }
++    Ok(Place {
++        archive: archive.ok_or("no archive = line")?,
++        offset: offset.ok_or("no offset = line")?,
++        inflated: inflated.ok_or("no inflated = line")?,
++    })
++}
++
++/// A movie that can stand in for the title's: Scaleform's or Flash's header
++/// (`GFX`/`FWS`, uncompressed) whose length field is the whole file, exactly
++/// as long as the stream it replaces.
++fn valid(movie: &[u8], inflated: u32) -> Result<(), String> {
++    if movie.len() != inflated as usize {
++        return Err(format!("{} bytes, not {inflated}", movie.len()));
++    }
++    if !(movie.starts_with(b"GFX") || movie.starts_with(b"FWS")) {
++        return Err("not an uncompressed GFX movie".into());
++    }
++    let length = u32::from_le_bytes([movie[4], movie[5], movie[6], movie[7]]);
++    if length != inflated {
++        return Err(format!("its header says {length} bytes"));
++    }
++    Ok(())
++}
++
++/// Reads a movie and the meta file naming the stream it replaces.
++fn read(path: &Path) -> Result<Movie, String> {
++    let meta = PathBuf::from(format!("{}.meta", path.display()));
++    let text = std::fs::read_to_string(&meta)
++        .map_err(|error| format!("{} cannot be read: {error}", meta.display()))?;
++    let place = parse_meta(&text)?;
++    let bytes = std::fs::read(path).map_err(|error| format!("cannot be read: {error}"))?;
++    valid(&bytes, place.inflated)?;
++    Ok(Movie { bytes, place })
++}
++
++/// The replacement, read once: `None` where it is turned off or unusable (one
++/// warning, then the title's own glyphs).
++fn movie() -> Option<&'static Movie> {
++    static MOVIE: OnceLock<Option<Movie>> = OnceLock::new();
++    MOVIE
++        .get_or_init(|| {
++            let path = match configured() {
++                Source::Off => return None,
++                Source::File(path) => path,
++                Source::Search => match candidates(MOVIE_FILE).into_iter().find(|p| p.is_file()) {
++                    Some(path) => path,
++                    None => {
++                        tracing::debug!("prompt movie: none beside the runtime (run `kalaga prepare`)");
++                        return None;
++                    }
++                },
++            };
++            match read(&path) {
++                Ok(movie) => {
++                    tracing::info!(
++                        path = %path.display(),
++                        archive = %movie.place.archive,
++                        offset = movie.place.offset,
++                        inflated = movie.place.inflated,
++                        "prompt movie: the keyboard and mouse glyphs loaded"
++                    );
++                    Some(movie)
++                }
++                Err(why) => {
++                    tracing::warn!(
++                        path = %path.display(),
++                        "prompt movie: not usable: {why} (run `kalaga prepare`)"
++                    );
++                    None
++                }
++            }
++        })
++        .as_ref()
++}
++
++/// The last name of a path the title opened it by.
++fn base_name(name: &str) -> &str {
++    name.rsplit(['\\', '/']).next().unwrap_or(name)
++}
++
++/// Whether a read of `archive` at `offset` inflating to `size` bytes is the
++/// title's glyph movie.
++pub fn is_movie(place: &Place, archive: &str, offset: u64, size: u32) -> bool {
++    offset == place.offset
++        && size == place.inflated
++        && base_name(archive).eq_ignore_ascii_case(base_name(&place.archive))
++}
++
++/// The movie to serve for a read of `archive` at `offset` (inflating to `size`
++/// bytes): `None` leaves the read to the title's own stream.
++pub fn replacement(archive: &str, offset: u64, size: u32) -> Option<&'static [u8]> {
++    let movie = movie()?;
++    if !is_movie(&movie.place, archive, offset, size) {
++        let same_archive = base_name(archive).eq_ignore_ascii_case(base_name(&movie.place.archive));
++        if same_archive && size == movie.place.inflated {
++            static ONCE: std::sync::Once = std::sync::Once::new();
++            ONCE.call_once(|| {
++                tracing::warn!(
++                    offset,
++                    expected = movie.place.offset,
++                    "prompt movie: the archive has a stream of the movie's size at another offset; run `kalaga prepare` again (the game was updated?)"
++                )
++            });
++        }
++        return None;
++    }
++    let pc = victory_gpu::keymap::pc_last();
++    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
++        tracing::info!(
++            device = if pc { "keyboard and mouse" } else { "pad" },
++            glyphs = if pc { "the keyboard and mouse set" } else { "the title's own" },
++            "prompt movie: the title reads its glyph movie"
++        );
++    }
++    // The caps stay as they are: a served movie's key caps are not the title's
++    // discs, so `keycaps` finds nothing to draw over them, and if the title
++    // rejects this movie its own prompts keep the caps (a live fallback).
++    pc.then_some(movie.bytes.as_slice())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn movie(len: usize, header: &[u8; 4], length: u32) -> Vec<u8> {
++        let mut m = vec![0u8; len];
++        m[..4].copy_from_slice(header);
++        m[4..8].copy_from_slice(&length.to_le_bytes());
++        m
++    }
++
++    fn place() -> Place {
++        Place {
++            archive: "data.rpf".into(),
++            offset: 0x117d_7000,
++            inflated: 28_148,
++        }
++    }
++
++    #[test]
++    fn the_title_s_read_is_recognised_by_archive_offset_and_size() {
++        let p = place();
++        assert!(is_movie(&p, r"G:\data.rpf", 0x117d_7000, 28_148));
++        assert!(is_movie(&p, "C:/Games/GTA6/DATA.RPF", 0x117d_7000, 28_148));
++        assert!(is_movie(&p, "data.rpf", 0x117d_7000, 28_148));
++        assert!(!is_movie(&p, r"G:\data.rpf", 0x117e_7000, 28_148), "another offset");
++        assert!(!is_movie(&p, r"G:\data.rpf", 0x117d_7000, 28_149), "another size");
++        assert!(!is_movie(&p, r"G:\script.rpf", 0x117d_7000, 28_148), "another archive");
++        assert!(!is_movie(&p, "", 0x117d_7000, 28_148));
++    }
++
++    #[test]
++    fn a_replacement_must_be_the_size_of_the_stream_it_replaces() {
++        assert!(valid(&movie(28_148, b"GFX*", 28_148), 28_148).is_ok());
++        assert!(valid(&movie(28_148, b"FWS\x09", 28_148), 28_148).is_ok());
++        assert!(valid(&movie(28_147, b"GFX*", 28_148), 28_148).is_err(), "short");
++        assert!(valid(&movie(28_148, b"GFX*", 100), 28_148).is_err(), "the header disagrees");
++        assert!(valid(&movie(28_148, b"CWS\x09", 28_148), 28_148).is_err(), "compressed");
++        assert!(valid(&[], 28_148).is_err());
++    }
++
++    #[test]
++    fn the_meta_file_names_the_archive_the_offset_and_the_size() {
++        let text = "# written by kalaga prepare\n\narchive = data.rpf\noffset = 0x117D7000\ninflated = 28148\n";
++        assert_eq!(
++            parse_meta(text).unwrap(),
++            Place { archive: "data.rpf".into(), offset: 0x117d_7000, inflated: 28_148 }
++        );
++        assert_eq!(
++            parse_meta("archive = data.rpf\noffset = 293433344\ninflated = 28148\n").unwrap().offset,
++            0x117d_7000,
++            "a decimal offset reads as well as a hex one"
++        );
++        assert!(parse_meta("offset = 1\ninflated = 2\n").is_err(), "no archive");
++        assert!(parse_meta("archive = data.rpf\ninflated = 2\n").is_err(), "no offset");
++        assert!(parse_meta("archive = data.rpf\noffset = 1\n").is_err(), "no size");
++        assert!(parse_meta("archive = data.rpf\noffset = 1\ninflated = 2\nwho = 3\n").is_err(), "an unknown key");
++        assert!(parse_meta("archive = data.rpf\noffset = nope\ninflated = 2\n").is_err(), "a bad offset");
++        assert!(parse_meta("archive =\noffset = 1\ninflated = 2\n").is_err(), "an empty archive");
++    }
++
++    #[test]
++    fn a_variable_names_a_file_or_turns_the_set_off() {
++        assert_eq!(source(Some("".into())), Source::Search);
++        assert_eq!(source(Some("1".into())), Source::Search, "=1 means on, not a file named 1");
++        assert_eq!(source(Some("true".into())), Source::Search);
++        assert_eq!(source(Some("off".into())), Source::Off);
++        assert_eq!(source(Some("0".into())), Source::Off);
++        assert_eq!(
++            source(Some(r"D:\glyphs\mine.gfx".into())),
++            Source::File(PathBuf::from(r"D:\glyphs\mine.gfx"))
++        );
++    }
++
++    #[test]
++    fn the_movie_is_looked_for_beside_the_runtime_first_under_its_own_name() {
++        let found = candidates(MOVIE_FILE);
++        assert!(found.len() >= 2, "beside the runtime, and the working folder");
++        assert!(found.iter().all(|p| p.file_name().is_some_and(|n| n == MOVIE_FILE)));
++        assert_eq!(found.last(), Some(&PathBuf::from(MOVIE_FILE)));
++        let exe = std::env::current_exe().unwrap();
++        assert_eq!(found[0].parent(), exe.parent());
++    }
++
++    #[test]
++    fn a_movie_is_read_with_its_meta_and_checked() {
++        let dir = std::env::temp_dir().join(format!("victory_promptmovie_{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let good = dir.join(MOVIE_FILE);
++        std::fs::write(&good, movie(28_148, b"GFX*", 28_148)).unwrap();
++        let meta = |text: &str| std::fs::write(format!("{}.meta", good.display()), text).unwrap();
++        meta("archive = data.rpf\noffset = 0x117d7000\ninflated = 28148\n");
++        let read_back = read(&good).unwrap();
++        assert_eq!(read_back.bytes.len(), 28_148);
++        assert_eq!(read_back.place, place());
++        meta("archive = data.rpf\noffset = 0x117d7000\ninflated = 100\n");
++        assert!(read(&good).unwrap_err().contains("not 100"), "the meta's size is checked against the file");
++        std::fs::remove_file(format!("{}.meta", good.display())).unwrap();
++        assert!(read(&good).unwrap_err().contains("cannot be read"), "no meta, no serving");
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++}
+-- 
+2.56.0.windows.2
+

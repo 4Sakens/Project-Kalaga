@@ -116,7 +116,7 @@ python -m kalaga plan                      # what can run, and what blocks it
 python -m kalaga build                     # builds the selected runtime
 python -m kalaga home --runtime-dir D:\VIctory-RDNA   # everything below, in order, for a first evening
 python -m kalaga patches                   # list / apply picked upstream PRs (patches/rdna, belobug)
-python -m kalaga prepare                   # shaders + pipelines ahead (no stutter)
+python -m kalaga prepare                   # shaders + pipelines ahead (no stutter), and the PC key/mouse prompt movie beside victory.exe
 python -m kalaga presets                   # console + switch sets per PC
 python -m kalaga session --apply           # run 3 presets back to back, pick and set the best
 python -m kalaga launch --dry-run          # exact command + env
