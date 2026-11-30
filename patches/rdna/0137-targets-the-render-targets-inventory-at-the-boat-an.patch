@@ -1,0 +1,318 @@
+From 07bc489aa179825d34f5a95bfa277d384cfda4ec Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Sun, 29 Nov 2026 17:37:43 -0500
+Subject: [PATCH] targets: the render targets' inventory at the boat, and what
+ the console asks
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The memory line gives the host copies of the title's render targets as one
+number (2,512 MB at the boat) and not which targets they are. The inventory
+groups them by kind and shape — colour target, depth, unordered access, with
+a colour twin, multisampled — with the bytes the first level alone would
+take and the bytes the console's own layout asks for the same descriptions,
+so a host copy wider than the console's, or a chain mostly higher mips,
+shows as a number. It also counts targets made in memory another live target
+already lies in (the console's aliasing), which the host gives a texture of
+its own. Instrumentation only: no behaviour change, no fps claimed.
+
+🤖 Generated with Codebuff
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+ crates/victory-gpu/src/copystat.rs |   7 +
+ crates/victory-gpu/src/resource.rs | 246 ++++++++++++++++++++++++++++-
+ 2 files changed, 249 insertions(+), 4 deletions(-)
+
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+index d0334af..bcd1135 100644
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -920,6 +920,13 @@ fn log_memory() {
+         let [textures, staging, whole_free] = pool;
+         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures ({whole_free} blocks of it with nothing in them), {staging} MB of their staging buffers");
+     }
++    // The targets' inventory: every twelfth memory line (~1 min), as it is a
++    // table of a dozen rows.
++    static INVENTORY: AtomicU64 = AtomicU64::new(0);
++    #[cfg(feature = "diagnostics")]
++    if INVENTORY.fetch_add(1, Relaxed) % 12 == 11 {
++        crate::resource::target_inventory_line();
++    }
+     let targets = crate::resource::targets_census();
+     tracing::info!(
+         "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index ac536b7..6d2a022 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2430,6 +2430,190 @@ pub(crate) fn targets_census() -> [u64; 12] {
+     c
+ }
+ 
++/// One row of the targets' inventory ([`target_inventory`]): kind, width,
++/// height, the host copy's format, the title's format, how many, the bytes
++/// the host gives them (twins included), the bytes their first level alone
++/// takes in the host copy's format, and the bytes the console's own layout
++/// asks for the same textures.
++#[cfg(all(windows, feature = "diagnostics"))]
++pub(crate) type TargetGroup = (u8, u64, u32, u32, u32, u64, u64, u64, u64);
++
++/// The kinds of a target's row in [`target_inventory`], as a word.
++#[cfg(all(windows, feature = "diagnostics"))]
++pub(crate) fn target_kind_word(kind: u8) -> String {
++    let mut word = match kind & 3 {
++        0 => "colour target".to_string(),
++        1 => "depth".to_string(),
++        _ => "unordered access only".to_string(),
++    };
++    if kind & 4 != 0 {
++        word.push_str(", multisampled");
++    }
++    if kind & 8 != 0 {
++        word.push_str(" + colour twin");
++    }
++    word
++}
++
++/// Since the start: targets made in memory another live target already lies
++/// in, and the bytes the host gives them. The console aliases one range of
++/// its memory between targets at different times (a pool the title hands
++/// out and takes back); each title texture gets a host copy of its own, so
++/// the host holds both. An upper bound on what one allocation per memory
++/// range would save.
++#[cfg(windows)]
++pub(crate) static ALIASED: [std::sync::atomic::AtomicU64; 2] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++
++/// The bytes a texture's first level alone takes, in `format` (the host
++/// copy's), rounded up to 64 KiB as [`footprint`] rounds a texture the
++/// layout library does not know.
++#[cfg(windows)]
++pub(crate) fn first_level_bytes(desc: &ResourceDesc, format: u32) -> Option<u64> {
++    let (element, block) = element(format)?;
++    let (depth, slices) = if desc.dimension == TEXTURE_3D {
++        (u64::from(desc.depth_or_array_size), 1)
++    } else {
++        (1, u64::from(desc.depth_or_array_size))
++    };
++    let bytes = desc
++        .width
++        .div_ceil(block)
++        .checked_mul(u64::from(desc.height).div_ceil(block))?
++        .checked_mul(depth)?
++        .checked_mul(element)?
++        .checked_mul(slices)?
++        .checked_mul(u64::from(desc.sample_count.max(1)))?;
++    bytes.checked_next_multiple_of(KIB_64)
++}
++
++/// For the memory line: the host copies the host renders to or writes (and
++/// those of textures the title fills that the host copied into), grouped by
++/// kind and shape, the largest first. See [`TargetGroup`].
++#[cfg(all(windows, feature = "diagnostics"))]
++pub(crate) fn target_inventory() -> Vec<TargetGroup> {
++    use std::collections::BTreeMap;
++    let mut groups: BTreeMap<(u8, u32, u32, u32, u32), (u64, u64, u64, u64)> = BTreeMap::new();
++    let all = textures();
++    for &at in all.iter() {
++        // SAFETY: as in `let_go_idle`.
++        let r = unsafe { &*(at as *const Resource) };
++        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
++        let Some((host, twin)) = made.as_ref() else {
++            continue;
++        };
++        let copied_into = host.filled && crate::texture::host_wrote(at);
++        if host.filled && !copied_into {
++            continue;
++        }
++        let mut bytes = host.card_bytes();
++        if let Some(t) = twin {
++            bytes += t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes);
++        }
++        // What the console would give the same description in its own layout;
++        // a host copy wider than this is a widening of ours. The twin is ours
++        // alone: the console writes the depth texture itself.
++        let console = footprint(&r.desc).map_or(0, |f| f.size);
++        let mut kind = if r.desc.flags & 1 != 0 {
++            0
++        } else if r.desc.flags & 2 != 0 {
++            1
++        } else {
++            2
++        };
++        if twin.is_some() {
++            kind |= 8;
++        }
++        if r.desc.sample_count > 1 {
++            kind |= 4;
++        }
++        // SAFETY: a live host texture.
++        let host_format = unsafe { host.texture.GetDesc() }.Format.0 as u32;
++        let first = first_level_bytes(&r.desc, host_format).unwrap_or(0);
++        let row = groups
++            .entry((kind, r.desc.width as u32, r.desc.height, r.desc.format, host_format))
++            .or_default();
++        row.0 += 1;
++        row.1 += bytes;
++        row.2 += first;
++        row.3 += console;
++    }
++    let mut rows: Vec<TargetGroup> = groups
++        .into_iter()
++        .map(|((kind, w, h, title, host), (count, bytes, first, console))| {
++            (kind, u64::from(w), h, title, host, count, bytes, first, console)
++        })
++        .collect();
++    rows.sort_by(|a, b| b.6.cmp(&a.6));
++    rows
++}
++
++/// A host format's name, for the formats the targets' inventory meets; `?`
++/// for the others (the number is printed too).
++#[cfg(all(windows, feature = "diagnostics"))]
++pub(crate) fn host_format_name(format: u32) -> &'static str {
++    match format {
++        2 => "R32G32B32A32_FLOAT",
++        6 => "R32G32B32_FLOAT",
++        10 => "R16G16B16A16_FLOAT",
++        11 => "R16G16B16A16_UNORM",
++        19 => "D32_FLOAT_S8X24",
++        23 => "R10G10B10A2_UNORM",
++        25 => "R11G11B10_FLOAT",
++        28 => "R8G8B8A8_UNORM",
++        39 => "D32_FLOAT",
++        40 => "R32_FLOAT",
++        41 => "R32_UINT",
++        44 => "D24_UNORM_S8_UINT",
++        45 => "R24_UNORM_X8",
++        67 => "R9G9B9E5",
++        _ => "?",
++    }
++}
++
++/// The targets' inventory, as log lines: the whole, then a row per group (the
++/// sixteen largest). Called every twelfth memory line (~1 min).
++#[cfg(all(windows, feature = "diagnostics"))]
++pub(crate) fn target_inventory_line() {
++    use std::sync::atomic::Ordering::Relaxed;
++    let rows = target_inventory();
++    let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
++    let count: u64 = rows.iter().map(|r| r.5).sum();
++    let bytes: u64 = rows.iter().map(|r| r.6).sum();
++    let first: u64 = rows.iter().map(|r| r.7).sum();
++    let console: u64 = rows.iter().map(|r| r.8).sum();
++    tracing::info!(
++        "targets: {} host copies the host renders to or writes, {:.0} MB; their first level alone \
++         would take {:.0} MB (the rest is mip chains, layers, samples and alignment); a live target \
++         already lay in the memory of {} of those made since the start, which the host gave {:.0} MB \
++         of its own",
++        count,
++        mb(bytes),
++        mb(first),
++        ALIASED[0].load(Relaxed),
++        mb(ALIASED[1].load(Relaxed)),
++    );
++    tracing::info!(
++        "targets, against the console: its own layout asks {:.0} MB for the same descriptions          against the {:.0} MB the host gives them (the difference is the twins, which the console          writes in the depth texture itself, and any format of ours that is wider)",
++        mb(console),
++        mb(bytes),
++    );
++    for &(kind, width, height, title, host, count, bytes, first, _) in rows.iter().take(16) {
++        tracing::info!(
++            "targets: {}x{} {} x{}, {:.0} MB (first level {:.0} MB); console format {} as host {} ({})",
++            width,
++            height,
++            target_kind_word(kind),
++            count,
++            mb(bytes),
++            mb(first),
++            title,
++            host,
++            host_format_name(host),
++        );
++    }
++}
++
+ /// For the memory line: title textures with a host copy the host renders
+ /// to or writes and those copies' bytes (twins included); title textures
+ /// without a host copy and the bytes of title memory they are; host copies
+@@ -3162,10 +3346,16 @@ fn hand_out_resource(
+         textures().insert(at);
+         crate::texback::replaced(resource.data() as usize);
+         if !fills(&desc) {
+-            TARGETS_AT
+-                .lock()
+-                .unwrap_or_else(|e| e.into_inner())
+-                .insert(resource.data() as u64, at);
++            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
++            if targets.insert(resource.data() as u64, at).is_some() {
++                // Another live target lies in this memory: the console's own
++                // aliasing, which the host gives a texture of its own.
++                ALIASED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                ALIASED[1].fetch_add(
++                    footprint(&desc).map_or(0, |f| f.size),
++                    std::sync::atomic::Ordering::Relaxed,
++                );
++            }
+         }
+         if !lazy() {
+             let _ = hosted(at as This, true);
+@@ -3783,6 +3973,54 @@ mod tests {
+         assert_eq!(family(66), 66);
+     }
+ 
++    /// One level of a texture, 64 KiB aligned, as [`first_level_bytes`] gives
++    /// it: `w * h * element * (layers or depth) * samples`.
++    fn level(w: u64, h: u64, element: u64, n: u64) -> Option<u64> {
++        Some((w * h * element * n).next_multiple_of(KIB_64))
++    }
++
++    #[test]
++    fn a_textures_first_level_counts_layers_samples_and_the_hosts_format() {
++        // The inventory's "first level alone" column is the truth about how
++        // much of a target is its first level: no mips, no alignment of a
++        // chain, every layer and sample.
++        let full = texture(2572, 1448, 10, 1);
++        assert_eq!(first_level_bytes(&full, 10), level(2572, 1448, 8, 1));
++        // The level count changes nothing about level 0.
++        let chain = texture(2572, 1448, 10, 12);
++        assert_eq!(first_level_bytes(&chain, 10), first_level_bytes(&full, 10));
++        // A cubemap: six layers.
++        let cube = ResourceDesc {
++            depth_or_array_size: 6,
++            sample_count: 1,
++            ..texture(512, 512, 28, 9)
++        };
++        assert_eq!(first_level_bytes(&cube, 28), level(512, 512, 4, 6));
++        // A volume: its depth is the third dimension.
++        let volume = ResourceDesc {
++            dimension: 4,
++            depth_or_array_size: 32,
++            ..texture(256, 256, 10, 1)
++        };
++        assert_eq!(first_level_bytes(&volume, 10), level(256, 256, 8, 32));
++        // Multisampled: every sample.
++        let msaa = ResourceDesc {
++            sample_count: 4,
++            ..texture(1280, 720, 28, 1)
++        };
++        assert_eq!(first_level_bytes(&msaa, 28), level(1280, 720, 4, 4));
++        // Block compressed: a block is four texels a side.
++        let blocks = texture(1024, 1024, 70, 1);
++        assert_eq!(first_level_bytes(&blocks, 70), level(256, 256, 8, 1));
++        // A format with no element size is unknown; no texels is no bytes.
++        assert_eq!(first_level_bytes(&full, 0), None);
++        let empty = ResourceDesc {
++            width: 0,
++            ..full
++        };
++        assert_eq!(first_level_bytes(&empty, 10), Some(0));
++    }
++
+     type Release = extern "system" fn(This) -> u32;
+     type Map = extern "system" fn(This, u32, *const c_void, *mut *mut u8) -> HRESULT;
+     type Address = extern "system" fn(This) -> u64;
+-- 
+2.56.0.windows.2
+

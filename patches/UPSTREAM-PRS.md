@@ -1388,3 +1388,38 @@ at the boat** (0 made small in every run), so #2493's game side is still
 unproven while its mip arithmetic is unit-tested; the switches to try next are
 `FIT=2` and `SMALL=1` in the city, at 10 minutes a run. None of the three is on
 in `rx7600-rdna-quality`.
+
+`rx7600-rdna-quality`; `=1` kept, proven inert in this title.**
+
+
+## Render targets: the inventory, and what the console asks (rdna 0137, 2026-11-29)
+
+No upstream PR was named for this one: it is this tree's own account. "The
+card's memory" left its largest single number unattributed — the host copies of
+the title's render targets, 2,512 MB in the 22:03 run and 3,028 MB in the 19:45
+one, with no cap — so the diagnostics print their inventory every twelfth memory
+line (`resource::target_inventory`, grouping by kind, shape, format and twin and
+summing what the console's own layout would ask for the same descriptions), and
+`scripts/rtmemreport.py` reads it with the residency line and the frame.
+
+Boat, one run, `victory-20261129-193339.log`: **731 copies, 3,028 MB; the
+console's layout asks 2,782 MB, 8.8 % less.** The four wastes worth looking for
+came out as three absences and one allocator change:
+
+- **4K copies: none in the scene.** `host_texture_as` keeps the title's width,
+  height, depth, levels and samples; every scene row is 2,572x1,447, and the 4K
+  rows are the interface layer's three colour copies at 96 MB.
+- **Duplicates: 81 MB**, the forced colour twins of depth textures (the console
+  writes unordered access into the depth texture itself).
+- **Transient sharing: 206 MB that needs lifetimes, not a switch.** The targets
+  are committed (`0 of them placed`), but 208 copies made since the start landed
+  in memory a live target already lay in: the title aliases, and the host gives
+  each its own memory. Overlaying them is the pool's work.
+- **Wider formats: not in the boat's targets.** No target row is format 118-120
+  and `the host does not render to this format` appears in no log, so neither
+  the depth widening nor `target_format`'s stand-ins are in play here.
+
+**Status: rdna 0137, instrumentation only: no switch, no preset change, no fps
+claimed.** The 1,304 MB overrun is 1,458 MB of texture blocks holding no texel
+and the preset's 4,608 MB cap against a 6,406 MB budget — the texture-memory and
+residency chats' rows. The run and the numbers are in `docs/performance.md`.

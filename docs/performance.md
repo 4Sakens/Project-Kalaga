@@ -1109,3 +1109,133 @@ queue: A is the account alone, B is the account plus
 with 1,000+ draws), preparing time, the card's busy share, the residency line,
 the window account and the promotions, and pictures are taken at 300 s and
 450 s in each run to check that nothing is missing, doubled or flickering.
+
+## The card's render targets: the inventory, and what the console asks (2026-11-29)
+
+"The card's memory" left the largest number unattributed: **the host copies of
+the title's render targets**, which the census line reports as "host copies the
+host writes" and nothing else names. The question this campaign was given was
+what they are, and whether any of it is ours to give back.
+
+### The inventory
+
+`resource::target_inventory` walks the title textures that have a host copy,
+keeps the ones the host renders to or writes (and those of textures the title
+fills that the host has copied into), and groups them by **kind** — colour
+target, depth, unordered access only, and whether it carries a colour twin — and
+by **shape**: width, height, and the host copy's format against the title's own.
+Each group carries three numbers: what **the host gives** it (the copies and
+their twins), what their **first level alone** would take in the host's format
+(so a chain that is mostly higher mips shows), and what **the console's own
+layout** asks for the same descriptions (so a copy wider than the console's
+shows). It is printed every twelfth memory line, about a minute, in a
+diagnostics build; `scripts/rtmemreport.py` reads it back with the residency
+line and the frame.
+
+Boat, Chapter I, `victory-20261129-193339.log`, its 00:45 UTC memory line:
+
+| kind | shape | copies | the host gives | first level alone |
+|---|---|---:|---:|---:|
+| colour (28, R8G8B8A8_UNORM) | 2,572×1,447 | 11 | 175 MB | 157 MB |
+| colour (42) | 2,572×1,447 | 9 | 143 MB | 128 MB |
+| colour (3) | 2,572×1,447 | 2 | 118 MB | 114 MB |
+| colour (28) | 2,048×2,048 | 5 | 102 MB | 80 MB |
+| colour (28) | 3,840×2,160 | 3 | 96 MB | 95 MB |
+| colour (10, R16G16B16A16_FLOAT) | 2,572×1,447 | 3 | 91 MB | 85 MB |
+| unordered access only (10) | 2,572×1,447 | 3 | 91 MB | 85 MB |
+| unordered access only (42) | 2,572×1,447 | 5 | 79 MB | 71 MB |
+| colour (17) | 2,572×1,447 | 2 | 61 MB | 57 MB |
+| depth (19, D32_FLOAT_S8X24) | 2,572×1,447 | 3 | 61 MB | 85 MB |
+| unordered access only (26) | 2,572×1,447 | 3 | 53 MB | 43 MB |
+| unordered access only (71) | 5,808×5,808 | 3 | 52 MB | 48 MB |
+| depth + colour twin (53) | 2,048×2,048 | 3 | 49 MB | 24 MB |
+| colour (24) | 2,572×1,447 | 3 | 48 MB | 43 MB |
+| colour (26) | 2,572×1,447 | 3 | 48 MB | 43 MB |
+| depth + colour twin (53) | 512×512 | 16 | 46 MB | 22 MB |
+| **the sixteen largest groups** | | **77** | **1,313 MB** | |
+| **all of them** | | **731** | **3,028 MB** | **2,680 MB** |
+
+The console's own layout asks **2,782 MB** for the same descriptions: the host
+gives them **246 MB more, 8.8 %**. Of that, 81 MB is the twins (below). The one
+row whose first level comes out larger than the host's copy is a depth whose
+description carries samples the host's copy does not; no row is at a size the
+title did not ask for.
+
+### Is any of it ours?
+
+Four candidates, each checked in the code and in the run:
+
+**1. Targets at the full 4K output while the title draws at 0.67 — none.**
+`host_texture_as` takes the title's description and changes only the layout, the
+alignment, the flags and the format (`pc_format`, `target_format`); width,
+height, depth, levels and samples are the title's own, so a host copy never
+holds more texels than the texture the title asked for. The scene is
+2,572×1,447 (0.6698 × 3,840 by 0.6699 × 2,160) and every scene row in the table
+is that shape. The run's 4K rows are **three colour copies at 3,840×2,160, 96 MB,
+95 MB of it in their first level** — the interface layer's surface, which the
+title draws at output size on purpose (the HUD's size is why the preset insists
+on 4K output at all). No 4K depth row exists.
+
+**2. Duplicate copies — 81 MB.** The colour twins of depth textures (the console
+writes unordered access into the depth texture itself; D3D12 will not) are all
+the host adds to the target set: `twins of depth textures: 81 MB` at the boat,
+56 MB in the 22:03 run. The 84-86 "alias copies" a frame are copies **into**
+textures the title fills (69 MB of them) — a copy-queue cost, not a second
+target. The snapshot buffers (157 MB) are the shadow system's copies of written
+ranges in the PC's memory, not render targets.
+
+**3. Transient targets that could share memory — 206 MB, and no switch for it.**
+`0 of them placed`: the title's targets are committed allocations, it asks for
+fresh memory for each, as it does on the console. But the aliasing counter —
+a target made in memory another live target already lay in — **reads 208 copies
+and 206 MB**: the title *does* alias, and the host, which cannot overlay a live
+copy, gives each of those 206 MB of its own. Overlaying them needs lifetimes the
+host's pool does not track; that is an allocator change, not a switch, and it
+belongs with the pool (this row hands it over rather than landing a half of it).
+
+**4. Formats wider than the console's — not in the boat's targets.** The
+console's 16-bit depth with stencil (`118`-`120`, 3 bytes a texel) has no PC
+format, so `pc_format` maps it to 24-bit depth with stencil (4 bytes). No target
+row in this run is format 118, 119 or 120 — the scene depth is format 19 on
+both sides — and `the host does not render to this format` appears in no log, so
+`target_format`'s stand-ins (B5G5R5A1, B4G4R4A4, R9G9B9E5) are not in use
+either. The console column totals the whole difference at 246 MB, 81 MB of it
+twins.
+
+### What that means for the budget
+
+The same line reads: **budget 6,406 MB, in use 7,710 MB, over by 1,304 MB, 0 MB
+free.** The inventory accounts for most of it directly — `host copies the host
+writes 2,962 MB` a few seconds earlier is the same set the inventory counts at
+3,028 MB — and the rest is `our blocks of textures 2,816 MB (1,458 MB of them in
+no texture, 2 whole blocks of it)`, `title buffer copies on the card 512 MB`,
+`windows 80 MB`, `BVH arenas 80 MB`, `the rest (swap chain, pipelines, placed
+title memory) 1,259 MB`. Against a 6,406 MB budget, the targets are 3,028 MB
+(39 %), nearly all of it the title's own descriptions at the console's own
+shapes; the reclaimable parts of them are the 206 MB of aliased copies (the
+pool's) and 81 MB of forced twins. **The lever that makes the card fit is
+elsewhere:** 1,458 MB of texture blocks holding no texel (the texture-memory
+chat's) and the preset's 4,608 MB texture cap against a 6,406 MB budget (the
+residency chat's). Cutting targets cannot close 1,304 MB.
+
+### What shipped
+
+`patches/rdna/0137`, instrumentation only: `resource::target_inventory`,
+`target_inventory_line` (the `targets:` lines every twelfth memory line), the
+`ALIASED` counters fed where a host copy is made over a live target,
+`scripts/rtmemreport.py` to read them with the residency line and the frame, and
+a unit test for the first-level arithmetic. **No switch, no preset change, no
+fps claimed.**
+
+One run at the boat, 600 s, `logs/victory-20261129-193339.log`: **7.00 fps
+(143 ms) median over the last 25 world frame lines, 3,917 draws, preparing
+115 ms** — inside the boat's own 5.60-8.10 spread, so it says nothing about the
+inventory's cost beyond it being unmeasurable at this frame rate. Pictures at
+300 s and 450 s, `logs/rtmem-inv-shot1.png` and `-shot2.png`, the same moments
+the other campaigns use. **There was no A/B/A/B/A/B because there was no switch
+to compare**: the four candidates are three absences and one allocator change,
+and interleaving a run with itself measures nothing. The slot was handed back
+after 14 minutes rather than held for the 150 booked.
+
+Handed over: the 206 MB of aliased copies and the 81 MB of twins to the pool
+(`memreport`/`texmem`), the empty blocks and the cap to `residency`.
