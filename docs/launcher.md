@@ -162,6 +162,26 @@ Use one form or the other, not both: `gameslot.py run -- kalaga launch` (no
 editing them, from Git Bash:
 `python scripts\gameslot.py run --name cull --minutes 90 -- bash logs/measure-cull.sh`.
 
+### Slot dashboard
+
+`Slot-Board.bat` (or `python scripts\slotboard.py --port 8765`) serves a live,
+read-only page on <http://127.0.0.1:8765>: the holder with its progress bar and
+`OVERDUE` past twice the expected time, the waiting line with estimated start
+times, every `victory.exe` running now (orange when the queue does not know it),
+the last ten `logs\victory-*.log` runs with their worktree and median world fps
+(the last 25 frames with 1000+ draws), and the "Who is doing what" table from
+`docs\agent-handoff.md`. The page refreshes itself every three seconds through
+`/api/status`; it binds 127.0.0.1 only, needs nothing beyond the standard
+library, and never writes the queue's state.
+
+```powershell
+python scripts\slotboard.py            # http://127.0.0.1:8765
+python scripts\slotboard.py --port 9000
+```
+
+The log summaries are cached by file size and modification time, so only the
+tail of a large log is read and only when it changed.
+
 ## Tests
 
 `python -m unittest discover -s tests` covers identity parsing (including the
