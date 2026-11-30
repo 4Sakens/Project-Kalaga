@@ -1800,10 +1800,11 @@ Measured at Chapter I's boat (six runs in one booking, diag build,
 `docs/performance.md`'s "Allocation churn" section): a frame makes 21-22 host
 upload and read-back buffers, 19 of them read-backs, and maps/unmaps about as
 many, 25-66 ms of kernel time on the threads that record texture read-backs; the read-back pool
-serves 98.7% of 40,112 asks from 17-26 kept buffers and turns 27-28 ms of
+serves 98.7% of its 40,622 asks (40,112 hits, 510 misses) from 17-26 kept
+buffers and turns 27-28 ms of
 creation into 2; the upload pool serves none of its 7,567 asks as filed; the
 title's remaps are a loading cost (1,884,914 calls, 192 s, 0 already in place).
 **No frame time was gained**: the paired phases moved +0.1 to +2.7 ms in the
 worse direction, p99 within +/-12 ms, fps within 0.1. So the switches stay out
-of `rx7600-rdna-quality`; the patch is the instrument and the proven-safe
-pooling for whoever wants them where the recording threads are the limit.
+of `rx7600-rdna-quality`; the patch is the instrument and the pooling that
+ran, for whoever wants them where the recording threads are the limit.

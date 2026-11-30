@@ -37,7 +37,7 @@ PHASE = re.compile(
 
 # What the counts line holds, in the order the table wants it.
 WANTED = [
-    "committed",
+    "buffers",
     "upload",
     "readback",
     "shared",
@@ -201,7 +201,7 @@ def show_phases(report: dict) -> None:
                     if name not in order:
                         order.append(name)
                     break
-        keys = ["committed", "upload", "readback", "maps", "unmaps", "pool_taken", "created_ms"]
+        keys = ["buffers", "upload", "readback", "maps", "unmaps", "pool_taken", "created_ms"]
         print("    counts a frame, by phase: " + " ".join(f"{k:>10}" for k in keys))
         for name in order:
             periods = by_phase[name]

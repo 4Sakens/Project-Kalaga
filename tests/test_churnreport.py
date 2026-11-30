@@ -10,7 +10,7 @@ from scripts import churnreport
 
 COUNTS = (
     "2026-11-30T21:40:30.487107Z  INFO victory_gpu::churn: churn counts: "
-    "frames=60 committed=12 upload=8 readback=3 shared=0 card=1 uav=0 heaps=0 "
+    "frames=60 buffers=12 upload=8 readback=3 shared=0 card=1 uav=0 heaps=0 "
     "placed=0 maps=8 unmaps=5 pool_taken=6 pool_given=7 pool_freed=1 "
     "pool_freed_bytes=4096 xmem_calls=10 xmem_pages=40 xmem_noops=6 "
     "xmem_noop_pages=24 xmem_ms=1.500 scatter_calls=4 scatter_pages=16 "
@@ -42,7 +42,7 @@ class ChurnReportTests(unittest.TestCase):
     def test_counts_are_periods_and_divided_by_their_frames(self):
         report = churnreport.read(log_with(COUNTS, COUNTS))
         self.assertEqual(len(report["periods"]), 2)
-        self.assertEqual(churnreport.per_frame(report["periods"], "committed"), 0.2)
+        self.assertEqual(churnreport.per_frame(report["periods"], "buffers"), 0.2)
         self.assertAlmostEqual(churnreport.per_frame(report["periods"], "xmem_calls"), 10 / 60)
         self.assertAlmostEqual(churnreport.per_frame(report["periods"], "xmem_ms"), 0.025)
 
@@ -70,8 +70,8 @@ class ChurnReportTests(unittest.TestCase):
                  frames=118, mean=100.0, median=96.0, p90=110.0, p99=130.0, draws=3900),
         ]
         periods = [
-            {"at": "2026-11-30T21:39:30.000000Z", "frames": 2, "committed": 10.0},
-            {"at": "2026-11-30T21:41:00.000000Z", "frames": 2, "committed": 40.0},
+            {"at": "2026-11-30T21:39:30.000000Z", "frames": 2, "buffers": 10.0},
+            {"at": "2026-11-30T21:41:00.000000Z", "frames": 2, "buffers": 40.0},
         ]
         report = {"path": Path("x.log"), "periods": periods, "frames": [], "phases": phases}
         printed = io.StringIO()

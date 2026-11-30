@@ -1,4 +1,4 @@
-From 72aab3d8adc3633239a289f04fcb627be329a775 Mon Sep 17 00:00:00 2001
+From f10513226cace044ae22183cb663399457c13a99 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Mon, 30 Nov 2026 16:57:13 -0500
 Subject: [PATCH] allocation churn: what a frame creates, warm pools for
@@ -34,12 +34,12 @@ changelog and eikkapine/victory-amd ecd57c1d measured the same pooling on the
 same problem; the fences here are ours.
 ---
  crates/victory-gpu/src/ab.rs           |  22 +-
- crates/victory-gpu/src/churn.rs        | 820 +++++++++++++++++++++++++
+ crates/victory-gpu/src/churn.rs        | 818 +++++++++++++++++++++++++
  crates/victory-gpu/src/host.rs         |  66 +-
  crates/victory-gpu/src/lib.rs          |   1 +
  crates/victory-gpu/src/texback.rs      |   9 +
  crates/victory-hle/src/modules/xmem.rs |  62 +-
- 6 files changed, 959 insertions(+), 21 deletions(-)
+ 6 files changed, 957 insertions(+), 21 deletions(-)
  create mode 100644 crates/victory-gpu/src/churn.rs
 
 diff --git a/crates/victory-gpu/src/ab.rs b/crates/victory-gpu/src/ab.rs
@@ -97,10 +97,10 @@ index 56922e4f..b6733b20 100644
  }
 diff --git a/crates/victory-gpu/src/churn.rs b/crates/victory-gpu/src/churn.rs
 new file mode 100644
-index 00000000..a92a7a47
+index 00000000..d9f61bfe
 --- /dev/null
 +++ b/crates/victory-gpu/src/churn.rs
-@@ -0,0 +1,820 @@
+@@ -0,0 +1,818 @@
 +//! Allocation churn: what the host creates, maps and lets go, and the pools
 +//! that cut it.
 +//!
@@ -115,26 +115,24 @@ index 00000000..a92a7a47
 +//! pool every second cut kernel allocation churn 542x.
 +//!
 +//! What is counted here, per report period (`VICTORY_CHURN=1`),
-+//! - committed resources by kind: upload, read-back, shared, card, unordered
-+//!   access, with the bytes and the nanoseconds their creation took;
-+//! - heaps and placed resources, likewise (the texture pool's blocks);
-+//! - `Map`/`Unmap` calls, by where they are made;
++//! - the host's upload and read-back buffers: how many were made, their bytes,
++//!   and the nanoseconds creating and mapping them took;
++//! - the `Map`/`Unmap` calls those buffers take;
 +//! - the pools: what was taken from them, what was given back, what was let
 +//!   go past their warm floors and their cap;
 +//! - the title's `XMemMapPhysicalPages`/`...Scatter` calls, how many were
 +//!   already in place (a no-op) and the milliseconds spent in them.
 +//!
++//! Those two kinds are the whole measurement: [`made`] is called by
++//! `Host::upload_buffer` and `Host::read_back_buffer` only — two of this
++//! tree's many `CreateCommittedResource` sites. The shared, card and UAV kinds,
++//! and the heaps and placed resources ([`made_heap`], [`made_placed`]), have
++//! counters and report fields but no site calls them yet, so a 0 there means
++//! "not instrumented", not "none made".
++//!
 +//! The pools are off unless their switch names them (`VICTORY_UPLOAD_POOL`,
 +//! `VICTORY_READBACK_POOL`), and are A/B-able in a diagnostics build with
 +//! `VICTORY_AB=<seconds>,VICTORY_UPLOAD_POOL` like any other switch.
-+//!
-+//! What is wired today: [`made`] is called by `Host::upload_buffer` and
-+//! `Host::read_back_buffer` only — two of this tree's many
-+//! `CreateCommittedResource` sites — so the report's "upload" and "read-back"
-+//! are a measurement and its "shared", "card" and "uav" are not. The same
-+//! goes for heaps and placed resources: their counters ([`made_heap`],
-+//! [`made_placed`]) exist and the report prints them, but no site calls them
-+//! yet, so a 0 there means "not instrumented", not "none made".
 +//!
 +//! A pooled buffer is given back only once the submission that reads it has
 +//! finished: the host lists hand theirs back when they are reset or dropped,
@@ -785,7 +783,7 @@ index 00000000..a92a7a47
 +    // The same numbers machine-read (scripts/churnreport.py), so that a
 +    // table needs no parsing of the sentence above.
 +    tracing::info!(
-+        "churn counts: frames={frames:.0} committed={} upload={} readback={} shared={} card={} uav={} heaps={} placed={} maps={} unmaps={} pool_taken={} pool_given={} pool_freed={} pool_freed_bytes={} released={} released_bytes={} xmem_calls={} xmem_pages={} xmem_noops={} xmem_noop_pages={} xmem_ms={:.3} scatter_calls={} scatter_pages={} scatter_skipped={} scatter_ms={:.3} created_ms={:.3}",
++        "churn counts: frames={frames:.0} buffers={} upload={} readback={} shared={} card={} uav={} heaps={} placed={} maps={} unmaps={} pool_taken={} pool_given={} pool_freed={} pool_freed_bytes={} released={} released_bytes={} xmem_calls={} xmem_pages={} xmem_noops={} xmem_noop_pages={} xmem_ms={:.3} scatter_calls={} scatter_pages={} scatter_skipped={} scatter_ms={:.3} created_ms={:.3}",
 +        made.iter().sum::<u64>(),
 +        made[UPLOAD],
 +        made[READ_BACK],
