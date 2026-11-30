@@ -281,3 +281,16 @@ class ApiStatusTests(unittest.TestCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+class NoArtInTheRepositoryTests(unittest.TestCase):
+    """The page carries no embedded picture: a logo is a local file in logs/."""
+
+    def test_the_page_embeds_no_image(self) -> None:
+        import importlib.util
+        path = Path(__file__).resolve().parent.parent / "scripts" / "slotboard.py"
+        spec = importlib.util.spec_from_file_location("slotboard_art_check", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertNotIn("data:image", module.PAGE)
+        self.assertIn('src="/logo"', module.PAGE)

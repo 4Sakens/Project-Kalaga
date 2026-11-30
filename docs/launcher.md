@@ -182,6 +182,10 @@ python scripts\slotboard.py --port 9000
 The log summaries are cached by file size and modification time, so only the
 tail of a large log is read and only when it changed.
 
+A logo is optional and stays out of the repository: put a picture at
+`logs\slotboard-logo.webp` (or `.png`, `.jpg`, `.svg`) and the page shows it;
+without one the header shows the name only. Never embed artwork in the page.
+
 ## Tests
 
 `python -m unittest discover -s tests` covers identity parsing (including the

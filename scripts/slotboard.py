@@ -579,6 +579,16 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # still answer with valid JSON
                 body = json.dumps({"errors": [f"status: {exc}"], "generated": time.time()})
             self._send(200, "application/json; charset=utf-8", body.encode("utf-8"))
+        elif path == "/logo":
+            # An optional local picture (never in the repository): the first of
+            # logs/slotboard-logo.{webp,png,jpg,svg} that exists.
+            kinds = {".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".svg": "image/svg+xml"}
+            for ext, kind in kinds.items():
+                picture = self.board.log_dir / f"slotboard-logo{ext}"
+                if picture.is_file():
+                    self._send(200, kind, picture.read_bytes())
+                    return
+            self._send(404, "text/plain; charset=utf-8", b"no logo\n")
         else:
             self._send(404, "text/plain; charset=utf-8", b"not found\n")
 
@@ -639,91 +649,170 @@ PAGE = r"""<!doctype html>
 <title>Kalaga slot board</title>
 <style>
   :root {
-    --bg: #0d1117; --panel: #161b22; --panel2: #1c2430; --line: #30363d;
-    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
-    --green: #3fb950; --orange: #d29922; --red: #f85149;
+    color-scheme: dark;
+    --bg: #07060c;
+    --panel: rgba(20, 15, 31, .68);
+    --panel-strong: rgba(25, 18, 39, .84);
+    --line: rgba(231, 181, 255, .14);
+    --line-hot: rgba(240, 75, 219, .34);
+    --text: #f7f1fb;
+    --muted: #a99bb7;
+    --accent: #d65aff;
+    --accent2: #ff4bbd;
+    --sunset: #ff9b58;
+    --green: #62e6ad;
+    --orange: #ffb45e;
+    --red: #ff647d;
+    --radius: 18px;
+    --shadow: 0 18px 55px rgba(0,0,0,.34);
   }
   * { box-sizing: border-box; }
+  html { min-height: 100%; background: var(--bg); }
   body {
-    margin: 0; background: var(--bg); color: var(--text);
-    font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif;
+    min-height: 100vh; margin: 0; color: var(--text);
+    background:
+      radial-gradient(ellipse at 12% 0%, rgba(111, 40, 173, .22), transparent 34rem),
+      radial-gradient(ellipse at 90% 12%, rgba(230, 49, 158, .14), transparent 30rem),
+      radial-gradient(ellipse at 55% 100%, rgba(255, 131, 66, .08), transparent 34rem),
+      linear-gradient(145deg, #08070d 0%, #0b0812 48%, #08070d 100%);
+    background-attachment: fixed;
+    font: 14px/1.5 "Segoe UI", Inter, system-ui, -apple-system, sans-serif;
+    letter-spacing: .01em;
+  }
+  body::before {
+    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 0;
+    opacity: .16;
+    background-image: linear-gradient(rgba(255,255,255,.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.025) 1px, transparent 1px);
+    background-size: 54px 54px;
+    mask-image: linear-gradient(to bottom, black, transparent 82%);
   }
   header {
-    position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap;
-    align-items: center; justify-content: space-between; gap: 10px;
-    padding: 14px 24px; background: rgba(13, 17, 23, .92);
-    border-bottom: 1px solid var(--line); backdrop-filter: blur(6px);
+    position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap;
+    align-items: center; justify-content: space-between; gap: 16px;
+    min-height: 82px; padding: 9px clamp(18px, 4vw, 58px);
+    background: rgba(9, 7, 15, .72);
+    border-bottom: 1px solid rgba(225, 165, 255, .12);
+    backdrop-filter: blur(22px) saturate(145%);
+    -webkit-backdrop-filter: blur(22px) saturate(145%);
+    box-shadow: 0 8px 30px rgba(0,0,0,.18);
   }
-  .brand { font-size: 17px; font-weight: 600; letter-spacing: .2px; }
+  .brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
+  .brand img { display: block; width: 116px; height: 66px; object-fit: contain; filter: drop-shadow(0 0 13px rgba(219,70,255,.18)); }
+  .brand-copy { display: grid; gap: 2px; }
+  .brand-title { font-size: 11px; font-weight: 750; letter-spacing: .2em; color: #f4d9ff; }
+  .brand-sub { font-size: 11px; color: var(--muted); letter-spacing: .06em; }
   .brand .dot {
-    display: inline-block; width: 9px; height: 9px; margin-right: 9px;
+    display: inline-block; width: 7px; height: 7px; margin-right: 7px;
     border-radius: 50%; background: var(--green); vertical-align: 1px;
+    box-shadow: 0 0 12px currentColor;
   }
-  .meta { display: flex; align-items: center; gap: 12px; color: var(--muted); }
+  .meta { display: flex; align-items: center; gap: 14px; color: var(--muted); }
   .pill {
-    padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
-    letter-spacing: .4px; border: 1px solid var(--line); color: var(--muted);
+    padding: 6px 12px; border-radius: 999px; font-size: 10px; font-weight: 800;
+    letter-spacing: .12em; border: 1px solid var(--line); color: var(--muted);
+    background: rgba(255,255,255,.035); backdrop-filter: blur(12px);
   }
-  .pill.busy { color: var(--accent); border-color: #1f6feb; background: #0d2a4d; }
-  .pill.free { color: var(--green); border-color: #238636; background: #0f2d1b; }
-  .pill.overdue { color: #fff; border-color: var(--red); background: #6e1a17; }
-  main { max-width: 1120px; margin: 0 auto; padding: 20px 24px 60px; }
-  section { margin-bottom: 26px; }
+  .pill.busy { color: #e9b8ff; border-color: rgba(204,94,255,.42); background: rgba(153,65,212,.13); }
+  .pill.free { color: var(--green); border-color: rgba(98,230,173,.28); background: rgba(40,180,126,.10); }
+  .pill.overdue { color: #ffdce4; border-color: rgba(255,100,125,.48); background: rgba(255,65,94,.13); }
+  main { position: relative; z-index: 1; max-width: 1440px; margin: 0 auto; padding: 34px clamp(18px, 4vw, 58px) 76px; }
+  .intro { display: flex; align-items: end; justify-content: space-between; gap: 18px; margin: 4px 0 30px; }
+  .eyebrow { margin-bottom: 7px; color: #df8cff; font-size: 10px; font-weight: 800; letter-spacing: .22em; text-transform: uppercase; }
+  .intro h1 { margin: 0; font-size: clamp(26px, 3.4vw, 39px); line-height: 1.1; letter-spacing: -.045em; font-weight: 680; }
+  .intro p { margin: 9px 0 0; color: var(--muted); font-size: 13px; }
+  .live-note { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 12px; color: var(--muted); background: rgba(255,255,255,.025); font-size: 11px; white-space: nowrap; }
+  .live-note i { width: 6px; height: 6px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
+  section { margin-bottom: 27px; }
   h2 {
-    margin: 0 0 10px; font-size: 13px; font-weight: 600; text-transform: uppercase;
-    letter-spacing: .9px; color: var(--muted);
+    display: flex; align-items: center; gap: 9px; margin: 0 0 12px;
+    font-size: 11px; font-weight: 800; text-transform: uppercase;
+    letter-spacing: .16em; color: #d6c4e1;
   }
-  .count { color: var(--text); }
-  .card {
-    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-    padding: 18px 20px;
+  h2::before { content: ""; width: 3px; height: 13px; border-radius: 5px; background: linear-gradient(var(--accent), var(--accent2), var(--sunset)); box-shadow: 0 0 12px rgba(214,90,255,.38); }
+  .count { color: var(--accent2); }
+  .card, table, .empty {
+    background: linear-gradient(135deg, rgba(34,24,49,.76), rgba(16,13,25,.72));
+    border: 1px solid var(--line); border-radius: var(--radius);
+    box-shadow: var(--shadow), inset 0 1px 0 rgba(255,255,255,.045);
+    backdrop-filter: blur(18px) saturate(135%);
+    -webkit-backdrop-filter: blur(18px) saturate(135%);
   }
-  .holder-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; }
-  .holder-name { font-size: 22px; font-weight: 650; }
-  .pid { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .card { position: relative; overflow: hidden; padding: 22px 24px; }
+  .card::before {
+    content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px;
+    background: linear-gradient(180deg, var(--accent), var(--accent2), var(--sunset)); opacity: .8;
+  }
+  .holder-top { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .holder-name { font-size: clamp(21px, 2.4vw, 29px); font-weight: 680; letter-spacing: -.035em; }
+  .pid { color: var(--muted); font: 11px/1.4 ui-monospace, Consolas, monospace; }
   .badge {
-    padding: 2px 9px; border-radius: 6px; font-size: 12px; font-weight: 600;
-    border: 1px solid var(--line); color: var(--muted);
+    padding: 4px 9px; border-radius: 7px; font-size: 10px; font-weight: 800;
+    letter-spacing: .08em; text-transform: uppercase;
+    border: 1px solid var(--line); color: var(--muted); background: rgba(255,255,255,.035);
   }
-  .badge.overdue { color: #fff; background: #8b1d18; border-color: var(--red); }
-  .badge.warn { color: #1b1300; background: var(--orange); border-color: #b8860b; }
-  .badge.ok { color: var(--green); border-color: #238636; }
-  .facts {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-    gap: 12px 22px; margin-top: 16px;
-  }
-  .fact .k { font-size: 11px; text-transform: uppercase; letter-spacing: .7px; color: var(--muted); }
-  .fact .v { font-size: 15px; font-variant-numeric: tabular-nums; }
-  .bar { height: 10px; margin-top: 16px; border-radius: 999px; background: #21262d; overflow: hidden; }
-  .bar > i { display: block; height: 100%; border-radius: 999px; background: var(--accent); transition: width .6s ease; }
-  .bar.overdue > i { background: var(--red); }
-  .sub { margin-top: 8px; color: var(--muted); font-size: 12px; }
-  .cmd { margin-top: 8px; color: var(--muted); font: 12px/1.4 Consolas, monospace; overflow-wrap: anywhere; }
-  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
-  th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { font-size: 11px; text-transform: uppercase; letter-spacing: .7px; color: var(--muted); background: var(--panel2); }
+  .badge.overdue { color: #ffdce4; background: rgba(255,65,94,.13); border-color: rgba(255,100,125,.48); }
+  .badge.warn { color: #2a1706; background: var(--orange); border-color: #ffc27f; }
+  .badge.ok { color: var(--green); border-color: rgba(98,230,173,.28); background: rgba(40,180,126,.09); }
+  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px 24px; margin-top: 22px; }
+  .fact .k { margin-bottom: 4px; font-size: 9px; font-weight: 800; text-transform: uppercase; letter-spacing: .14em; color: var(--muted); }
+  .fact .v { font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .bar { height: 7px; margin-top: 21px; border-radius: 999px; background: rgba(255,255,255,.07); overflow: hidden; }
+  .bar > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #9b4dff, #ed50cf 62%, #ff9b58); box-shadow: 0 0 18px rgba(225,75,220,.48); transition: width .6s ease; }
+  .bar.overdue > i { background: linear-gradient(90deg, #ff527c, #ff9c68); }
+  .sub { margin-top: 10px; color: var(--muted); font-size: 11px; }
+  .cmd { margin-top: 12px; padding: 10px 12px; color: #c6b5d0; font: 11px/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; border: 1px solid rgba(255,255,255,.07); border-radius: 10px; background: rgba(0,0,0,.18); }
+  table { width: 100%; border-collapse: separate; border-spacing: 0; overflow: hidden; }
+  th, td { padding: 13px 15px; text-align: left; border-bottom: 1px solid rgba(231,181,255,.075); vertical-align: middle; }
+  th { font-size: 9px; font-weight: 800; text-transform: uppercase; letter-spacing: .13em; color: #b9a6c7; background: rgba(255,255,255,.035); }
+  td { color: #e9e0ef; font-size: 12px; }
+  tbody tr { transition: background .18s ease; }
+  tbody tr:hover { background: rgba(206,93,255,.055); }
   tr:last-child td { border-bottom: 0; }
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
-  .empty { padding: 16px 20px; border: 1px dashed var(--line); border-radius: 10px; color: var(--muted); }
+  .empty { padding: 19px 22px; color: var(--muted); font-size: 12px; border-style: dashed; box-shadow: none; }
   .muted { color: var(--muted); }
-  .small { font-size: 12px; }
-  .fps { font-weight: 650; }
-  .outside { color: var(--orange); font-weight: 600; }
-  .errors { border: 1px solid #6e1a17; background: #2b1210; color: #ffb4ad; padding: 10px 14px; border-radius: 8px; margin-bottom: 20px; font-size: 12px; }
+  .small { font-size: 10px; }
+  .fps { color: #f5c2ff; font-weight: 750; }
+  .outside { color: var(--orange); font-weight: 700; }
+  .errors { border: 1px solid rgba(255,100,125,.4); background: rgba(100,22,42,.26); color: #ffc3cf; padding: 13px 16px; border-radius: 13px; margin-bottom: 22px; font-size: 12px; backdrop-filter: blur(14px); }
   .errors ul { margin: 0; padding-left: 18px; }
-  a { color: var(--accent); text-decoration: none; }
-  @media (max-width: 640px) { th, td { padding: 7px 8px; } .hide-sm { display: none; } }
+  a { color: #e6a2ff; text-decoration: none; }
+  @media (max-width: 760px) {
+    header { min-height: 70px; padding-inline: 16px; }
+    .brand img { width: 88px; height: 52px; }
+    main { padding-top: 25px; }
+    .intro { align-items: start; flex-direction: column; }
+    .live-note { align-self: start; }
+    table { display: block; overflow-x: auto; white-space: nowrap; }
+    th, td { padding: 10px 11px; }
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: .01ms !important; } }
 </style>
 </head>
 <body>
 <header>
-  <div class="brand"><span class="dot" id="dot"></span>Kalaga slot board</div>
+  <div class="brand">
+    <img alt="" id="logo" src="/logo" onerror="this.style.display='none'">
+    <div class="brand-copy">
+      <div class="brand-title"><span class="dot" id="dot"></span>KALAGA CONTROL</div>
+      <div class="brand-sub">VICTORY SLOT MONITOR</div>
+    </div>
+  </div>
   <div class="meta">
     <span class="pill" id="pill">&hellip;</span>
     <span class="small" id="stamp">loading&hellip;</span>
   </div>
 </header>
 <main>
+  <div class="intro">
+    <div>
+      <div class="eyebrow">Project Kalaga / Operations</div>
+      <h1>Control center</h1>
+      <p>Live overview of the shared game slot, active builds, and agent activity.</p>
+    </div>
+    <div class="live-note"><i></i> Refreshes automatically · 3 sec</div>
+  </div>
   <div id="errors"></div>
   <section id="holder-section"><h2>Holder</h2><div id="holder"></div></section>
   <section><h2>Queue <span class="count" id="queue-count"></span></h2><div id="queue"></div></section>
