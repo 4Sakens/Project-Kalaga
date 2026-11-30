@@ -1,4 +1,4 @@
-From d0a2b58b578e854ff86927b04168352680175c17 Mon Sep 17 00:00:00 2001
+From 75394bce7e410759c1c117911bcca42a40a7d122 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Mon, 30 Nov 2026 17:00:57 -0500
 Subject: [PATCH] recomp: one registry over every patch point, the title's
@@ -10,23 +10,26 @@ report and a build gate, and installs the title's .pdata so a write-watch
 fault can be named as the function that made it.
 
 Phase 1 adds the attribution meter: exact faults per instruction and function
-(blocks opened, handler time) and sampled D3D12.X call sites, written to a
-file every five seconds and once more at the end of a benchmark window. The
-meter counts only the measured window when VICTORY_BENCH asks for one: the
-first run proved why, with 80% of its faults in Bink Video's decoder while
-the loading screens played.
+(blocks opened, the time the fault's own open took) and sampled D3D12.X call
+sites, written to a file every five seconds and once more at the end of a
+benchmark window. The meter counts only the measured window when VICTORY_BENCH
+asks for one, and starts off in such a run so the loading screens are never in
+the table: the first run proved why, with 80% of its faults in Bink Video's
+decoder while the loading screens played. A wait on another thread's open is
+that fault's cost, not this one's: the handler reports `held`, not
+`waited + held`.
 ---
  apps/victory/src/run.rs                       |  21 +
  crates/victory-core/src/lib.rs                |   3 +
  crates/victory-core/src/recomp.rs             | 194 +++++++++
- crates/victory-gpu/src/bench.rs               |  22 +-
+ crates/victory-gpu/src/bench.rs               |  43 +-
  crates/victory-gpu/src/draw.rs                |  10 +
  crates/victory-gpu/src/host.rs                |   3 +
  crates/victory-gpu/src/lib.rs                 |   4 +
  crates/victory-gpu/src/list.rs                |   4 +
  crates/victory-gpu/src/resource.rs            |   3 +
- crates/victory-gpu/src/sites.rs               | 371 ++++++++++++++++++
- crates/victory-gpu/src/watch.rs               |   3 +
+ crates/victory-gpu/src/sites.rs               | 372 ++++++++++++++++++
+ crates/victory-gpu/src/watch.rs               |   5 +
  crates/victory-loader/src/descriptor_sites.rs |  73 +++-
  crates/victory-loader/src/engine.rs           |  40 ++
  crates/victory-loader/src/frame_rate.rs       |  31 +-
@@ -36,7 +39,7 @@ the loading screens played.
  crates/victory-loader/src/write_sites.rs      |  14 +
  crates/victory-pe/src/image.rs                |  87 ++++
  crates/victory-pe/src/lib.rs                  |   4 +-
- 20 files changed, 1298 insertions(+), 8 deletions(-)
+ 20 files changed, 1323 insertions(+), 7 deletions(-)
  create mode 100644 crates/victory-core/src/recomp.rs
  create mode 100644 crates/victory-gpu/src/sites.rs
  create mode 100644 crates/victory-loader/src/recomp/mod.rs
@@ -302,7 +305,7 @@ index 0000000..b63b639
 +    }
 +}
 diff --git a/crates/victory-gpu/src/bench.rs b/crates/victory-gpu/src/bench.rs
-index 0c1db18..d170e3a 100644
+index 0c1db18..e394742 100644
 --- a/crates/victory-gpu/src/bench.rs
 +++ b/crates/victory-gpu/src/bench.rs
 @@ -28,7 +28,7 @@
@@ -314,7 +317,7 @@ index 0c1db18..d170e3a 100644
  use std::time::Instant;
  
  /// A frame with fewer draws than this is a menu, a loading screen or a
-@@ -89,6 +89,16 @@ pub(crate) fn tracking() -> bool {
+@@ -89,6 +89,33 @@ pub(crate) fn tracking() -> bool {
      })
  }
  
@@ -325,13 +328,30 @@ index 0c1db18..d170e3a 100644
 +static COUNTING: AtomicBool = AtomicBool::new(true);
 +
 +pub(crate) fn counting() -> bool {
++    // Before the first presented frame nothing has set the flag: a run that
++    // asked for a benchmark starts with counting off, so the loading screens
++    // are not counted; a run without one counts everything.  Read the variable
++    // itself, not `asked()`: this can run inside the guard's exception handler,
++    // where the parse's log line would take the logger's lock.
++    static FIRST: OnceLock<()> = OnceLock::new();
++    FIRST.get_or_init(|| {
++        if std::env::var_os("VICTORY_BENCH").is_some() {
++            COUNTING.store(false, Ordering::Relaxed);
++        }
++    });
 +    COUNTING.load(Ordering::Relaxed)
++}
++
++/// Whether a frame in `stage` is one the attribution counts: only a
++/// benchmark's measured window.  Pure, so the mapping is testable.
++fn counted(stage: Stage) -> bool {
++    matches!(stage, Stage::Measuring)
 +}
 +
  /// The title's frame (`frame::presented`) when the world was first reached -
  /// the first presented frame with 1000+ draws.  The input tape rebases its
  /// recording on it, so a replay starts at the same frame whatever the load
-@@ -196,6 +206,7 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
+@@ -196,6 +223,7 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
      }
      let Some(asked) = asked() else {
          // A replay without a benchmark: only the world's frame is wanted.
@@ -339,31 +359,7 @@ index 0c1db18..d170e3a 100644
          let mut run = RUN.lock().unwrap_or_else(|e| e.into_inner());
          let run = run.get_or_insert_with(Run::default);
          let frame = run.frames;
-@@ -217,6 +228,7 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
-     let (prep, idle) = counters(&mut run.seen);
-     match run.stage {
-         Stage::Waiting => {
-+            COUNTING.store(false, Ordering::Relaxed);
-             if draws >= WORLD_DRAWS {
-                 // The tape's clock, not the frames presented so far: an input
-                 // record is stamped with `frame::presented()`, so the anchor
-@@ -235,6 +247,7 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
-             }
-         }
-         Stage::Warming => {
-+            COUNTING.store(false, Ordering::Relaxed);
-             run.warm += 1;
-             if run.warm >= asked.warm {
-                 run.stage = Stage::Measuring;
-@@ -249,6 +262,7 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
-             }
-         }
-         Stage::Measuring => {
-+            COUNTING.store(true, Ordering::Relaxed);
-             run.totals.frames += 1;
-             run.totals.drawn += draws;
-             run.totals.prep += prep;
-@@ -281,11 +295,15 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
+@@ -281,12 +309,15 @@ pub(crate) fn frame(now: Instant, drawn: u64) {
                      // The measurement is written; the run has nothing left to
                      // show.  Ending here keeps every booking the length the
                      // window asks for, not a time-out's.
@@ -373,13 +369,43 @@ index 0c1db18..d170e3a 100644
                  }
              }
          }
--        Stage::Done => {}
-+        Stage::Done => {
-+            COUNTING.store(false, Ordering::Relaxed);
-+        }
+         Stage::Done => {}
      }
++    COUNTING.store(counted(run.stage), Ordering::Relaxed);
  }
  
+ /// For the tests: how a run would see the counters through [`delta`].
+@@ -321,6 +352,14 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn only_the_measured_window_is_counted() {
++        assert!(!counted(Stage::Waiting));
++        assert!(!counted(Stage::Warming));
++        assert!(counted(Stage::Measuring));
++        assert!(!counted(Stage::Done));
++    }
++
+     #[test]
+     fn asked_reads_frames_or_defaults() {
+         // The parse itself (the environment is read once per process).
+@@ -371,6 +410,7 @@ mod tests {
+         // more every frame (the deltas are what the bench counts).
+         step(&mut run, 0, 3, start);
+         assert_eq!(run.world, None);
++        assert!(!counted(run.stage), "a menu frame is not counted");
+         step(&mut run, 1, 4000, start);
+         assert_eq!(run.world, Some(1));
+         // Two warm-up frames, but the first world frame opened the warm-up.
+@@ -378,6 +418,7 @@ mod tests {
+             step(&mut run, f, 4000 * f, start + Duration::from_millis(140 * f));
+         }
+         assert_eq!((run.stage, run.warm, run.totals.frames), (Stage::Measuring, 2, 0));
++        assert!(counted(run.stage), "the measured window is what is counted");
+         for f in 4..7 {
+             step(&mut run, f, 4000 * f, start + Duration::from_millis(140 * f));
+         }
 diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
 index 7b981b9..9f0843f 100644
 --- a/crates/victory-gpu/src/draw.rs
@@ -523,10 +549,10 @@ index ac536b7..cccc21b 100644
          unsafe { out.write(resource(this).data()) };
 diff --git a/crates/victory-gpu/src/sites.rs b/crates/victory-gpu/src/sites.rs
 new file mode 100644
-index 0000000..a70445b
+index 0000000..794171a
 --- /dev/null
 +++ b/crates/victory-gpu/src/sites.rs
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,372 @@
 +//! Attribution: which of the title's functions make the runtime work
 +//! (`VICTORY_RECOMP_SITES=<file>`; diagnostics builds only).
 +//!
@@ -701,8 +727,9 @@ index 0000000..a70445b
 +        victory_core::recomp::function(rip).map(|(f, _)| u64::from(f.start) << 32 | u64::from(f.end))
 +    }
 +
-+    /// One guard fault at `rip`: `opened` blocks were opened by it, `ns` was
-+    /// spent in the handler.
++    /// One guard fault at `rip`: `opened` blocks were opened by it, `ns` is
++    /// the time this thread spent opening them (its own work; a wait on
++    /// another thread's open belongs to that fault).
 +    pub(crate) fn fault(rip: usize, opened: usize, ns: u64) {
 +        if !on() || !crate::bench::counting() {
 +            return;
@@ -899,16 +926,18 @@ index 0000000..a70445b
 +    }
 +}
 diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
-index 257b66a..8af8106 100644
+index 257b66a..230ead3 100644
 --- a/crates/victory-gpu/src/watch.rs
 +++ b/crates/victory-gpu/src/watch.rs
-@@ -4131,6 +4131,9 @@ pub(crate) fn install() {
+@@ -4131,6 +4131,11 @@ pub(crate) fn install() {
                      let held = began.elapsed().saturating_sub(waited).as_nanos() as u64;
                      crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
                      crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
 +                    // Who wrote it: the title function the faulting instruction is in
 +                    // (`VICTORY_RECOMP_SITES`, docs/recomp.md).
-+                    crate::sites::fault(r.ExceptionAddress as usize, opened as usize, waited.as_nanos().min(u128::from(u64::MAX)) as u64 + held);
++                    // The time this open took *us*, not what it waited on another
++                    // thread's: a wait is another fault's to account for.
++                    crate::sites::fault(r.ExceptionAddress as usize, opened as usize, held);
                  }
                  return EXCEPTION_CONTINUE_EXECUTION;
              }

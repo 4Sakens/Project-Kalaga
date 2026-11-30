@@ -72,7 +72,8 @@ them behind:
 * **write-watch faults**, exact (the handler has the faulting instruction's
   address): for every instruction, its function (from the title's `.pdata`,
   installed at load), the faults, the blocks each fault opened, and the
-  nanoseconds the open took;
+  nanoseconds this thread spent opening (a wait on another thread's open is
+  that fault's to account for, not this one's);
 * **D3D12.X calls**, sampled 1 in 16 (`RtlCaptureStackBackTrace`, first return
   address inside the title's image): `DrawInstanced`, `DrawIndexedInstanced`,
   `ExecuteIndirect`, `Dispatch`, `Map`, `CreateCommittedResource`,
@@ -100,23 +101,24 @@ ordinary run still attributes its whole life. The fault and call tables are
 written once more as the window ends, before the run exits itself.
 
 The lesson generalises: an attribution that starts at `main` measures the
-loading screen. The table below is the boat's measured window and nothing
-else.
+loading screen. Every table this layer publishes is the boat's measured
+window and nothing else — which is why the first one is still owed (see
+below), and why the figures quoted here are only the trap's.
 
 ### Where this stands (2026-11-30)
 
 Built and checked: the registry (Phase 0), the `.pdata` function map, the
-attribution meter with its window gate, the reader and its tests — 486
+attribution meter with its window gate, the reader and its tests — 487
 `victory-gpu` tests, 63 `victory-loader`, 20 `victory-core`/`victory-pe` and
-161 of the repository's Python tests pass (one `victory-loader` test,
+165 of the repository's Python tests pass (one `victory-loader` test,
 `threads::tests::exit_ends_the_other_threads_first`, failed once under another
 chat's build and passes alone: a flake under load, not this work).
 
 Not yet measured: the boat's ranked table and Phase 0's in-game A/B. The
-game slot is one queue and four other chats hold followed bookings (an 85
-minute churn run, 46, 14 and two frame-generation runs), so the two runs this
-milestone needs are queued behind them and no number is claimed from a run
-that has not happened:
+game slot is one queue and four other chats held followed bookings (an 85
+minute churn run, 46, 14 and two frame-generation runs) through this turn; a
+booking queued now would launch after the turn ended, so none was left behind
+and none is claimed to have run. The two commands, unchanged:
 
 ```
 # the boat's hot list: the attributed window only, 120 frames
@@ -133,9 +135,13 @@ python scripts/bench.py ab --a logs/rdna-config.recomp-base.toml \
 
 The first writes `logs/recomp-window-sites.txt`; `python
 scripts/recompsites.py logs/recomp-window-sites.txt --frames 120` ranks it.
-Phase 2's target is the top function that is *not* object lifecycle: the
-first (uncontaminated-by-window) look at the title's own functions put an
-allocator's free-list link (`+0x188430`, 13,033 faults) and an object
-constructor's vtable store (`+0x4da6330`, 12,899) at the top of the main
-image, and neither can be replaced for gain — the write is the allocation.
+
+That table decides Phase 2's target, and the only figures there are yet come
+from the trap run's *main image* rows (a video decoder cannot explain those):
+an allocator's free-list link (`+0x188430`, 13,033 faults) and an object
+constructor's vtable store (`+0x4da6330`, 12,899) top the title's own
+functions there, and neither can be replaced for gain — the write is the
+allocation, and it lands in a block the card copies. The video-dominated
+rows are why the table has to be re-measured in the window before a target
+is chosen.
 That is why the ranked table has to come before the replacement, not after.

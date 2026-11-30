@@ -1732,7 +1732,9 @@ What the patch adds:
   build, shared by the loader and the write-watch handler;
 * **the hot list** (`crates/victory-gpu/src/sites.rs`,
   `scripts/recompsites.py`): exact write-watch faults per instruction, per
-  function, with the blocks each opened and the handler's nanoseconds, plus
+  function, with the blocks each opened and the time the fault's own open
+  took on that thread (a wait on another thread's open is not this fault's
+  cost), plus
   D3D12.X call sites sampled 1 in 16 and attributed to the title function
   that made them — written to a file every five seconds and once more as the
   benchmark window ends.
