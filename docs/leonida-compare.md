@@ -112,28 +112,46 @@ Neither is in `rx7600-rdna-quality` until the A/B below proves it.
 
 ## Measured here: what we took
 
-**Not measured in game.** The first booking (`scripts/bench.py ab`, 4K at
-0.67 against 2560x1440 at 1.0) was voided before its measured window: the
-tape path was passed relative, and the game looked for it under its own
-folder. The first `VICTORY_AB` switch run was voided by the data copy left at
-the account picker (13 draws a frame). Both were re-queued with the absolute
-tape and a `pc-data-leonida` restored from the untouched `logs/pc-data`, but
-they were still behind other chats' slots when this was written. No fps,
-card-busy, prepare, VRAM or HUD number is claimed for them; the captures in
-`logs/leonida-ab` are the picker, not the boat. The switches stay off by
-default.
+**One valid A/B in game.** `scripts/bench.py ab` (a warm-up, then A B, 900
+measured frames each, the same tape and the head-to-head's save copy, though
+the bench does not restore the save between launches):
 
-The parallel booking (another chat, `docs/leonida-h2h.md`, now in the
-repository) did measure the two projects side by side: Leonida's own default
-(1440p output, dynamic 1080-1440) at 10.9/11.2 fps, our 4K preset at 4.9/5.5
-fps, and Leonida matched at 4K at 1.4/2.2 fps. It did not run our 1440p arm,
-so the setting is still priced only by prior runs until the queued A/B
-returns.
+| Arm | fps | Card busy | Preparing | Draws a frame |
+|---|---|---|---|---|
+| 4K (`rx7600-rdna-quality`, 3840x2160 at 0.67) | 4.21 | 93 % | 14.1 ms | 3,801 |
+| 1440p (2560x1440 at 1.0) | 4.31 | 85 % | 25.7 ms | 2,981 |
+
+The 1440p arm is **2.3 % faster** on the bench's frame window, but the old
+last-25-lines metric says **9.8 % slower** (4.10 against 3.70), so the
+direction is not stable. One run each: the bench's own allowance is **0.00
+fps** and it says **not proven**, and 0.10 fps is far below the boat's
+historical run-to-run spread (5.6-8.5 fps). What the pair does show is that
+the setting does not produce the 2x: the same runtime, tape and save, and
+4.21 against 4.31 fps. The diag binary was built at 20:00, before the
+switch-only fixes in 54c02358/f711115c; both arms run with the switches off,
+and the alias-cache source-key change is not in the measured binary, so these
+are pre-fix default-path numbers, not the final commits'. The HUD and minimap
+stayed correct in both arms: `logs/leonida-4k/frame-3146.png` and
+`frame-3170.png`, `logs/leonida-1440/frame-3192.png` and `frame-3216.png`
+(the boat, water and bridge; the minimap lower left).
+
+The parallel booking (another chat, `docs/leonida-h2h.md`) measured the two
+projects side by side: Leonida's own default (1440p output, dynamic
+1080-1440) at 10.9/11.2 fps, our 4K preset at 4.9/5.5 fps, and Leonida
+matched at 4K at 1.4/2.2 fps. Our 1440p arm is measured above; the rest of
+the gap is the runtime.
+
+The earlier settings booking was voided by a relative tape path, and the
+switch booking by the wrong data copy (the account picker); the switch
+booking was then cancelled to protect this slot. The switches
+(`VICTORY_ALIAS_DIRECT`, `VICTORY_COPY_SCOPED`) remain **unmeasured in game**
+and stay off by default.
 
 ## What this says about the 2x
 
-Our 1440p A/B is still queued; the parallel booking's numbers above are
-Leonida's default against our 4K preset, not that A/B. The ranked table's point is that the largest measured items are already
+The A/B above has run: the setting is worth 2.3 % on the frame window (and
+-9.8 % on the old metric), not the 2x. The parallel booking's numbers are
+Leonida's default against our 4K preset. The ranked table's point is that the largest measured items are already
 here (the 53 ms relay, list fronts, index spans, indirect batch) or
 blocked/risky (placed title, scratch card, hash backoff), and the two ports
 are ms-scale. If the 2x is real on this PC, it is not one switch: it is the

@@ -1897,7 +1897,15 @@ real but changes when a copy is taken for the title's own and needs a picture to
 `LEONIDA_SCRATCH_CARD` needs `D3D12_HEAP_TYPE_GPU_UPLOAD`, which this PC's card does not report;
 the rest are small, blocked, or measured slower here.
 
-Measured here: not yet. The first settings A/B and switch run were voided before their windows
-(a relative tape path; a data copy left at the account picker), and the re-queued bookings were
-behind other chats' slots. Both switches are off by default and no frame gain is claimed; the
-unit/WARP tests and the 128-patch series check are what this turn proves.
+Measured here: the settings A/B ran in game (`scripts/bench.py ab`, one warm-up, A B, 900
+frames each): 4K at 0.67 **4.21 fps** (93 % card busy, 14.1 ms preparing, 3,801 draws a
+frame), 1440p at 1.0 **4.31 fps** (85 %, 25.7 ms, 2,981). The frame window says **+2.3 %**, the
+old last-25-lines metric says **-9.8 %** (4.10 against 3.70), so the direction is not stable;
+one run each, the bench's allowance is 0.00 fps and it says **not proven**. The diag binary
+predates the switch-only fixes in 54c02358/f711115c; both arms run with the switches off, so
+these are pre-fix default-path numbers. The HUD/minimap are correct in both
+(`logs/leonida-4k/frame-3146.png`, `logs/leonida-1440/frame-3192.png`). The setting is not the
+2x; the parallel head-to-head's Leonida default at 1440p was 10.9/11.2 fps. The two switches are
+**still unmeasured in game** (their booking was cancelled to protect the settings slot) and stay
+off by default; no switch frame gain is claimed. The unit/WARP tests and the 128-patch series
+check are what this turn proves.

@@ -2192,20 +2192,27 @@ movie is 0145.
   `a_title_write_forgets_only_the_copies_it_may_change`,
   `a_write_reports_every_other_place_its_pages_are_shown_or_none`, plus the counter line.
 
-**Measured here.** Not yet. The first settings A/B was voided before its measured window (the
-tape was passed relative and the game looked for it under its own folder), and the first switch
-run was voided by the data copy left at the account picker; both are re-queued, and the queue was
-still held by other chats' bookings when this was written. The two switches are therefore **off by
-default and unproven in game**; what is proven is the unit and WARP coverage below and the 128-patch
-series.
+**Measured here.** One valid A/B (`scripts/bench.py ab`, a warm-up, then A B, 900 measured
+frames each, the same tape and the head-to-head's save copy; the bench does not restore the
+save between launches): 4K at 0.67 **4.21 fps**, 93 % card busy, 14.1 ms preparing, 3,801 draws
+a frame; 1440p at 1.0 **4.31 fps**, 85 %, 25.7 ms, 2,981. The frame window says **+2.3 %**, the
+old last-25-lines metric says **-9.8 %** (4.10 against 3.70), so the direction is not stable.
+One run each: the bench's own allowance is **0.00 fps**, it says **not proven**, and 0.10 fps is
+far below the boat's historical spread (5.6-8.5 fps). The diag binary was built at 20:00, before
+the switch-only fixes in 54c02358/f711115c; both arms run with the switches off, and the
+alias-cache source-key change is not in the measured binary, so these are pre-fix default-path
+numbers. The HUD and minimap are correct in both arms (`logs/leonida-4k/frame-3146.png`,
+`logs/leonida-1440/frame-3192.png` and the +24-frame pictures). The switch booking was cancelled
+to protect this slot (its first run was voided by the wrong data copy, the picker), so the two
+switches remain **off by default and unproven in game**; what is proven is the unit and WARP
+coverage below and the 128-patch series.
 
-**What this says about the 2x.** Neither port is a 2x switch, and no 2x is claimed here: our
-1440p A/B is still queued. The parallel head-to-head booking (another chat) is now in
-`docs/leonida-h2h.md`: Leonida's own default 10.9/11.2 fps against our 4K preset's 4.9/5.5,
-and Leonida matched at 4K 1.4/2.2, but it did not run this project's 1440p arm. The ranked
-table's point is that the biggest
-measured items are already here or blocked/risky, so the remaining direction is the runtime's
-per-command and memory costs, not one missing switch.
+**What this says about the 2x.** Neither port is a 2x switch, and the setting is not either: the
+same runtime's frame window gained 2.3 % (the old metric lost 9.8 %). The parallel head-to-head
+booking (another chat) is in `docs/leonida-h2h.md`: Leonida's own default 10.9/11.2 fps against
+our 4K preset's 4.9/5.5, and Leonida matched at 4K 1.4/2.2. The ranked table's point is that the
+biggest measured items are already here or blocked/risky, so the remaining direction is the
+runtime's per-command and memory costs, not one missing switch.
 
 **Not ported, and why.** `LEONIDA_PLACED_TITLE`/`PLACED_UNDECLARED` (20-48 ms of the submitting
 thread) is the biggest remaining item we do not have; it changes when a copy is taken for the
