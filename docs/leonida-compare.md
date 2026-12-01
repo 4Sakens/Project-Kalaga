@@ -112,46 +112,46 @@ Neither is in `rx7600-rdna-quality` until the A/B below proves it.
 
 ## Measured here: what we took
 
-**One valid A/B in game.** `scripts/bench.py ab` (a warm-up, then A B, 900
-measured frames each, the same tape and the head-to-head's save copy, though
-the bench does not restore the save between launches):
+**One valid pixel-matched A/B in game, not the title's dynamic arm.**
+`scripts/bench.py ab` (a warm-up, then A B, 900 measured frames each, the
+same tape and the head-to-head's data copy, not restored between launches):
 
 | Arm | fps | Card busy | Preparing | Draws a frame |
 |---|---|---|---|---|
 | 4K (`rx7600-rdna-quality`, 3840x2160 at 0.67) | 4.21 | 93 % | 14.1 ms | 3,801 |
-| 1440p (2560x1440 at 1.0) | 4.31 | 85 % | 25.7 ms | 2,981 |
+| 1440p (2560x1440 at 1.0, fixed 3.69 Mpx) | 4.31 | 85 % | 25.7 ms | 2,981 |
 
-The 1440p arm is **2.3 % faster** on the bench's frame window, but the old
+Both arms draw about 3.7 Mpx, so this prices **pixels at equal internal
+resolution**, not Leonida's dynamic setting (its floor is 1080 lines,
+2.07 Mpx). That arm is **still unmeasured** on our runtime. The pixel-matched
+1440p arm is **2.3 % faster** on the bench's frame window, but the old
 last-25-lines metric says **9.8 % slower** (4.10 against 3.70), so the
 direction is not stable. One run each: the bench's own allowance is **0.00
-fps** and it says **not proven**, and 0.10 fps is far below the boat's
-historical run-to-run spread (5.6-8.5 fps). What the pair does show is that
-the setting does not produce the 2x: the same runtime, tape and save, and
-4.21 against 4.31 fps. The diag binary was built at 20:00, before the
-switch-only fixes in 54c02358/f711115c; both arms run with the switches off,
+fps** and it says **not proven**; the two arms are 0.10 apart, and the boat's
+historical level range is 5.6-8.5 fps. The diag binary was built at 20:00,
+before the fixes in 54c02358/f711115c; both arms run with the switches off,
 and the alias-cache source-key change is not in the measured binary, so these
 are pre-fix default-path numbers, not the final commits'. The HUD and minimap
 stayed correct in both arms: `logs/leonida-4k/frame-3146.png` and
 `frame-3170.png`, `logs/leonida-1440/frame-3192.png` and `frame-3216.png`
 (the boat, water and bridge; the minimap lower left).
 
-The parallel booking (another chat, `docs/leonida-h2h.md`) measured the two
-projects side by side: Leonida's own default (1440p output, dynamic
-1080-1440) at 10.9/11.2 fps, our 4K preset at 4.9/5.5 fps, and Leonida
-matched at 4K at 1.4/2.2 fps. Our 1440p arm is measured above; the rest of
-the gap is the runtime.
-
-The earlier settings booking was voided by a relative tape path, and the
-switch booking by the wrong data copy (the account picker); the switch
-booking was then cancelled to protect this slot. The switches
-(`VICTORY_ALIAS_DIRECT`, `VICTORY_COPY_SCOPED`) remain **unmeasured in game**
-and stay off by default.
+At equal pixels the head-to-head found **ours faster**: our 1440p at 1.0
+5.8/6.6 fps against Leonida matched at 1.2/2.1, and our 4K at 0.67 4.9/5.5
+against 1.4/2.2 (another chat, `docs/leonida-h2h.md`). Leonida's own default
+sits at its 1080-line floor (2.07 Mpx, 1440p output) and is 10.9/11.2 fps
+there; the rest of that default-setting gap is the pixels and how each
+runtime scales with them, not the resolution alone. The earlier settings
+booking was voided by a relative tape path, and the switch booking by the
+wrong data copy (the account picker); the switch booking was then cancelled
+to protect this slot. The switches (`VICTORY_ALIAS_DIRECT`,
+`VICTORY_COPY_SCOPED`) remain **unmeasured in game** and stay off by default.
 
 ## What this says about the 2x
 
-The A/B above has run: the setting is worth 2.3 % on the frame window (and
--9.8 % on the old metric), not the 2x. The parallel booking's numbers are
-Leonida's default against our 4K preset. The ranked table's point is that the largest measured items are already
+The pixel-matched A/B above has run: at 3.7 Mpx the setting is worth 2.3 %
+on the frame window (and -9.8 % on the old metric), not the 2x; the 2.07 Mpx
+dynamic arm is still unmeasured. The ranked table's point is that the largest measured items are already
 here (the 53 ms relay, list fronts, index spans, indirect batch) or
 blocked/risky (placed title, scratch card, hash backoff), and the two ports
 are ms-scale. If the 2x is real on this PC, it is not one switch: it is the

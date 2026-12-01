@@ -1897,15 +1897,17 @@ real but changes when a copy is taken for the title's own and needs a picture to
 `LEONIDA_SCRATCH_CARD` needs `D3D12_HEAP_TYPE_GPU_UPLOAD`, which this PC's card does not report;
 the rest are small, blocked, or measured slower here.
 
-Measured here: the settings A/B ran in game (`scripts/bench.py ab`, one warm-up, A B, 900
-frames each): 4K at 0.67 **4.21 fps** (93 % card busy, 14.1 ms preparing, 3,801 draws a
-frame), 1440p at 1.0 **4.31 fps** (85 %, 25.7 ms, 2,981). The frame window says **+2.3 %**, the
-old last-25-lines metric says **-9.8 %** (4.10 against 3.70), so the direction is not stable;
-one run each, the bench's allowance is 0.00 fps and it says **not proven**. The diag binary
-predates the switch-only fixes in 54c02358/f711115c; both arms run with the switches off, so
-these are pre-fix default-path numbers. The HUD/minimap are correct in both
-(`logs/leonida-4k/frame-3146.png`, `logs/leonida-1440/frame-3192.png`). The setting is not the
-2x; the parallel head-to-head's Leonida default at 1440p was 10.9/11.2 fps. The two switches are
-**still unmeasured in game** (their booking was cancelled to protect the settings slot) and stay
-off by default; no switch frame gain is claimed. The unit/WARP tests and the 128-patch series
-check are what this turn proves.
+Measured here: the **pixel-matched** settings A/B ran in game (`scripts/bench.py ab`, one
+warm-up, A B, 900 frames each): 4K at 0.67 **4.21 fps** (93 % card busy, 14.1 ms preparing,
+3,801 draws a frame), 1440p at 1.0 (fixed 3.69 Mpx) **4.31 fps** (85 %, 25.7 ms, 2,981).
+Both arms are about 3.7 Mpx; the title's dynamic 1080-1440 arm (2.07 Mpx) is still
+unmeasured. The frame window says **+2.3 %**, the old last-25-lines metric says **-9.8 %**
+(4.10 against 3.70), so the direction is not stable; one run each, the bench's allowance is
+0.00 fps and it says **not proven**. The diag binary predates the fixes in
+54c02358/f711115c; both arms run with the switches off, so these are pre-fix default-path
+numbers. The HUD/minimap are correct in both (`logs/leonida-4k/frame-3146.png`,
+`logs/leonida-1440/frame-3192.png`). At equal pixels the head-to-head found ours faster
+(5.8/6.6 against 1.2/2.1 at 1440p 1.0; 4.9/5.5 against 1.4/2.2 at 4K 0.67); Leonida's
+default 10.9/11.2 is at 2.07 Mpx. The two switches are **still unmeasured in game** (their
+booking was cancelled to protect the settings slot) and stay off by default; no switch frame
+gain is claimed. The unit/WARP tests and the 128-patch series check are what this turn proves.

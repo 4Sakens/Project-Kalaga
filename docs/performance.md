@@ -2192,27 +2192,30 @@ movie is 0145.
   `a_title_write_forgets_only_the_copies_it_may_change`,
   `a_write_reports_every_other_place_its_pages_are_shown_or_none`, plus the counter line.
 
-**Measured here.** One valid A/B (`scripts/bench.py ab`, a warm-up, then A B, 900 measured
-frames each, the same tape and the head-to-head's save copy; the bench does not restore the
-save between launches): 4K at 0.67 **4.21 fps**, 93 % card busy, 14.1 ms preparing, 3,801 draws
-a frame; 1440p at 1.0 **4.31 fps**, 85 %, 25.7 ms, 2,981. The frame window says **+2.3 %**, the
-old last-25-lines metric says **-9.8 %** (4.10 against 3.70), so the direction is not stable.
-One run each: the bench's own allowance is **0.00 fps**, it says **not proven**, and 0.10 fps is
-far below the boat's historical spread (5.6-8.5 fps). The diag binary was built at 20:00, before
-the switch-only fixes in 54c02358/f711115c; both arms run with the switches off, and the
-alias-cache source-key change is not in the measured binary, so these are pre-fix default-path
-numbers. The HUD and minimap are correct in both arms (`logs/leonida-4k/frame-3146.png`,
-`logs/leonida-1440/frame-3192.png` and the +24-frame pictures). The switch booking was cancelled
-to protect this slot (its first run was voided by the wrong data copy, the picker), so the two
-switches remain **off by default and unproven in game**; what is proven is the unit and WARP
-coverage below and the 128-patch series.
+**Measured here.** One valid **pixel-matched** A/B (`scripts/bench.py ab`, a warm-up, then A
+B, 900 measured frames each, the same tape and the head-to-head's data copy, not restored
+between launches): 4K at 0.67 **4.21 fps**, 93 % card busy, 14.1 ms preparing, 3,801 draws
+a frame; 1440p at 1.0 (fixed 3.69 Mpx) **4.31 fps**, 85 %, 25.7 ms, 2,981. Both arms draw
+about 3.7 Mpx, so this prices pixels at equal internal resolution, not the title's dynamic
+1080-1440 arm (2.07 Mpx), which is **still unmeasured**. The frame window says **+2.3 %**,
+the old last-25-lines metric says **-9.8 %** (4.10 against 3.70), so the direction is not
+stable; one run each, the bench's allowance is **0.00 fps**, not proven. The diag binary was
+built at 20:00, before the fixes in 54c02358/f711115c; both arms run with the switches off,
+and the alias-cache source-key change is not in the measured binary, so these are pre-fix
+default-path numbers. The HUD and minimap are correct in both arms
+(`logs/leonida-4k/frame-3146.png`, `logs/leonida-1440/frame-3192.png` and the +24-frame
+pictures). At equal pixels the head-to-head found ours faster (5.8/6.6 against 1.2/2.1 at
+1440p 1.0; 4.9/5.5 against 1.4/2.2 at 4K 0.67); Leonida's default 10.9/11.2 is at its
+1080-line floor, 2.07 Mpx. The switch booking was cancelled to protect this slot, so the
+two switches remain **off by default and unproven in game**; what is proven is the unit and
+WARP coverage below and the 128-patch series.
 
-**What this says about the 2x.** Neither port is a 2x switch, and the setting is not either: the
-same runtime's frame window gained 2.3 % (the old metric lost 9.8 %). The parallel head-to-head
-booking (another chat) is in `docs/leonida-h2h.md`: Leonida's own default 10.9/11.2 fps against
-our 4K preset's 4.9/5.5, and Leonida matched at 4K 1.4/2.2. The ranked table's point is that the
-biggest measured items are already here or blocked/risky, so the remaining direction is the
-runtime's per-command and memory costs, not one missing switch.
+**What this says about the 2x.** Neither port is a 2x switch, and the pixel-matched setting is
+not either (2.3 % faster on the frame window, 9.8 % slower on the old metric). The rest of the
+default-setting gap is the pixels (2.07 against 3.69 Mpx) and each runtime's scaling with them.
+The ranked table's point is that the biggest measured items are already here or blocked/risky,
+so the remaining direction is the runtime's per-command and memory costs, not one missing
+switch.
 
 **Not ported, and why.** `LEONIDA_PLACED_TITLE`/`PLACED_UNDECLARED` (20-48 ms of the submitting
 thread) is the biggest remaining item we do not have; it changes when a copy is taken for the
