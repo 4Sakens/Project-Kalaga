@@ -93,7 +93,7 @@ cannot launch at the same time.
 | The user's play build | `D:/VIctory-RDNA`, branch `kalaga-prs` at `f87c33fd` | through **0130** (110 commits) | release 2026-11-29 17:02, diag 17:47 |
 | The fullcheck / A-B test tree | `D:/VIctory-RDNA-mainbuild` at `02b67355` | through **0147** (124) | diag and release 2026-11-30 18:56 |
 | The series' tip test tree | `D:/VIctory-RDNA-samebuild2` | through **0151** (the 128 patches on `c0d38c34`) | `samebuild-tip`: **4.4/4.0** last-25 / h2h (the measure), **4.9/4.9** (the first), busy 97-98 % |
-| The series (source of truth) | the series' code at `a492724` (the patches; the docs/handoff on top through `7c1539a`) | **128 patches, 0001-0151** | applies in order on `c0d38c34` with plain `git am --keep-cr`, exit 0 (`logs/series-main-apply.out`) |
+| The series (source of truth) | the series' code at `a492724` (the patches; the docs/handoff on top, this file) | **128 patches, 0001-0151** | applies in order on `c0d38c34` with plain `git am --keep-cr`, exit 0 (`logs/series-main-apply.out`) |
 
 Every other chat's worktree is its own branch slice, cut from the `kalaga-prs` of its start
 date plus its own patch: the eight 0130+patch trees (one is 112 — correct carries 0138+0139)
@@ -107,7 +107,7 @@ not for series, and the fullcheck's 0147 is four patches short of main (0148-015
 dirty=0:** the play tree (0130) ran **6.1/7.4 fps** in the h2h window and **6.4/7.7** in the
 last-25 (h2h draws 3,793-3,819; last-25 draws 3,824-3,848); mainbuild (0147) ran **4.2/4.2** and
 **4.4/4.3** (3,097-3,372; 3,830-3,898). The 8.4 baseline is the last-25 window (8.4 at 3,913
-draws; its h2h read is 5.7 at 3,808): the play's play2 is ~8% under that last-25 (the play1 7.4
+draws; its h2h read is 5.7 at 3,808): the play's play2 is ~8% under that last-25 (the play2's h2h 7.4
 is 12% under) but *faster* in the h2h window and inside the title's own 5.6-8.5 spread, while
 **the series (0131-0147) is 1.6-1.8x behind the play (~2x the 8.4 baseline)**. The play build
 (0130) is the fastest of the compared trees and near — not at — the baseline; it stays, not swapped.
