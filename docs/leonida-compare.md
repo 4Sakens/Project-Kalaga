@@ -119,20 +119,27 @@ folder. The first `VICTORY_AB` switch run was voided by the data copy left at
 the account picker (13 draws a frame). Both were re-queued with the absolute
 tape and a `pc-data-leonida` restored from the untouched `logs/pc-data`, but
 they were still behind other chats' slots when this was written. No fps,
-card-busy, prepare, VRAM or HUD number is claimed; the captures in
+card-busy, prepare, VRAM or HUD number is claimed for them; the captures in
 `logs/leonida-ab` are the picker, not the boat. The switches stay off by
 default.
 
+The parallel booking (another chat, `docs/leonida-h2h.md`, now in the
+repository) did measure the two projects side by side: Leonida's own default
+(1440p output, dynamic 1080-1440) at 10.9/11.2 fps, our 4K preset at 4.9/5.5
+fps, and Leonida matched at 4K at 1.4/2.2 fps. It did not run our 1440p arm,
+so the setting is still priced only by prior runs until the queued A/B
+returns.
+
 ## What this says about the 2x
 
-The A/B that would price the setting is still queued; no number is claimed
-here. The ranked table's point is that the largest measured items are already
+Our 1440p A/B is still queued; the parallel booking's numbers above are
+Leonida's default against our 4K preset, not that A/B. The ranked table's point is that the largest measured items are already
 here (the 53 ms relay, list fronts, index spans, indirect batch) or
 blocked/risky (placed title, scratch card, hash backoff), and the two ports
 are ms-scale. If the 2x is real on this PC, it is not one switch: it is the
 runtime's per-command and memory cost, which the parallel head-to-head's own
 VRAM-stalled matched arm also points at (another chat's `docs/leonida-h2h.md`,
-not part of this commit).
+now in the repository).
 
 ## What we did not port, and why not
 

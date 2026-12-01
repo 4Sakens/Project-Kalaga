@@ -2199,10 +2199,11 @@ still held by other chats' bookings when this was written. The two switches are 
 default and unproven in game**; what is proven is the unit and WARP coverage below and the 128-patch
 series.
 
-**What this says about the 2x.** Neither port is a 2x switch, and no 2x is claimed here: the A/B
-that would price the setting is still queued; a parallel head-to-head booking (another chat, not
-part of this commit) finished its runs before this was written, and its write-up is untracked.
-The ranked table's point is that the biggest
+**What this says about the 2x.** Neither port is a 2x switch, and no 2x is claimed here: our
+1440p A/B is still queued. The parallel head-to-head booking (another chat) is now in
+`docs/leonida-h2h.md`: Leonida's own default 10.9/11.2 fps against our 4K preset's 4.9/5.5,
+and Leonida matched at 4K 1.4/2.2, but it did not run this project's 1440p arm. The ranked
+table's point is that the biggest
 measured items are already here or blocked/risky, so the remaining direction is the runtime's
 per-command and memory costs, not one missing switch.
 
