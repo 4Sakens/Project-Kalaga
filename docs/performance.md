@@ -2162,10 +2162,12 @@ title's own dynamic resolution (1080-1440 lines) and upscaler, about 10,500 draw
 runs 7-8.5 fps at the boat, 3840x2160 output at 0.67 scale. The ranked table of their measured
 changes, what each maps to here, and what we already had is `docs/leonida-compare.md`.
 
-**Prior runs point away from the setting as the 2x.** Their 2.07-2.49 Mpx with the title's upscaler against our 3.72 Mpx
+**Prior runs point away from the pixel-matched setting as the 2x.** Their 2.07-2.49 Mpx with the title's upscaler against our 3.72 Mpx
 is a real difference, but ours draws only about 3.9k commands a frame against their ~10.5k, and
 our own 1080p arm cost the same as 4K: at this point the frame is not output-bound. The
-4K-at-0.67 against 2560x1440-at-1.0 A/B is queued; no number is claimed before it runs.
+4K-at-0.67 against 2560x1440-at-1.0 A/B measured +2.3 % on the frame window
+(-9.8 % on the old metric, not proven); the 2.07 Mpx dynamic arm is
+unmeasured (below).
 
 **What we already had.** Their headline (settling copies in the card's memory, 53 ms a frame) is
 our relay: `VICTORY_RELAY=2`, `VICTORY_RELAY_COPY=1`, `VICTORY_CARD_STEPS=2` (the handoff's relay

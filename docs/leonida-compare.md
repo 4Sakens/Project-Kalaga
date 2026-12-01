@@ -13,7 +13,7 @@ Series X, 2560x1440 output, the title's dynamic resolution 1080-1440 lines,
 its own upscaler, ~10,500 draws a frame) or an RX 6800 with six cores
 (14-16 fps walking downtown). The frame figures below are theirs.
 
-## Prior evidence points away from the setting as the 2x
+## Prior evidence points away from the pixel-matched setting as the 2x
 
 | | Ours (`rx7600-rdna-quality`) | Mandy's default |
 |---|---|---|
@@ -36,14 +36,15 @@ per draw and per command. In prior runs this PC's own 1080p arm
 (1920x1080 output, `VICTORY_RENDER_SCALE=1.0`, 2.07 Mpx drawn) cost the same
 frame as 4K (`kalaga/presets.py`, `_SERIES_X_4K`: 6-8 fps against ~6, the CPU
 the wall), and the card was ~95 % busy at ~113 ms at the boat whatever the
-pixels. Their card does **more draws** in 56 ms. The prior evidence points at
-the runtime's cost per command and per copy, not the resolution; the queued
-A/B is what can confirm it.
+pixels. Their card does **more draws** in 56 ms. The prior evidence pointed at
+the runtime's cost per command and per copy, not the resolution; the
+pixel-matched A/B (below) confirms the equal-pixel setting, while the 2.07
+Mpx dynamic arm is still unmeasured.
 
-The A/B against the Leonida-like arm (2560x1440 output, the title's own
-upscaler at 1.0) is still queued; [the measurement](#measured-here-what-we-took)
-below will carry it when it runs. Its captures will answer "does the game's own
-upscaler keep the HUD at 1440p" (the handoff's 4K-HUD fact).
+The A/B against the **pixel-matched** arm (2560x1440 output at 1.0, 3.69 Mpx)
+ran; [the measurement](#measured-here-what-we-took) below carries it, with the
+HUD at both settings. The **Leonida-like dynamic** arm (the title's own
+upscaler, 1080-1440 lines, 2.07 Mpx at its floor) is still unmeasured.
 
 ## Ranked: their measured changes, and whether we have them
 
@@ -154,10 +155,11 @@ on the frame window (and -9.8 % on the old metric), not the 2x; the 2.07 Mpx
 dynamic arm is still unmeasured. The ranked table's point is that the largest measured items are already
 here (the 53 ms relay, list fronts, index spans, indirect batch) or
 blocked/risky (placed title, scratch card, hash backoff), and the two ports
-are ms-scale. If the 2x is real on this PC, it is not one switch: it is the
-runtime's per-command and memory cost, which the parallel head-to-head's own
-VRAM-stalled matched arm also points at (another chat's `docs/leonida-h2h.md`,
-now in the repository).
+are ms-scale. If the default-setting 2x is real on this PC, it is not one switch and not
+the runtime alone: the pixels (2.07 against 3.72 Mpx) and how each runtime
+scales with them, plus the per-command and memory costs, all sit in it. At
+equal pixels the parallel head-to-head found ours faster (another chat's
+`docs/leonida-h2h.md`).
 
 ## What we did not port, and why not
 
@@ -168,6 +170,5 @@ title's, 20-48 ms of the submitting thread) is real and still open, but it
 changes when a copy is taken for the title's own and needs its own picture
 tour; the small-buffer pool is half-covered by our read-back pool and needs
 the shared-buffer path; the rest are 0.3-1.7 ms each, blocked on this PC, or
-measured slower here (barriers, wave32). None of them is a 2x switch; whether
-the setting is one is what the queued A/B is for, and no number is claimed
-before it runs.
+measured slower here (barriers, wave32). None of them is a 2x switch; the pixel-matched setting was
+worth 2.3 % (frame window, not proven), and the dynamic arm is unmeasured.
