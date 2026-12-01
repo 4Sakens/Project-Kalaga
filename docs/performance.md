@@ -2199,8 +2199,9 @@ default and unproven in game**; what is proven is the unit and WARP coverage bel
 series.
 
 **What this says about the 2x.** Neither port is a 2x switch, and no 2x is claimed here: the A/B
-that would price the setting is still queued, and the parallel head-to-head booking (another
-chat) was still measuring when this was written. The ranked table's point is that the biggest
+that would price the setting is still queued; a parallel head-to-head booking (another chat, not
+part of this commit) finished its runs before this was written, and its write-up is untracked.
+The ranked table's point is that the biggest
 measured items are already here or blocked/risky, so the remaining direction is the runtime's
 per-command and memory costs, not one missing switch.
 

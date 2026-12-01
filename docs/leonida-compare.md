@@ -13,7 +13,7 @@ Series X, 2560x1440 output, the title's dynamic resolution 1080-1440 lines,
 its own upscaler, ~10,500 draws a frame) or an RX 6800 with six cores
 (14-16 fps walking downtown). The frame figures below are theirs.
 
-## The setting is not the 2x
+## Prior evidence points away from the setting as the 2x
 
 | | Ours (`rx7600-rdna-quality`) | Mandy's default |
 |---|---|---|
@@ -27,17 +27,18 @@ its own upscaler, ~10,500 draws a frame) or an RX 6800 with six cores
 At the launcher's default their dynamic resolution **sat at 1080 lines** in
 the measured run (`d3d12/docs/findings.md`, 2026-11-29): 2.07 Mpx, 1.8x fewer
 pixels than our 3.72 Mpx. Their output is also 2.25x smaller. That is part of
-the gap, but not the runtime's 2x. Their own A/B of 1080 against 1440 lines
+the gap; the prior evidence does not make it the runtime's 2x. Their own A/B of 1080 against 1440 lines
 (`findings.md`, 2026-11-28: 85.7 ms at 10,200 draws with the card 81 % busy,
 against 95-104 ms at 99 %) puts the setting at 10-15 %, not a factor of two:
 at 1440 lines both their card and their processor are at their limit, and the
 frame is 57 ms plus 2.0 us a draw (44.5 plus 2.2 at 1080), so what is left is
-per draw and per command. This PC's own 1080p arm (1920x1080 output,
-`VICTORY_RENDER_SCALE=1.0`, 2.07 Mpx drawn) had already cost the same frame as
-4K (`kalaga/presets.py`, `_SERIES_X_4K`: 6-8 fps against ~6, the CPU the wall),
-and our card is ~95 % busy at ~113 ms at the boat whatever the pixels. Their
-card does **more draws** in 56 ms. The difference is the runtime's cost per
-command and per copy, not the resolution.
+per draw and per command. In prior runs this PC's own 1080p arm
+(1920x1080 output, `VICTORY_RENDER_SCALE=1.0`, 2.07 Mpx drawn) cost the same
+frame as 4K (`kalaga/presets.py`, `_SERIES_X_4K`: 6-8 fps against ~6, the CPU
+the wall), and the card was ~95 % busy at ~113 ms at the boat whatever the
+pixels. Their card does **more draws** in 56 ms. The prior evidence points at
+the runtime's cost per command and per copy, not the resolution; the queued
+A/B is what can confirm it.
 
 This turn's A/B against the Leonida-like arm (2560x1440 output, the title's own
 upscaler at 1.0) is in [the measurement](#measured-here-what-we-took) below;

@@ -1,6 +1,6 @@
-From 938f7d532775a588d1b78b5ca17381e19d609f64 Mon Sep 17 00:00:00 2001
+From 54c02358b87b7887c7dae7aba1575274a581ffbd Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
-Date: Mon, 30 Nov 2026 21:04:47 -0500
+Date: Mon, 30 Nov 2026 21:46:46 -0500
 Subject: [PATCH] alias copies: the title's R32 views read straight from the
  texture
 
@@ -24,10 +24,13 @@ paths, with the direct count.
 The cached copy is keyed by its source as well as its view, and is dropped
 when either is released, so a texture placed over freed memory makes its
 own footprints.
+
+The cache-release test exercises the map itself: a released source and a
+released view each drop their entry.
 ---
- crates/victory-gpu/src/resource.rs |  22 +++++
- crates/victory-gpu/src/texture.rs  | 154 ++++++++++++++++++++++++-----
- 2 files changed, 154 insertions(+), 22 deletions(-)
+ crates/victory-gpu/src/resource.rs |  22 ++++
+ crates/victory-gpu/src/texture.rs  | 170 +++++++++++++++++++++++++----
+ 2 files changed, 170 insertions(+), 22 deletions(-)
 
 diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
 index 8af4f5b6..475bd194 100644
@@ -73,10 +76,10 @@ index 8af4f5b6..475bd194 100644
          let (readback, rows) = crate::capture::read_back(&host.device, &list.list, sampled).unwrap();
          list.close();
 diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
-index 83afcccb..2439991b 100644
+index 83afcccb..3b68983a 100644
 --- a/crates/victory-gpu/src/texture.rs
 +++ b/crates/victory-gpu/src/texture.rs
-@@ -156,13 +156,70 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+@@ -156,13 +156,86 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
  /// it out for a copy (the same bytes: the texels are as wide), the written
  /// texture's layout first.
  struct Through {
@@ -139,16 +142,32 @@ index 83afcccb..2439991b 100644
 +    /// released, so a texture placed over the freed memory makes its own.
 +    #[test]
 +    fn an_alias_copy_does_not_outlive_its_source() {
-+        assert!(super::through_survives(1, 2, 3));
-+        assert!(!super::through_survives(1, 2, 1), "the view was released");
-+        assert!(!super::through_survives(1, 2, 2), "the source was released");
++        let through = std::sync::Arc::new(super::Through { buffer: None, parts: Vec::new() });
++        {
++            let mut map = super::THROUGH.lock().unwrap();
++            let map = map.get_or_insert_with(std::collections::HashMap::new);
++            map.insert((1001, 1002, false), through.clone());
++            map.insert((1003, 1004, false), through);
++        }
++        super::forget(1002);
++        {
++            let map = super::THROUGH.lock().unwrap();
++            let map = map.as_ref().unwrap();
++            assert!(!map.contains_key(&(1001, 1002, false)), "the source was released");
++            assert!(map.contains_key(&(1003, 1004, false)), "an unrelated copy stays");
++        }
++        super::forget(1003);
++        assert!(
++            !super::THROUGH.lock().unwrap().as_ref().unwrap().contains_key(&(1003, 1004, false)),
++            "the view was released"
++        );
 +    }
 +}
 +
  /// The most levels times layers [`alias`] copies (a cube of nine levels).
  const ALIAS_PARTS: u32 = 54;
  
-@@ -171,12 +228,28 @@ unsafe impl Send for Through {}
+@@ -171,12 +244,28 @@ unsafe impl Send for Through {}
  // SAFETY: as above.
  unsafe impl Sync for Through {}
  
@@ -179,7 +198,7 @@ index 83afcccb..2439991b 100644
  static ALIAS_PAIRS: std::sync::Mutex<Option<std::collections::HashSet<(usize, usize)>>> =
      std::sync::Mutex::new(None);
  
-@@ -187,6 +260,7 @@ static ALIAS_PAIRS: std::sync::Mutex<Option<std::collections::HashSet<(usize, us
+@@ -187,6 +276,7 @@ static ALIAS_PAIRS: std::sync::Mutex<Option<std::collections::HashSet<(usize, us
  /// list after list.
  pub(crate) fn alias_line(frames: f64) {
      let [copied, skipped] = ALIASED.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
@@ -187,7 +206,7 @@ index 83afcccb..2439991b 100644
      let pairs = ALIAS_PAIRS
          .lock()
          .unwrap_or_else(|e| e.into_inner())
-@@ -194,7 +268,7 @@ pub(crate) fn alias_line(frames: f64) {
+@@ -194,7 +284,7 @@ pub(crate) fn alias_line(frames: f64) {
          .map_or(0, |pairs| pairs.len());
      if copied > 0.0 {
          tracing::info!(
@@ -196,7 +215,7 @@ index 83afcccb..2439991b 100644
          );
      }
  }
-@@ -222,14 +296,24 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+@@ -222,14 +312,24 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
          return false;
      };
      let Some(host) = host() else { return false };
@@ -224,7 +243,7 @@ index 83afcccb..2439991b 100644
                  // Levels times layers (a volume's slices are one part).
                  let count = |d: &D3D12_RESOURCE_DESC| {
                      let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-@@ -279,15 +363,20 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+@@ -279,15 +379,20 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                  if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                      return false;
                  }
@@ -253,7 +272,7 @@ index 83afcccb..2439991b 100644
                  tracing::info!(
                      view = ?placed,
                      texture = ?source,
-@@ -303,7 +392,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+@@ -303,7 +408,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                      buffer,
                      parts: of_written.into_iter().zip(of_read).collect(),
                  });
@@ -262,7 +281,7 @@ index 83afcccb..2439991b 100644
                  through
              }
          }
-@@ -343,9 +432,28 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+@@ -343,9 +448,28 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
              SubresourceIndex: index as u32,
          },
      };
@@ -292,7 +311,7 @@ index 83afcccb..2439991b 100644
          Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
          Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
              PlacedFootprint: *row,
-@@ -362,21 +470,21 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+@@ -362,21 +486,21 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
      // the footprints and rests in the common state between copies.
      unsafe {
          list.list
@@ -318,7 +337,7 @@ index 83afcccb..2439991b 100644
      // A draw that also writes the source (a view of it handled before
      // this one) needs it in that state again; the next read of the alias
      // then copies once more, as it must after a write.
-@@ -680,7 +788,9 @@ pub(crate) fn forget(resource: usize) {
+@@ -680,7 +804,9 @@ pub(crate) fn forget(resource: usize) {
      HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
      let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
      if let Some(through) = through.as_mut() {

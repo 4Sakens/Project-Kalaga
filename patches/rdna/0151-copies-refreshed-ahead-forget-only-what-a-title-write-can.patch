@@ -1,6 +1,6 @@
-From 52efa40070267e0264877c6c6b33a0332d455a2a Mon Sep 17 00:00:00 2001
+From f711115c24bbbbc977838beb8b4596e99c47b813 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
-Date: Mon, 30 Nov 2026 21:04:50 -0500
+Date: Mon, 30 Nov 2026 21:46:46 -0500
 Subject: [PATCH] copies refreshed ahead: forget only what a title write can
  change
 
@@ -31,11 +31,14 @@ it.
 
 The view-range walk is one helper for both callers, and a page shown in
 more than MANY_VIEWS views is tested to give None rather than a guess.
+
+The `most` cap counts the other places, not the page itself, so a page shown
+once does not spend it; the cap-order test covers that.
 ---
  crates/victory-gpu/src/descriptor.rs |   1 +
- crates/victory-gpu/src/host.rs       | 107 ++++++++++++++++++++++++++-
- crates/victory-gpu/src/inplace.rs    | 107 ++++++++++++++++++++++++---
- 3 files changed, 204 insertions(+), 11 deletions(-)
+ crates/victory-gpu/src/host.rs       | 107 ++++++++++++++++++++++-
+ crates/victory-gpu/src/inplace.rs    | 126 +++++++++++++++++++++++++--
+ 3 files changed, 223 insertions(+), 11 deletions(-)
 
 diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
 index 4479ca11..c37fa81b 100644
@@ -203,10 +206,10 @@ index a75bfd6b..46481083 100644
      /// normal (none given) for what it only reads and for the PC's memory.
      #[test]
 diff --git a/crates/victory-gpu/src/inplace.rs b/crates/victory-gpu/src/inplace.rs
-index 4bb00c4b..d39fcda4 100644
+index 4bb00c4b..8b3058dd 100644
 --- a/crates/victory-gpu/src/inplace.rs
 +++ b/crates/victory-gpu/src/inplace.rs
-@@ -385,30 +385,71 @@ pub(crate) fn views_gone(at: usize, len: usize) {
+@@ -385,30 +385,76 @@ pub(crate) fn views_gone(at: usize, len: usize) {
      }
  }
  
@@ -273,12 +276,17 @@ index 4bb00c4b..d39fcda4 100644
 +pub(crate) fn shown_anywhere_else(start: usize, end: usize, most: usize) -> Option<Vec<usize>> {
 +    let mut out = Vec::new();
 +    let exact = each_shown_page(start, end, |page, shown| {
-+        if shown.len() > crate::watch::MANY_VIEWS || out.len() + shown.len() > most {
++        // A page shown once adds no other place; the cap is about the places
++        // this write must also be noted at, so it is checked after this.
++        if shown.len() < 2 {
++            return true;
++        }
++        // `most` is other places: the page itself is not one of them.
++        let others = shown.len() - 1;
++        if shown.len() > crate::watch::MANY_VIEWS || out.len() + others > most {
 +            return false;
 +        }
-+        if shown.len() >= 2 {
-+            out.extend(shown.iter().copied().filter(|&at| at != page));
-+        }
++        out.extend(shown.iter().copied().filter(|&at| at != page));
 +        true
 +    });
 +    exact.then_some(out)
@@ -287,7 +295,7 @@ index 4bb00c4b..d39fcda4 100644
  /// The address of the 64 KiB page shown at `page` in every title view that
  /// shows it, `page`'s own address included; empty if `page` is not a view.
  pub(crate) fn pages_of(page: usize) -> Vec<usize> {
-@@ -1344,6 +1385,54 @@ pub(crate) mod tests {
+@@ -1344,6 +1390,68 @@ pub(crate) mod tests {
          assert_eq!(shown(0, 8 * K64), None);
      }
  
@@ -300,9 +308,23 @@ index 4bb00c4b..d39fcda4 100644
 +        title_memory_view(a, 2 * K64, 88, 0);
 +        title_memory_view(b, 2 * K64, 88, 0);
 +        assert_eq!(shown_anywhere_else(a, a + K64, 8), Some(vec![b]));
-+        assert_eq!(shown_anywhere_else(a, a + K64, 1), None, "one other place is all the caller allows");
++        assert_eq!(shown_anywhere_else(a, a + K64, 1), Some(vec![b]), "one other place is all the caller allows");
++        assert_eq!(shown_anywhere_else(a, a + K64, 0), None, "no other place is allowed");
 +        views_gone(a, 2 * K64);
 +        views_gone(b, 2 * K64);
++    }
++
++    /// A page shown once is not another place, so it must not spend the
++    /// caller's cap on a range that also has an aliased page.
++    #[test]
++    fn a_page_shown_once_does_not_count_against_the_places_cap() {
++        let a = 0x7_b000_0000usize;
++        let b = 0x7_c000_0000usize;
++        title_memory_view(a, 2 * K64, 88, 0);
++        title_memory_view(b, K64, 88, 0);
++        assert_eq!(shown_anywhere_else(a, a + 2 * K64, 1), Some(vec![b]));
++        views_gone(a, 2 * K64);
++        views_gone(b, K64);
 +    }
 +
 +    /// A short view inside a long one, starting after the long one's base and
