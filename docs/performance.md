@@ -1758,18 +1758,19 @@ queue:
 | run | switches | result |
 |---|---|---|
 | FSR 4K alone, 150 s | `VICTORY_FSR_4K=quality` | the title ran; 13 presents, boot-time shader translation, the run ended at its timeout, no crash |
-| FSR 4K + frame generation, 75 s (twice) | `+VICTORY_FRAMEGEN=1` | the title aborted at `victory-image+0x2215c35` (its own abort path: `mov dword ptr [0], 0; int3`) **30.7 s after the third present** |
+| FSR 4K + frame generation, 75 s (twice) | `+VICTORY_FRAMEGEN=1` | the title aborted at `victory-image+0x2215c35` (its own abort path: `mov dword ptr [0], 0; int3`) **30.7-33.4 s after the third present (about 31 s)** |
 | the same, plain flip swap chain (`VICTORY_TEARING=0`) | `+VICTORY_FRAMEGEN=1` | the same abort, same offset |
 | the same, fence-wait pacing | `+VICTORY_FRAMEGEN=1`, `VICTORY_FRAMEGEN_FENCE_WAIT=1` | the same abort, same offset |
 | the same, D3D12 debug layer | `+VICTORY_FRAMEGEN=1`, `VICTORY_D3D12_DEBUG=1` | the same abort, same offset (the debug layer is not installed on this machine: the host warns and continues) |
 
 So tearing, pacing and the debug layer are ruled out; the proxy's presence
 alone is enough. Every run presented three frames through the proxy
-(1, 2, 4), then the title went 30.7 s without a present and its watchdog
+(1, 2, 4), then the title went 30.7-33.4 s without a present and its watchdog
 aborted: the fourth present is where it stops, either blocked in the proxy's
 own presentation or returning something the title treats as fatal. The abort
-is before the title's first upscale dispatch, so no generator context was
-created and no `frames shown in` line was written; no frame was generated.
+is before the title's first upscale dispatch (the upscaler context exists;
+no dispatch came), so no generator context was created and no `frames shown
+in` line was written; no frame was generated.
 The cheapest next step is one instrumented run: log each of the first
 presents through the proxy and its result, so a block (the present never
 returning) is told from an error (a failed HRESULT). That line decides
@@ -1781,10 +1782,13 @@ wake, HUD, subtitles, camera turns) unmeasured: there is nothing to measure.
 affected — the FSR 4K runs above are the same build and preset without it.
 
 Until that run reaches gameplay, this is an experimental, opt-in port, not a
-measured frame generator. The patch applies clean on 0143 (`git am`); the
-whole series' plain `git am` stops at 0123 for a reason that predates it
-(0122 and 0123 both rewrite `shader_cache.rs`), so the series check records
-0143 -> 0144, not a clean 0001 -> 0144.
+measured frame generator. The patch applies clean on 0143 (`git am`). The
+series on `main` applies 124/124 with plain `git am`; the 0123 stop seen in
+the shared tree came from untracked 0114-0122 files sitting in
+`patches/rdna`, now moved out. After the move, a plain `git am` of the
+on-disk series applies 118 patches (0001-0113, 0123-0132) and stops at the
+tracked 0141, because the untracked 0133 beside it is byte-identical to 0141
+(not part of the series).
 
 ## Allocation churn: what a frame creates, and the 25 ms a warm pool takes off it (rdna 0147, 2026-11-30)
 
