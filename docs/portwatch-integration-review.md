@@ -180,7 +180,7 @@ builds and passes 30 tests here; `xbs-core` builds and passes 1.
 
 The *method* was integrated as a new Kalaga command,
 `python -m kalaga inspect`, written from scratch in Python for our glue layer.
-No Rust source was copied.  The module's docstring and this document credit
+No Rust source was copied.  The package docstring and this document credit
 the upstream project.
 
 | XBOX-Inspector | `kalaga/buildinfo/` |
