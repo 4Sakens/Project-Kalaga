@@ -1786,9 +1786,9 @@ measured frame generator. The patch applies clean on 0143 (`git am`). The
 series on `main` applies 124/124 with plain `git am`; the 0123 stop seen in
 the shared tree came from untracked 0114-0122 files sitting in
 `patches/rdna`, now moved out. After the move, a plain `git am` of the
-on-disk series applies 118 patches (0001-0113, 0123-0132) and stops at the
-tracked 0141, because the untracked 0133 beside it is byte-identical to 0141
-(not part of the series).
+on-disk series applies 118 patches (through 0140) and stops at the tracked
+0141, because the untracked 0133 beside it is byte-identical to 0141 (not
+part of the series).
 
 ## Allocation churn: what a frame creates, and the 25 ms a warm pool takes off it (rdna 0147, 2026-11-30)
 
