@@ -109,7 +109,8 @@ def stage_next_to(exe_dir: Path, directory_override: Path | None = None,
     staged: list[Path] = []
     for source in ensure(directory_override, fetch):
         destination = Path(exe_dir) / source.name
-        if destination.is_file() and destination.stat().st_size == source.stat().st_size:
+        expected = FILES.get(source.name)
+        if destination.is_file() and expected and sha256(destination) == expected:
             staged.append(destination)
             continue
         shutil.copy2(source, destination)

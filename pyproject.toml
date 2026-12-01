@@ -15,4 +15,4 @@ license = { text = "GPL-2.0-or-later" }
 kalaga = "kalaga.cli:main"
 
 [tool.setuptools]
-packages = ["kalaga"]
+packages = ["kalaga", "kalaga.buildinfo"]

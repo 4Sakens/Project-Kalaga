@@ -304,6 +304,26 @@ class PlanTests(TempCase):
         self.assertIn("x86_64-pc-windows-gnullvm", result.build_command)
         self.assertIn("+1.98.1-x86_64-pc-windows-gnu", result.build_command)
 
+    def test_missing_cargo_hint_names_the_runtime_s_own_setting(self) -> None:
+        victory = self.root / "runtime"
+        victory.mkdir()
+        xcl = self.root / "VIctory"
+        xcl.mkdir()
+        game = make_game(self.root)
+        cfg = config.Config()
+        cfg.runtime.victory_dir = str(victory)
+        cfg.runtime.xcl_dir = str(xcl)
+        cfg.logs_dir = self.root / "logs"
+        scan = gamefs.scan(game)
+
+        victory_result = plan.assess("victory", make_environment(), scan, cfg)
+        victory_hint = next(b for b in victory_result.blockers if b.code == "source-missing")
+        self.assertIn("runtime.victory_dir", victory_hint.fix)
+
+        xcl_result = plan.assess("xcl", make_environment(), scan, cfg)
+        xcl_hint = next(b for b in xcl_result.blockers if b.code == "source-missing")
+        self.assertIn("runtime.xcl_dir", xcl_hint.fix)
+
     def test_pick_prefers_configured_runtime(self) -> None:
         runtime = self._runtime("victory")
         game = make_game(self.root)
@@ -654,10 +674,6 @@ class RealDumpTests(unittest.TestCase):
         self.assertGreaterEqual(len(scan.rpf_paths), 20)
 
 
-if __name__ == "__main__":  # pragma: no cover
-    unittest.main()
-
-
 class PrepareTests(unittest.TestCase):
     def test_fresh_cache_warm_failure_is_recognised(self) -> None:
         from kalaga import cli
@@ -990,3 +1006,7 @@ class AuditFixTests(TempCase):
         path = self.root / "k.toml"
         path.write_text("[runtime]\ntarget_cpu = ''\n", encoding="utf-8")
         self.assertEqual(config.load(str(path)).runtime.target_cpu, "")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

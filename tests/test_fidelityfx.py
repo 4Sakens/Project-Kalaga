@@ -75,6 +75,24 @@ class StagingTest(unittest.TestCase):
             fidelityfx.FILES.clear()
             fidelityfx.FILES.update(saved)
 
+    def test_stage_next_to_replaces_a_same_size_wrong_file(self):
+        payloads = {name: f"body {name}".encode() for name in fidelityfx.FILES}
+        digests = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+        saved = dict(fidelityfx.FILES)
+        try:
+            fidelityfx.FILES.update(digests)
+            fetch, _ = _fake_fetch(payloads)
+            with tempfile.TemporaryDirectory() as tmp:
+                exe = Path(tmp) / "runtime"
+                exe.mkdir()
+                for name, data in payloads.items():
+                    (exe / name).write_bytes(b"x" * len(data))
+                staged = fidelityfx.stage_next_to(exe, Path(tmp) / "deps", fetch)
+                self.assertEqual({p.name: p.read_bytes() for p in staged}, payloads)
+        finally:
+            fidelityfx.FILES.clear()
+            fidelityfx.FILES.update(saved)
+
 
 class SwitchesTest(unittest.TestCase):
     def test_the_two_names_for_frame_generation(self):

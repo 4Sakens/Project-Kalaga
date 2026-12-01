@@ -73,18 +73,24 @@ def _gnu_target(cfg: Config) -> bool:
 
 
 def _buildable_source(
+    runtime: str,
     source_dir: Path,
     env: doctor.Environment,
     assessment: Assessment,
     cfg: Config,
 ) -> bool:
     if not (source_dir / "Cargo.toml").is_file():
+        setting = {
+            "victory": "victory_dir",
+            "xcl": "xcl_dir",
+            "leonida": "leonida_dir",
+        }[runtime]
         assessment.blockers.append(
             Blocker(
                 "source-missing",
                 f"no Rust crate found at {source_dir}",
                 "clone the runtime next to this repository and set runtime."
-                f"{'victory_dir' if 'V' in str(source_dir) else 'xcl_dir'} in kalaga.toml",
+                f"{setting} in kalaga.toml",
             )
         )
         return False
@@ -229,7 +235,7 @@ def assess(
             )
             return result
 
-    result.can_build = _buildable_source(source, env, result, cfg)
+    result.can_build = _buildable_source(runtime, source, env, result, cfg)
 
     target = cfg.runtime.target
     profiles = (
@@ -307,8 +313,8 @@ def assess(
                 result.executable = candidate
                 break
         result.build_command = build_argv(
-        env, "xcl", target, cfg.runtime.toolchain, cfg.runtime.profile
-    )
+            env, "xcl", target, cfg.runtime.toolchain, cfg.runtime.profile
+        )
         if not env.dxcompiler:
             result.blockers.append(
                 Blocker(
