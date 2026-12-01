@@ -424,6 +424,53 @@ class WriteTests(TempCase):
         self.assertIn("game_scarlett_master.exe", text)
 
 
+class PublicApiTests(unittest.TestCase):
+    def test_exports_the_old_public_names(self) -> None:
+        expected = {
+            "SCHEMA",
+            "TOOL",
+            "RPF9_MAGIC",
+            "RDS5_MAGIC",
+            "PREFIX_BYTES",
+            "HASH_CHUNK",
+            "KIND_LABELS",
+            "CATALOG_STATE",
+            "InspectError",
+            "sha256_file",
+            "human_bytes",
+            "IMAGE_FILE_DLL",
+            "IMAGE_SCN_MEM_EXECUTE",
+            "MACHINES",
+            "SUBSYSTEMS",
+            "CONSOLE_DLLS",
+            "SYSTEM_DLLS",
+            "PeSection",
+            "PeInfo",
+            "parse_pe",
+            "quick_pe_kind",
+            "is_system_dll",
+            "is_console_dll",
+            "classify_imports",
+            "missing_dependencies",
+            "Rpf9Header",
+            "read_rpf9",
+            "FileEntry",
+            "Preflight",
+            "classify_prefix",
+            "inventory",
+            "declared_executable",
+            "preflight",
+            "BuildReport",
+            "write_report",
+            "diff_reports",
+            "inspect",
+        }
+        self.assertEqual(len(buildinfo.__all__), 37)
+        self.assertEqual(set(buildinfo.__all__), expected)
+        for name in expected:
+            self.assertTrue(hasattr(buildinfo, name), name)
+
+
 class CliTests(TempCase):
     def test_inspect_quiet_prints_nothing(self) -> None:
         game = make_build(self.root)

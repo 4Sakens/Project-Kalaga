@@ -3,22 +3,79 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import stat as stat_module
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import gamefs
-from ._common import (
-    CATALOG_STATE,
-    InspectError,
-    KIND_LABELS,
-    PREFIX_BYTES,
-    RDS5_MAGIC,
-    RPF9_MAGIC,
-    _hash_or_none,
-    _is_link,
-)
+from ._common import InspectError, PREFIX_BYTES, RDS5_MAGIC, RPF9_MAGIC
 from ._pe import PeInfo, classify_imports, parse_pe, quick_pe_kind
+
+HASH_CHUNK = 1 << 20
+
+KIND_LABELS = {
+    "rpf9": "RPF9 container",
+    "rds5": "RDS5 texture store",
+    "pe-dll": "PE DLL",
+    "pe-executable": "PE executable",
+    "pe-no-entry": "PE without an executable entry",
+    "xvd": "XVD disk image",
+    "registry-hive": "Registry hive",
+    "pri": "PRI resources",
+    "png": "PNG image",
+    "xml": "XML text",
+    "bink": "Bink video",
+    "empty": "Empty file",
+    "unknown": "Unknown",
+}
+
+CATALOG_STATE = {
+    "rpf9": "ENCRYPTED_OR_UNRESOLVED",
+    "rds5": "OPEN_SIGNATURE_ONLY",
+    "pe-dll": "OPEN_PE",
+    "pe-executable": "OPEN_PE",
+    "pe-no-entry": "OPEN_PE",
+    "xvd": "UNRESOLVED",
+    "registry-hive": "OPEN_FORMAT",
+    "pri": "OPEN_FORMAT",
+    "png": "OPEN_FORMAT",
+    "xml": "OPEN_FORMAT",
+    "bink": "OPEN_FORMAT",
+    "empty": "EMPTY",
+    "unknown": "UNRESOLVED",
+}
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while chunk := handle.read(HASH_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _hash_or_none(path: Path) -> str | None:
+    try:
+        return sha256_file(path)
+    except OSError:
+        return None
+
+
+def _is_link(path: Path) -> bool:
+    """True for a symlink or a Windows reparse point (a junction included)."""
+
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if stat_module.S_ISLNK(info.st_mode):
+        return True
+    return bool(
+        getattr(info, "st_file_attributes", 0)
+        & getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
 
 
 @dataclass

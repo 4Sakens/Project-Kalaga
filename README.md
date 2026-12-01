@@ -178,7 +178,7 @@ what the other projects and forks have working.
 ```text
 ZZ-box/                       (github.com/4Sakens/Project-Kalaga)
 ├── kalaga/                   integration toolkit (Python, stdlib only)
-├── tests/                    245 unit tests; KALAGA_REAL_GAME adds the real-dump check
+├── tests/                    246 unit tests; KALAGA_REAL_GAME adds the real-dump check
 ├── docs/
 │   ├── launcher.md           commands, configuration, troubleshooting
 │   ├── architecture.md       how the pipeline composes the runtimes

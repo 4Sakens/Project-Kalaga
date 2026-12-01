@@ -31,27 +31,26 @@ module re-exports the public names those modules define.
 from __future__ import annotations
 
 from ._common import (
-    CATALOG_STATE,
-    HASH_CHUNK,
-    KIND_LABELS,
     PREFIX_BYTES,
     RDS5_MAGIC,
     RPF9_MAGIC,
     SCHEMA,
     TOOL,
     InspectError,
-    human_bytes,
-    sha256_file,
 )
 from ._diff import diff_reports
 from ._inspect import inspect
 from ._inventory import (
+    CATALOG_STATE,
+    HASH_CHUNK,
+    KIND_LABELS,
     FileEntry,
     Preflight,
     classify_prefix,
     declared_executable,
     inventory,
     preflight,
+    sha256_file,
 )
 from ._pe import (
     CONSOLE_DLLS,
@@ -69,7 +68,7 @@ from ._pe import (
     parse_pe,
     quick_pe_kind,
 )
-from ._report import BuildReport, write_report
+from ._report import BuildReport, human_bytes, write_report
 from ._rpf9 import Rpf9Header, read_rpf9
 
 __all__ = [

@@ -8,9 +8,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import gamefs
-from ._common import KIND_LABELS, SCHEMA, TOOL, InspectError, human_bytes
-from ._inventory import FileEntry, Preflight
+from ._common import SCHEMA, TOOL, InspectError
+from ._inventory import KIND_LABELS, FileEntry, Preflight
 from ._rpf9 import Rpf9Header
+
+
+def human_bytes(count: int) -> str:
+    value = float(count)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{count} B"  # pragma: no cover
 
 
 @dataclass
