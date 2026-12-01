@@ -1,0 +1,37 @@
+From cdc928d4f13267f5f41def2ed91713cf399bcd22 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Mon, 30 Nov 2026 19:25:56 -0500
+Subject: [PATCH] tests: the image census' stand-in carries the exception
+ directory
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+rdna 0146 gave victory-pe's ImageInfo the exception directory (its .pdata),
+but the test helper that builds a stand-in image in apps/victory/src/census.rs
+still built the struct without it. `cargo test` on the patched series then
+fails to compile the `victory` binary's test target (E0063: missing field
+`exception_directory`), which is what CI's "rdna (patched)" leg builds — the
+last two pushes' patched leg is red for this, not for anything the game runs.
+The helper is under #[cfg(test)] and the release/diag binaries do not compile
+it, so no play build or in-game run ever saw it. The stand-in has no exception
+directory, so the field is None there.
+---
+ apps/victory/src/census.rs | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/apps/victory/src/census.rs b/apps/victory/src/census.rs
+index de390ab2..89f16caa 100644
+--- a/apps/victory/src/census.rs
++++ b/apps/victory/src/census.rs
+@@ -221,6 +221,7 @@ mod tests {
+             tls: None,
+             has_relocations: false,
+             has_exception_table: false,
++            exception_directory: None,
+             has_load_config: false,
+             codeview: None,
+         }
+-- 
+2.56.0.windows.2
+
