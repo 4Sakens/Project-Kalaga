@@ -2038,8 +2038,8 @@ shares of the live budget:
 | 8 GB tier | boot budget (7,365 MB) | in play (5,573-6,432 MB across every run here) |
 |---|---:|---:|
 | textures may fill | 65 % | 65 % |
-| kept for render targets | 2,048 MB | 1,978-2,048 MB (a third of the budget) |
-| card buffer copies up to | 768 MB | 741-768 MB (an eighth of it) |
+| kept for render targets | 2,048 MB | 1,852-2,048 MB (a third of the budget) |
+| card buffer copies up to | 768 MB | 694-768 MB (an eighth of it) |
 
 The 12, 16 and large tiers keep exactly the numbers they had (90 %, 3,072 MB
 and 512 / 2,048 / a quarter of the budget respectively);
@@ -2130,7 +2130,8 @@ landed inside the tape's recorded presses and measured a 59-draw screen
 | a4 | today | 8.76 | 64 % | 25.6 ms | 3,750 | 6,272 / 6,479 MB | over 207 MB |
 
 Today 8.78 fps (spread 0.04) against live 7.83 (spread 1.35): today is 0.95 fps
-faster, and both fit or nearly do - today's two runs straddle the budget (298
+faster - the runner's own test calls that not proven (gap 0.95 fps against a
+0.70 fps allowance, Welch t 1.4) - and both fit or nearly do - today's two runs straddle the budget (298
 MB under to 207 MB over, as the budget itself moved 6,272-6,478 MB between
 runs) and the live arm leaves 0.5-0.7 GB free. So at 1080p the fixed 4,608 MB
 cap is not what costs frames: it keeps ~1.5 GB more textures and runs faster,
@@ -2148,7 +2149,8 @@ the job to the boot-budget tier, whose 90 % share no run on this PC has
 measured against a 4K frame. Drop the cap (and the test's exception) together
 with 0148 in the play build and an in-game check. `rx7600-rdna-balanced`,
 measured in its own booking above, keeps its cap on the numbers: today 8.78
-fps against the live arm's 7.83, both fitting or within 207 MB of it. The rest
+fps against the live arm's 7.83 (not proven either way), both fitting or
+within 207 MB of it. The rest
 of the presets that carry the cap (xlite, framegen, belobug) were not measured.
 
 

@@ -1865,7 +1865,8 @@ it; the 1080p Series S profile #1 measured is where its numbers fit as
 measured. At 1080p (`rx7600-rdna-balanced`, a second booking with the window at
 1,800 frames) today's fixed cap fits or straddles the budget - 298 MB under to
 207 MB over as the budget itself moved 6,272-6,478 MB between runs - and runs
-8.78 fps (spread 0.04) against the live arm's 7.83 (499-662 MB under): at that
-budget the extra textures cost nothing and the 65 % share only loses frames, so
-the balanced preset keeps its cap. The play build does not carry 0148 yet, so
+8.78 fps (spread 0.04) against the live arm's 7.83 (499-662 MB under; the
+runner calls the 0.95 fps gap not proven - 0.70 fps allowance): at that budget
+the extra textures cost nothing and the 65 % share only loses frames, so the
+balanced preset keeps its cap. The play build does not carry 0148 yet, so
 `rx7600-rdna-quality` keeps its 4,608 MB cap until it does.

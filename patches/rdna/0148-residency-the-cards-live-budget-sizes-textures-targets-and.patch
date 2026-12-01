@@ -10,8 +10,8 @@ at boot and about 5.9 GB in play: DWM and the title's first world frame lower
 it. At 78 % of the boot budget with 1,024 MB kept for render targets and card
 buffer copies up to 1,024 MB the process ran 0.5-1.3 GB over the live one and
 stalled in 200 ms copy-backs (3.67 fps native); 65 % / 2,048 MB / 768 MB took
-it to 12.7 fps, 6,169 MB peak under a 5,934-5,981 MB live budget, 0 OOM and 0
-device removals.
+it to 12.7 fps and a 6,169 MB peak against a 5,934-5,981 MB live budget (188-235
+MB over it, against the 0.5-1.3 GB before), 0 OOM and 0 device removals.
 
 Our three numbers were written against the boot budget too, and the playing
 preset's fixed VICTORY_TEXTURE_BUDGET_MB=4608 never consulted it at all.
