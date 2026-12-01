@@ -1848,9 +1848,10 @@ numbers (768 MB at the 7,365 MB boot budget, 741 MB at 5,934 MB).
 
 **Measured on this PC** (RX 7600 8 GB, `rx7600-rdna-quality`, the boat, one
 booking of 5 runs; `docs/performance.md`, "The card's live budget"): the
-policy followed the budget in play - 6,174 and 5,757 MB in two runs, against
-7,365 MB at boot - and sized targets to 2,048 / 1,916 MB and card buffers to
-768 / 718 MB from it. The card stayed 1,272-1,682 MB over a 5,726-6,160 MB
+policy followed the budget in play - its own samples were 6,174 and 5,757 MB
+in the two measured runs against 7,365 MB at boot, while the residency line's
+last read in those runs was 6,160 and 5,726 MB - and sized targets to 2,048 /
+1,916 MB and card buffers to 768 / 718 MB from it. The card stayed 1,272-1,682 MB over a 5,726-6,160 MB
 budget (today: 2,135 MB over 5,573 MB), ran 60-77 % busy instead of 90 %, and
 prepared 14-18 ms instead of 25. fps: 4.53 and 5.28 against 3.41 (one run);
 the runs shared the PC with 7-10 other chats' builds and the scene drifted

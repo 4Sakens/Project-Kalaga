@@ -107,6 +107,14 @@ def busy_builds() -> int:
 
 def launch(arm: str, config: Path, preset: str, extra: dict[str, str], tag: str, timeout: int) -> dict:
     stamp = time.strftime("%H%M%S")
+    # One folder per run: the runtime names its shots by frame number alone,
+    # so a shared folder keeps only the last run's at each frame (measured:
+    # caps-quality-live held a4's shots after b2/b3 had overwritten theirs).
+    extra = dict(extra)
+    if extra.get("VICTORY_CAPTURE"):
+        folder = Path(extra["VICTORY_CAPTURE"]) / f"{tag}-{stamp}"
+        folder.mkdir(parents=True, exist_ok=True)
+        extra["VICTORY_CAPTURE"] = str(folder)
     copy = LOGS / f"rdna-config.vramfit-{tag}-{stamp}.gen.toml"
     B.generated_config(config, copy, extra)
     started = time.time()
@@ -198,9 +206,11 @@ def summarise(runs: list[dict], label_a: str, label_b: str) -> int:
               f" (spread {stats['range']:.2f})")
     if len(measured) == 2:
         verdict = B.outside(measured.get("a", []), measured.get("b", []))
+        faster = B.spread(measured["b"])["mean"] > B.spread(measured["a"])["mean"]
         print()
-        print(f"a -> b: {verdict.get('percent', 0):+.1f} %, gap {verdict.get('gap', 0):.2f} fps "
-              f"against a {verdict.get('allowance', 0):.2f} fps allowance (Welch t {verdict.get('t', 0):.1f})")
+        print(f"a -> b: b is {abs(verdict.get('percent', 0)):.1f} % {'faster' if faster else 'slower'}, "
+              f"gap {verdict.get('gap', 0):.2f} fps against a {verdict.get('allowance', 0):.2f} fps "
+              f"allowance (Welch t {verdict.get('t', 0):.1f})")
         print("   the difference IS outside the spread" if verdict["outside"]
               else "   the difference is NOT outside the spread: not proven")
     return 0
@@ -226,6 +236,18 @@ def main() -> int:
     parser.add_argument("--name", default="vramfit")
     parser.add_argument("--minutes", type=float, default=None)
     args = parser.parse_args()
+
+    # The title runs with the game's directory as its own, so every path the
+    # run is handed (the tape, the capture folder) must be absolute: a
+    # relative `logs/bench-input.txt` is looked for in D:\GTA 6 and the run
+    # refuses to start (measured: victory-20261130-180639.log).
+    if args.tape:
+        args.tape = Path(args.tape).resolve()
+    if args.capture:
+        args.capture = str(Path(args.capture).resolve())
+        # The runtime writes a PNG per capture frame and does not make the
+        # folder: without it every capture is a `frame not saved` warning.
+        Path(args.capture).mkdir(parents=True, exist_ok=True)
 
     bench_env = {"VICTORY_BENCH": f"{args.warm},{args.window}", "VICTORY_BENCH_EXIT": "1"}
     if args.capture:

@@ -443,10 +443,11 @@ class LaunchTests(TempCase):
     def test_8gb_presets_cap_textures_but_not_card_buffers(self) -> None:
         from kalaga import presets
         # rx7600-rdna-quality keeps its 4,608 MB cap: rdna 0148 (the live-budget
-        # policy, crossducking/RAZDA4A-XEN #1) is on main but has never run in
-        # game, and the play build does not carry it. Removing the cap then hands
-        # the numbers to the boot-budget tier, unmeasured on this PC. Drop the
-        # cap and this exception together, with an in-game check.
+        # policy, crossducking/RAZDA4A-XEN #1) is on main and was measured at the
+        # boat in a diagnostics build, but the play build does not carry it.
+        # Removing the cap then hands the numbers to the boot-budget tier,
+        # unmeasured on this PC. Drop the cap and this exception together, with
+        # an in-game check.
         for name, preset in presets.PRESETS.items():
             env = presets.environment(preset)
             if preset.checkout in ("rdna", "belobug"):

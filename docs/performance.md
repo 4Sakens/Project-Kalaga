@@ -2035,7 +2035,7 @@ large) is fixed from the first budget seen: a card does not change size
 mid-run. On the 8 GB tier #1's numbers are kept as ceilings and taken as
 shares of the live budget:
 
-| 8 GB tier | boot budget (7,365 MB) | in play (5,934-6,432 MB) |
+| 8 GB tier | boot budget (7,365 MB) | in play (5,573-6,432 MB across every run here) |
 |---|---:|---:|
 | textures may fill | 65 % | 65 % |
 | kept for render targets | 2,048 MB | 1,978-2,048 MB (a third of the budget) |

@@ -342,9 +342,10 @@ PRESETS: dict[str, Preset] = {
             # the card's *live* budget, 1,024-2,048 MB kept for targets, card
             # buffers at an eighth. Without 0148 in the binary, removing the cap
             # hands the job to the boot-budget tier, which no run on this PC has
-            # measured; 0148 itself has never run in game (docs/performance.md,
-            # "The card's live budget"). Drop _EIGHT_GB_SERIES_X deliberately,
-            # with an in-game check, when the play build includes 0148.
+            # measured; 0148 was measured at the boat in a diagnostics build but is
+            # not in the play build (docs/performance.md, "The card's live
+            # budget"). Drop _EIGHT_GB_SERIES_X deliberately, with an in-game
+            # check, when the play build includes 0148.
             # _SIX_CORES: 7.6 vs 6.8 fps median in the same boat scene on the
             # 5600X; VICTORY_ASK_GAP_KB=1024 on top: 8.6 (2026-11-28).
             # _WINDOW_SHAPE: the memory the crash report points at (4 GB of
