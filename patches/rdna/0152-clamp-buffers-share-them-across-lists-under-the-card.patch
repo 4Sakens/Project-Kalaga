@@ -1,4 +1,4 @@
-From 51312d514ee52e641405245c41431c2d390202f5 Mon Sep 17 00:00:00 2001
+From d19b8810d3f92a4ed03cefb143b4b51690d39c46 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Tue, 1 Dec 2026 12:52:46 -0500
 Subject: [PATCH] clamp buffers: share them across lists under the card's 64
@@ -13,28 +13,31 @@ On this GPU a committed buffer of exactly 64 KiB takes 256 KiB of the card
 With VICTORY_CLAMP_POOL=1 a first buffer for a clamp that fits is 65,280
 bytes, and up to 64 such buffers from lists that have reset are reused; a
 larger first clamp stays on 64 KiB steps.  Off by default: the play runtime
-is unchanged until the in-game A/B has run.
+is unchanged, and the in-game A/B has not yet isolated a win.
 
 🤖 Generated with Codebuff
 Co-Authored-By: Codebuff <noreply@codebuff.com>
 ---
- crates/victory-gpu/src/host.rs     | 128 +++++++++++++++++++++++++++--
+ crates/victory-gpu/src/host.rs     | 130 +++++++++++++++++++++++++++--
  crates/victory-gpu/src/indirect.rs |  40 +++++++++
- 2 files changed, 161 insertions(+), 7 deletions(-)
+ 2 files changed, 163 insertions(+), 7 deletions(-)
 
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index ce31fa94..de0c2908 100644
+index ce31fa94..62bfffa5 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
-@@ -1344,6 +1344,117 @@ unsafe impl Send for BatchBuf {}
+@@ -1344,6 +1344,119 @@ unsafe impl Send for BatchBuf {}
  static SPARE_BATCH: Mutex<Vec<BatchBuf>> = Mutex::new(Vec::new());
  const SPARE_BATCH_MAX: usize = 64;
  
 +/// Clamp scratch buffers of lists that have run, for the next list that
 +/// clamps (`VICTORY_CLAMP_POOL=1`), each with the bytes it holds.
 +static SPARE_CLAMP: Mutex<Vec<(ID3D12Resource, u64)>> = Mutex::new(Vec::new());
-+/// The most of them kept: past the lists in the air at once.
++/// The most of them kept: 64 × 65,280 bytes, about 4 MiB.
 +const SPARE_CLAMP_MAX: usize = 64;
++/// The largest clamp buffer the driver commits in its 64 KiB bucket; an exact
++/// 64 KiB buffer takes 256 KiB on this GPU (upstream's RX 7600 measurement).
++const CLAMP_BUCKET_BYTES: u64 = (64 << 10) - 256;
 +
 +/// Whether clamp buffers are shared between lists and sized under the
 +/// driver's 64 KiB bucket (`VICTORY_CLAMP_POOL=1`; off by default).
@@ -50,7 +53,7 @@ index ce31fa94..de0c2908 100644
 +        let on = std::env::var_os("VICTORY_CLAMP_POOL").is_some_and(|v| v == "1");
 +        if on {
 +            tracing::info!(
-+                first_buffer_bytes = 65_280,
++                first_fitting_buffer_bytes = CLAMP_BUCKET_BYTES,
 +                "clamp buffers shared across lists, under the card's 64 KiB bucket"
 +            );
 +        }
@@ -61,8 +64,7 @@ index ce31fa94..de0c2908 100644
 +/// The bytes asked of the driver for a clamp of `size` bytes: under the
 +/// 64 KiB bucket where the clamp fits there.
 +fn clamp_bytes_for(size: u64) -> u64 {
-+    const BELOW: u64 = (64 << 10) - 256;
-+    size.max(BELOW)
++    size.max(CLAMP_BUCKET_BYTES)
 +}
 +
 +/// The bytes of a clamp buffer that replaces one of `prev` bytes for `needed`
@@ -70,8 +72,8 @@ index ce31fa94..de0c2908 100644
 +/// 64 KiB bucket); a grown one doubles as before and stays on 64 KiB steps.
 +fn clamp_allocation(prev: u64, needed: u64, pool: bool) -> u64 {
 +    if pool && prev == 0 {
-+        if needed <= 65_280 {
-+            65_280
++        if needed <= CLAMP_BUCKET_BYTES {
++            CLAMP_BUCKET_BYTES
 +        } else {
 +            needed.next_multiple_of(64 << 10)
 +        }
@@ -103,7 +105,7 @@ index ce31fa94..de0c2908 100644
 +fn give_clamp_buffer(buffer: ID3D12Resource, cap: u64) {
 +    // Only the 64 KiB bucket: a grown buffer is rare, and a handful of them
 +    // would hold more of an 8 GB card than this pool is meant to save.
-+    if !clamp_pool() || cap > 65_280 {
++    if !clamp_pool() || cap > CLAMP_BUCKET_BYTES {
 +        return;
 +    }
 +    let mut spare = SPARE_CLAMP.lock().unwrap_or_else(|e| e.into_inner());
@@ -144,7 +146,7 @@ index ce31fa94..de0c2908 100644
  fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
      if let Some(BatchBuf(buf)) = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()).pop() {
          return Some(buf);
-@@ -6932,6 +7043,12 @@ impl HostList {
+@@ -6932,6 +7045,12 @@ impl HostList {
          }
          // Nor runs its prelude: the next submission to need one takes it.
          self.give_prelude();
@@ -157,7 +159,7 @@ index ce31fa94..de0c2908 100644
          {
              let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
              let left = std::mem::take(&mut args.1);
-@@ -7848,7 +7965,8 @@ impl HostList {
+@@ -7848,7 +7967,8 @@ impl HostList {
      /// list. Smaller buffers replaced mid-list stay alive until
      /// [`HostList::reset`].
      pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
@@ -167,7 +169,7 @@ index ce31fa94..de0c2908 100644
          let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
          if let Some((buffer, cap)) = &*slot
              && *cap >= needed
-@@ -7856,12 +7974,8 @@ impl HostList {
+@@ -7856,12 +7976,8 @@ impl HostList {
              return Some(buffer.clone());
          }
          let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);

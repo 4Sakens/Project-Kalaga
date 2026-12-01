@@ -6,17 +6,17 @@ Three PortWatch repositories were reviewed against Project Kalaga on
 this machine faster, more stable or easier to diagnose, and to leave the
 working runtime alone when it does not.
 
-**Result in one line:** one integration and one opt-in runtime port — a
+**Result in one line:** one integration and one proposed opt-in runtime port — a
 read-only build inspector (`python -m kalaga inspect`) and a clamp-buffer
 pool (`VICTORY_CLAMP_POOL=1`, patch 0152) — and **no change to the default
-runtime**: the port is off by default and was not measured in game (the
-shared slot was held by another chat), so no fps or card-memory result is
-claimed.  The low-end fork's separate 64 KiB card-copy trim remains inert at
+runtime**: the port is off by default; three in-game runs could not separate it
+from scene differences, so no fps or card-memory win is claimed.  The low-end
+fork's separate 64 KiB card-copy trim remains inert at
 this preset's 1 MiB card-copy floor.
 
 | Repository | Commit reviewed | Licence | Size | Verdict |
 |---|---|---|---|---|
-| `caiocpl/victory-low-end` | `738b5f9` (2026-12-01), 1,840 commits | GPL-3.0 | 18 MB, 281 files | **Research, plus one opt-in port.** Tested on an RX 7600 8 GB but a 4C/8T CPU; its wins are CPU-side, its card-copy trim does not apply at our floor, and its clamp-buffer pool does (0152, off by default). |
+| `caiocpl/victory-low-end` | `738b5f9` (2026-12-01), 1,840 commits | GPL-3.0 | 18 MB, 281 files | **Research; one candidate port.** Tested on an RX 7600 8 GB but a 4C/8T CPU; its wins are CPU-side, its card-copy trim does not apply at our floor, and its clamp-buffer pool is proposed as 0152 (off by default, no win measured). |
 | `DexNom/VIctory` | `5683783` (2026-11-30), 554 commits | GPL-3.0 | 12 MB, 210 files | **Research only.** README now marks it outdated; tuned for an RX 7900 XTX 24 GB at 1.1–1.3 fps with ray tracing. Its transferable shader fixes are already covered here; its RT and FSR 4.1.2 paths do not fit RDNA3/8 GB. |
 | `kry-vex-gta/XBOX-Inspector` | `0a3d067` v0.3.0 (2026-11-23), 1 commit | MIT | 30 MB, 65 files | **Integrated as an idea, independently implemented in Python.** `kalaga inspect`: inventory, RPF9 header profile, bounded PE intake, preflight, JSON/Markdown, run-to-run diff. |
 
@@ -73,7 +73,7 @@ reduces the card's memory use.
 
 | Upstream idea | Our state (checked) | Decision |
 |---|---|---|
-| Reuse the lists' clamp buffers instead of making one per list (`VICTORY_CLAMP_POOL`) | **Not covered before:** `SPARE_BATCH` pools 256 KiB *batch* buffers, not the 64 KiB `indirect_args` clamp buffer, which every clamping `HostList` allocates for its life and `reset_recycled` did not return. Patch 0152 adds a pool (up to 64 of the 65,280-byte buffers) and sizes a first buffer for a clamp that fits at 65,280 bytes, under the driver's 256 KiB bucket; a larger first clamp stays on 64 KiB steps. | **Implemented, opt-in (0152), unmeasured in game.** |
+| Reuse the lists' clamp buffers instead of making one per list (`VICTORY_CLAMP_POOL`) | **Not covered before:** `SPARE_BATCH` pools 256 KiB *batch* buffers, not the 64 KiB `indirect_args` clamp buffer, which every clamping `HostList` allocates for its life and `reset_recycled` did not return. Patch 0152 adds a pool (up to 64 of the 65,280-byte buffers) and sizes a first buffer for a clamp that fits at 65,280 bytes, under the driver's 256 KiB bucket; a larger first clamp stays on 64 KiB steps. | **Proposed, opt-in (0152), no win measured.** |
 | Size a small card copy below 64 KiB so the driver's 256 KiB bucket is not used (`VICTORY_CARD_COPY_TRIM`) | Not present. Our `card_limits()` admits a card copy only at ≥ 1 MiB, pinned by the quality preset (`VICTORY_CARD_BUFFERS_MIN_MB=1`, `kalaga/presets.py:246`; the Eight tier's own default is 16 MiB), so no 64 KiB copy ever gets a card side and the trim would change nothing. | **Conditional; not enabled.** See below. |
 | Put *all* small copies on the card (`VICTORY_CARD_BUFFERS_MIN_KB=64`) and trim them | Our switch exists but the preset leaves it at 1 MiB. Lowering it would reallocate the same card-buffer cap (512 MB, up to 768 MB under the live policy) toward thousands of tiny buffers, evicting larger copies; it is not a cap increase, but it is a poor trade on a card already 1.3–2.1 GB over budget. The fork's net −1.5 GB depends on its own allocator and a CPU-bound frame. | **Rejected for now**, unmeasured here. |
 | Hold the title's threads at normal priority (`VICTORY_TITLE_PRIORITY_MAX=0`) | Our runtime never raises the title's threads: only its own helpers are set below/above normal (`release.rs`, `picked.rs`, `pipeline/make.rs`, `queue/behind.rs`). There is nothing to cap. | **Not applicable.** |
@@ -98,7 +98,7 @@ not ours).  A unit test should assert the five sizes upstream tests:
 
 Until then it is a no-op, so it is documented rather than shipped.
 
-### The clamp-buffer pool (ported, opt-in)
+### The clamp-buffer pool (proposed, opt-in)
 
 The clamp buffer is not a card copy and is not subject to the 1 MiB floor.
 `HostList::indirect_scratch` allocates `prev * 2`, at least 64 KiB, rounded to
@@ -123,12 +123,18 @@ Patch 0152 adds `VICTORY_CLAMP_POOL=1`:
 Checks run: `cargo test -p victory-gpu clamp_tests` (2 passed: the 65,280-byte
 boundary and the pooled/grown allocation widths), and with the switch on and
 one test thread, `cargo test -p victory-gpu a_reset_list_lends --
---test-threads=1` (a WARP test where a second list takes the first list's
+--test-threads=1` (a host-device test where a second list takes the first list's
 pooled buffer).  The full series (129 patches, 0001–0152) applies in order on
-`c0d38c34`; `cargo check -p victory-gpu` passes at its tip.  Not run: the
-in-game A/B.  `switchab` held the shared game slot
-from 12:24 to 13:54 on 2026-12-01, and a second instance is not allowed.  The
-exact A/B, for the next free slot, is in "Follow-ups".
+`c0d38c34`; `cargo check -p victory-gpu` passes at its tip.  In game, three
+launches were run after the slot freed (off 170 s, on 170 s, off 230 s, same
+preset and save); the on log confirmed the switch
+(`first_fitting_buffer_bytes=65280`), but the arms loaded different texture
+sets.  At matched 2,688 MB textures the on arm was 6,919 MB in use against
+off's 7,126 MB (−207 MB), while another off run at 2,752 MB textures was
+6,913 MB, so the scene difference is larger than the expected effect.  A
+second on-arm was blocked when `switchab3` took the slot; no win is claimed,
+and the port stays off.  The exact repeat, for a free slot, is in
+"Follow-ups".
 
 ## 2. `DexNom/VIctory`
 
@@ -275,9 +281,16 @@ several cases, already measured on this PC.
 ## Benchmarks
 
 **No preset change was made.**  Patch 0152 is off by default, so the play
-runtime is unchanged, and no before/after fps is claimed.  It was not measured
-in game: the shared slot was held by `switchab` (12:24–13:54) during this
-review, and a second instance is not allowed.  What was run:
+runtime is unchanged, and no before/after fps is claimed.  After the slot
+freed, three launches were run (off 170 s, on 170 s, off 230 s, same preset
+and save); all reached the world and the on log confirmed the switch, but the
+arms loaded different texture sets.  The raw last residency lines were off
+7,330 MB in use with 2,688 MB of textures, on 7,472/2,816, and off
+8,056/3,008.  At matched 2,688 MB textures the on arm was 6,919 MB against
+off's 7,126 MB (−207 MB), but the second off run at 2,752 MB textures was
+6,913 MB; the scene difference is larger than the expected effect.  A second
+on-arm was blocked when `switchab3` took the slot, so **these runs do not
+establish a win** and the port stays off.  What was run:
 
 | Measurement | Result |
 |---|---|
@@ -287,13 +300,13 @@ review, and a second instance is not allowed.  What was run:
 | Preflight | x64 executable, entry in `.text` (0x56a1ec8), 0 missing dependencies after console modules are separated |
 | Issues | 0 errors, 0 warnings |
 | JSON / Markdown | 54 KB / 4 KB |
-| Clamp port, tests | `cargo test -p victory-gpu clamp_tests`: 2 passed; cross-list WARP test with `VICTORY_CLAMP_POOL=1` and one thread |
+| Clamp port, tests | `cargo test -p victory-gpu clamp_tests`: 2 passed; cross-list host-device test with `VICTORY_CLAMP_POOL=1` and one thread |
 | Clamp port, series | 129 patches (0001–0152) apply in order on `c0d38c34`; `cargo check -p victory-gpu` passes at the tip |
-| Clamp port, in game | **not run** (slot held); no memory or fps number is claimed |
+| Clamp port, in game | 3 runs, **inconclusive** (scene differed; matched-texture point favors on by 207 MB, second off run contradicts); no win claimed |
 
 The fork's own fps and memory figures are quoted as upstream claims, not as
-results from this machine.  The game was not launched for this review: the
-runtime port is off by default, and the slot was left to the chat holding it.
+results from this machine.  The game was launched only for the three A/B arms;
+the runtime port is off by default, and no fps is claimed.
 
 ## Enabling and disabling
 
@@ -336,7 +349,7 @@ Experimental runtime features stay off exactly as before; this review did not
 change a preset.  The switches discussed here, if ever tried, are:
 
 ```text
-VICTORY_CLAMP_POOL=1           (implemented in 0152; off; unmeasured in game)
+VICTORY_CLAMP_POOL=1           (proposed in 0152; off; no win measured)
 VICTORY_CARD_COPY_TRIM=0|1     (not implemented here; would need the 64 KiB floor)
 VICTORY_CARD_BUFFERS_MIN_KB    (64 lowers the floor; quality preset pins 1 MiB; Eight tier default 16 MiB)
 VICTORY_FILL_WORKERS           (not present in this tree)
@@ -375,16 +388,16 @@ VICTORY_PARALLEL_PRELUDES      (not present in this tree)
 - A symlink test skips on accounts that cannot create symlinks; the code path
   is shared with Windows reparse points, which are skipped without creating
   anything.
-- Patch 0152 has unit and series checks but no in-game measurement; it stays
-  off by default until the A/B at the boat runs.
+- Patch 0152 has unit and series checks and three in-game runs, but they are
+  confounded by scene differences; it stays off until a matched A/B.
 
 ## Follow-ups
 
-1. Run the clamp-buffer A/B when the shared slot is free: same diag build,
-   `rx7600-rdna-quality`, same boat save, `VICTORY_CLAMP_POOL=0` then `1`,
-   170 s each after a warm-up, and compare the last `residency` line and the
-   `host lists alive` count (no fps claim).  If it does not help, leave the
-   switch off and keep the patch as the documented option.
+1. Repeat the clamp-buffer A/B when the slot is free, with enough runs to
+   interleave and with the save restored each time: same diag build,
+   `rx7600-rdna-quality`, `VICTORY_CLAMP_POOL=0/1/0/1`, and compare card use
+   at matched texture bytes and `host lists alive` (no fps claim).  If it does
+   not separate the arms, drop 0152 rather than carrying an unproven pool.
 2. If the card-copy floor is ever lowered to 64 KiB, port
    `VICTORY_CARD_COPY_TRIM` with it and A/B the card's resident bytes and
    preparing time at the boat.
