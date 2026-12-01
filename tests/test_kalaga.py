@@ -574,6 +574,14 @@ class LaunchTests(TempCase):
         with self.assertRaises(RuntimeError):
             launch.compose(assessment, scan, cfg)
 
+    def test_compose_without_staging_does_not_touch_fidelityfx(self) -> None:
+        from unittest import mock
+        cfg, scan, assessment = self._setup()
+        cfg.launch.extra_env = {"VICTORY_FSR_4K": "quality"}
+        with mock.patch.object(launch.fidelityfx, "stage_next_to") as staging:
+            launch.compose(assessment, scan, cfg, stage=False)
+        staging.assert_not_called()
+
 
 class CliTests(TempCase):
     def _config(self, game: Path) -> Path:
@@ -657,6 +665,67 @@ class CliTests(TempCase):
         # victory, xcl, and mandy's own runtime (runtime.leonida_dir).
         self.assertEqual(len(payload["runtimes"]), len(plan.RUNTIMES))
         self.assertIn("leonida", {r["runtime"] for r in payload["runtimes"]})
+
+    def test_a_malformed_config_is_a_usage_error(self) -> None:
+        path = self.root / "bad.toml"
+        path.write_text("[broken", encoding="utf-8")
+        code, out = self._run(["locate", "--config", str(path)])
+        self.assertEqual(code, cli.EXIT_USAGE)
+        self.assertIn("error:", out)
+
+    def test_locate_json_without_a_game_fails(self) -> None:
+        empty = self.root / "empty"
+        empty.mkdir()
+        path = self.root / "empty.toml"
+        path.write_text(f"[game]\nroot = '{empty}'\n", encoding="utf-8")
+        code, out = self._run(["locate", "--config", str(path), "--json"])
+        self.assertEqual(code, cli.EXIT_INVALID_GAME)
+        self.assertEqual(json.loads(out), [])
+
+    def _dry_run_setup(self):
+        runtime = self.root / "runtime"
+        (runtime / "target" / "release").mkdir(parents=True)
+        (runtime / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+        (runtime / "target" / "release" / "victory.exe").write_bytes(b"MZ")
+        game = make_game(self.root)
+        path = self.root / "dry-run.toml"
+        path.write_text(
+            f"[game]\ndir = '{game}'\n[runtime]\nvictory_dir = '{runtime}'\n"
+            f"logs_dir = '{self.root / 'logs'}'\n",
+            encoding="utf-8",
+        )
+        scan = gamefs.scan(game)
+        cfg = config.Config()
+        cfg.runtime.victory_dir = str(runtime)
+        cfg.logs_dir = self.root / "logs"
+        assessment = plan.assess("victory", make_environment(), scan, cfg)
+        self.assertTrue(assessment.can_run, assessment.blockers)
+        return path, scan, cfg, assessment
+
+    def test_launch_dry_run_stages_nothing(self) -> None:
+        from unittest import mock
+        path, scan, cfg, assessment = self._dry_run_setup()
+        launch_plan = launch.compose(assessment, scan, cfg, stage=False)
+        with mock.patch.object(cli.doctor, "detect", return_value=make_environment()), \
+                mock.patch.object(cli.plan, "assess", return_value=assessment), \
+                mock.patch.object(cli.launch, "compose", return_value=launch_plan) as compose, \
+                mock.patch.object(cli.launch, "stage_dependencies") as staged:
+            code, out = self._run(["launch", "--config", str(path), "--dry-run"])
+        self.assertEqual(code, cli.EXIT_OK, out)
+        staged.assert_not_called()
+        self.assertFalse(compose.call_args.kwargs["stage"])
+
+    def test_prepare_dry_run_stages_nothing(self) -> None:
+        from unittest import mock
+        path, _scan, _cfg, assessment = self._dry_run_setup()
+        with mock.patch.object(cli.doctor, "detect", return_value=make_environment()), \
+                mock.patch.object(cli.plan, "assess", return_value=assessment), \
+                mock.patch.object(cli.launch, "stage_dependencies") as staged:
+            code, out = self._run(
+                ["prepare", "--config", str(path), "--dry-run", "--skip-prompts"]
+            )
+        self.assertEqual(code, cli.EXIT_OK, out)
+        staged.assert_not_called()
 
 
 @unittest.skipUnless(

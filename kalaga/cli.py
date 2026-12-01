@@ -58,6 +58,7 @@ def cmd_locate(args) -> int:
         )
     if args.json:
         print(json.dumps(payload, indent=2))
+        return EXIT_OK if payload else EXIT_INVALID_GAME
     else:
         if not payload:
             print(f"no game found under {cfg.game.root} (set game.dir in kalaga.toml)")
@@ -307,8 +308,8 @@ def cmd_launch(args) -> int:
                 print(f"    fix: {blocker.fix}", file=sys.stderr)
         return EXIT_NOT_READY
 
-    staged = launch.stage_dependencies(assessment, cfg)
-    launch_plan = launch.compose(assessment, scan, cfg)
+    launch_plan = launch.compose(assessment, scan, cfg, stage=not args.dry_run)
+    staged = [] if args.dry_run else launch.stage_dependencies(assessment, cfg)
     print(f"runtime : {launch_plan.runtime}")
     print(f"command : {launch_plan.display()}")
     print(f"log     : {launch_plan.log_path}")
@@ -806,7 +807,8 @@ def cmd_prepare(args) -> int:
     if assessment.executable is None:
         print("victory is not built; run `kalaga build` first", file=sys.stderr)
         return EXIT_NOT_READY
-    launch.stage_dependencies(assessment, cfg)
+    if not args.dry_run:
+        launch.stage_dependencies(assessment, cfg)
     # The same switches as the launch: translations are cached per switch
     # set (VICTORY_PORT_CBV, VICTORY_SHADER_LOOP_LIMIT, ...), so warming
     # with other switches would fill a cache the run never reads.
@@ -1328,3 +1330,6 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_NOT_READY
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE

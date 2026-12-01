@@ -235,7 +235,13 @@ def leonida_env(cfg: Config, preset: presets.Preset | None) -> tuple[dict[str, s
     return env, notes
 
 
-def compose(assessment: Assessment, scan: gamefs.GameScan, cfg: Config) -> LaunchPlan:
+def compose(
+    assessment: Assessment,
+    scan: gamefs.GameScan,
+    cfg: Config,
+    *,
+    stage: bool = True,
+) -> LaunchPlan:
     if assessment.executable is None:
         raise RuntimeError(
             f"{assessment.runtime} is not built; run `kalaga build` first"
@@ -276,7 +282,8 @@ def compose(assessment: Assessment, scan: gamefs.GameScan, cfg: Config) -> Launc
             cwd = str(Path(cfg.runtime.victory_dir))
         argv += cfg.launch.extra_args
         env.update(cfg.launch.extra_env)  # still the last word, over VICTORY_LOG too
-        notes.extend(stage_fidelityfx(assessment, env))
+        if stage:
+            notes.extend(stage_fidelityfx(assessment, env))
     elif assessment.runtime == "leonida":
         env, notes = leonida_env(cfg, preset)
         console = cfg.launch.console or (preset.console if preset else "") or "series-x"
