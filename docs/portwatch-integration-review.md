@@ -1,0 +1,335 @@
+# PortWatch integration review
+
+Three PortWatch repositories were reviewed against Project Kalaga on
+2026-12-01, on this PC (Ryzen 5 5600X, 32 GiB, Radeon RX 7600 8 GB, Windows
+11).  The goal was not to collect projects: it was to find anything that makes
+this machine faster, more stable or easier to diagnose, and to leave the
+working runtime alone when it does not.
+
+**Result in one line:** one integration — a read-only build inspector
+(`python -m kalaga inspect`) — and no runtime change, because every performance
+idea that applies to our configuration is already implemented here, and the
+one memory idea that is not (the low-end fork's 64 KiB card-copy trim) is
+inert at this preset's 1 MiB card-copy floor.  No fps is claimed anywhere in
+this document.
+
+| Repository | Commit reviewed | Licence | Size | Verdict |
+|---|---|---|---|---|
+| `caiocpl/victory-low-end` | `738b5f9` (2026-12-01), 1,840 commits | GPL-3.0 | 18 MB, 281 files | **Research only.** Tested on an RX 7600 8 GB, but on a 4C/8T CPU; its wins are CPU-side and its card-memory fix does not apply at our floor. Two conditional ports recorded. |
+| `DexNom/VIctory` | `5683783` (2026-11-30), 554 commits | GPL-3.0 | 12 MB, 210 files | **Research only.** README now marks it outdated; tuned for an RX 7900 XTX 24 GB at 1.1–1.3 fps with ray tracing. Its transferable shader fixes are already covered here; its RT and FSR 4.1.2 paths do not fit RDNA3/8 GB. |
+| `kry-vex-gta/XBOX-Inspector` | `0a3d067` v0.3.0 (2026-11-23), 1 commit | MIT | 30 MB, 65 files | **Integrated as an idea, independently implemented in Python.** `kalaga inspect`: inventory, RPF9 header profile, bounded PE intake, preflight, JSON/Markdown, run-to-run diff. |
+
+The clones live outside the Kalaga source tree, in `D:\portwatch\`:
+
+```text
+D:\portwatch\caiocpl-victory-low-end
+D:\portwatch\DexNom-VIctory
+D:\portwatch\kry-vex-gta-XBOX-Inspector
+```
+
+## How the review was done
+
+- Each repository was cloned in full, and its README, licence, docs, tests and
+  the source of the features named below were read at the commit in the table.
+- Claims were treated as leads.  Nothing here repeats a fork's fps figure as if
+  this machine had measured it.
+- The inspector's Rust was built and tested on this PC:
+  `cargo test -p xbs-ranges` passed 30 tests and `cargo test -p xbs-core
+  -p xbs-report` passed 1, with the installed 1.98.1 GNU toolchain standing in
+  for the pinned 1.100.0 (the repository's `rust-toolchain.toml` names 1.100.0,
+  which is not installed here).  Both crates are the parsing core; the GUI
+  (`xbs-app`, `eframe`/`rfd`) was not built.
+- The two runtimes were not built or run as-is: both need their own game copy,
+  a FidelityFX provider or a different base, and building a second full runtime
+  would not answer "does this help the RX 7600 here".  Their code was checked
+  against ours at the exact functions named below.
+- The port was then validated against the real, authorised dump
+  (`D:\GTA 6\GTA6.Xbox.v1.0.2.1-CYBERLEEK`, 109 files, 208.6 GiB), read-only.
+
+## 1. `caiocpl/victory-low-end`
+
+A fork of VI-BR-PORT (itself a VIctory derivative) aimed at weak PCs: an
+i7-4790 (4C/8T), an **RX 7600 8 GB**, 32 GB of RAM, Windows 10 22H2, 1280×720
+upscaled to 1080p.  Its README is unusually honest: one run per row, changing
+routes, settings not identical across arms, "playable-ish, not smooth".  It is
+GPL-3.0 and contains no game files.
+
+It takes time off the CPU's threads (list translation, locks, per-frame buffer
+creation, audio decode), adds PC FidelityFX upscaling/frame generation, and
+reduces the card's memory use.
+
+### Its measured claims (self-reported, not reproduced here)
+
+| Claim | Scene / evidence |
+|---|---|
+| 97 → 91–95 ms at 3,000 draws; 150 → 131–136 ms at 9,000 | one changing route; "after" settings not all identical |
+| ~9 rendered fps in the middle; 17–19 shown with frame generation | same route, frame generation on |
+| ~1.5 GB less card memory; 22-minute session peaked at 6.8 of a 7.25 GB budget (8.2–8.5 before) | 64 KiB buffers taking 256 KiB of the card; thousands of them; lists' buffers reused |
+| 5–15 s freezes gone in three sessions (17/17/22 min) with `VICTORY_TITLE_PRIORITY_MAX=0` | title's highest-priority threads held at normal |
+| No freezes claim; card still stopped responding twice in ~2 h | driver reset, one page fault unmatched; `VICTORY_BURY_LAG=64` is "a precaution, not a proven fix" |
+
+### Idea-by-idea against our runtime
+
+| Upstream idea | Our state (checked) | Decision |
+|---|---|---|
+| Reuse the lists' clamp buffers instead of making one per list (`VICTORY_CLAMP_POOL`) | Already pooled: `host.rs` keeps `SPARE_BATCH` (up to 64) and returns them from `HostList::reset`; `batch_place` takes a spare first. Same mechanism, different name. | **Covered, no port.** |
+| Size a small card copy below 64 KiB so the driver's 256 KiB bucket is not used (`VICTORY_CARD_COPY_TRIM`) | Not present. But our `card_limits()` admits a card copy only at ≥ 1 MiB on this tier (`card_buffers_min_kb=1024` in the run logs checked), so no 64 KiB copy ever gets a card side and the trim would change nothing. | **Conditional; not enabled.** See below. |
+| Put *all* small copies on the card (`VICTORY_CARD_BUFFERS_MIN_KB=64`) and trim them | Our switch exists but the preset leaves it at 1 MiB. Lowering it would add card memory for thousands of tiny buffers on a card already 1.3–2.1 GB over its budget; the fork's net −1.5 GB is with its own allocator and on a CPU-bound frame. | **Rejected for now**, unmeasured here. |
+| Hold the title's threads at normal priority (`VICTORY_TITLE_PRIORITY_MAX=0`) | Our runtime never raises the title's threads: only its own helpers are set below/above normal (`release.rs`, `picked.rs`, `pipeline/make.rs`, `queue/behind.rs`). There is nothing to cap. | **Not applicable.** |
+| Delay dropping objects by 64 submissions (`VICTORY_BURY_LAG=64`) | Already the default (`host.rs::bury_lag`, 64; 16 on a RAM-limited host). | **Covered.** |
+| PC FSR upscaling and FSR 3.1 frame generation | Present: `VICTORY_FSR_4K`, and `VICTORY_FRAMEGEN` (rdna 0144). Frame generation was measured here and aborts before its first upscale; off by default. | **Covered**, different provider path. |
+| Audio decode ahead of the mixer (XMA), Opus on its own thread | Our audio is the HLE's own `xapu.dll` implementation (`victory-hle/src/modules/apu.rs`), not this fork's; no audio stall has been measured on this PC. | **Not portable**, no evidence of a problem here. |
+| A view table that grew ~800 MB in 17 minutes (views differing only in unused bytes) | That table is this fork's view bookkeeping. Our descriptor path is block-based and on by default (`VICTORY_VIEW_BYTES`); the churn campaign (rdna 0147) found 0 remaps already in place and no such growth. | **Not applicable.** |
+| Read a declared range whole once per N submissions (`VICTORY_CARD_COMPARE_EVERY`) | Ours hashes 64 KiB pieces on the card (`card_hash_bytes`/`card_hashed`), a different mechanism. The read-back cost here was measured at 27–28 ms/frame → 2 ms with the pool, with no frame gain (rdna 0147). | **No port**, mechanism already cheaper. |
+| Clamp indirect records in runs | Ours: rdna 0129, measured +11–12 % at matched draw counts, on in the quality preset. | **Covered, and already taken.** |
+
+### The one conditional port
+
+If the card-copy floor is ever lowered to 64 KiB, port the trim **with** that
+change, not after it.  Our allocation site is
+`shadow.rs::card_for(size)`, called with
+`size = len.next_multiple_of(1 << 16)`; upstream's `card_bytes(len, size)`
+returns `size.min(65_280)` when `len <= 65_280`, which keeps a copy in the
+driver's 64 KiB bucket instead of the 256 KiB one.  The saving is 192 KiB of
+committed card memory per such copy on an RX 7600 (upstream's own measurement,
+not ours).  A unit test should assert the five sizes upstream tests:
+`1040, 65_280, 65_281, 65_536, 65_537 → 65_280, 65_280, 65_536, 65_536, 131_072`.
+
+Until then it is a no-op, so it is documented rather than shipped.
+
+## 2. `DexNom/VIctory`
+
+A community fork of Marvisak's VIctory, AMD-first, now labelled **OUTDATED** in
+its own README.  Its tested system is an RX 7900 XTX (24 GB), Core Ultra 9
+285K, 64 GB, Windows 11, Series X, ray tracing on, 2560×1440 render → FSR 4.1.2
+Quality → 3840×2160.  GPL-3.0-or-later; the BCPack format tables are supplied
+separately and are not in the repository.
+
+Its own City result is the honest ceiling: warm samples **1.1–1.3 fps** with
+zero dropped draws, some materials still black.  That is a 24 GB card.
+
+### Idea-by-idea
+
+| Upstream idea | Our state | Decision |
+|---|---|---|
+| Ray-traced lighting/BVH on the GPU | Our builder is off by design; the fork's own 24 GB card reaches ~1 fps; our 8 GB card is already 1.3–2.1 GB over budget and 4–5 fps in 4K quality. The BVH test here crashed the title. | **Rejected for the RX 7600.** Research only. |
+| FSR 4.1.2 Quality (ML upscaler) | Our RTX/RDNA3 path uses the analytical FSR 3.1 provider (`kalaga/fidelityfx.py`); the ML 4.x generator asks for an RX 9000. | **Rejected**, hardware requirement. |
+| 2×2 neighbour reads preserve values at triangle edges (32 → 0 wrong pixels in their two tests) | Same defect class as our helper-lane work: rdna 0138 `VICTORY_HELPER_LANES` plus the triangle-edge test, which on this RX 7600 went from **8 of 136** wrong pixels to **0** and 18 → 0 on WARP. | **Already covered and tested.** |
+| Cube-map sampling selects the right mip for explicit gradients; honours the shader's min mip | Not verified against our emitter; no patch exported. Could be a picture fix, but there is no capture showing the defect here. | **Lead only** for the shader chat; not ported blind. |
+| Streamed textures upload with only middle pages resident; merged memory notifications | Partly covered: rdna 0135 (`VICTORY_TEXTURE_FIT`, `REPACK`, `SMALL_WHEN_FULL`) and 0148's live-budget admission. Their sparse path is not a drop-in for our block allocator. | **No port**, overlapping work already measured. |
+| GPU readback identifies changed pages and combines adjacent ranges | Ours: rdna 0147's read-back pool (98.7 % hits, 27–28 ms → 2 ms) and 0151 `VICTORY_COPY_SCOPED`; no frame gain measured. | **Covered.** |
+| CPU upload fills on 4 workers (`VICTORY_FILL_WORKERS`) and parallel prelude recording (`VICTORY_PARALLEL_PRELUDES`) | No counterpart enabled here. Our preparing is 14–31 ms in the measured 4K arms and the card is 89–98 % busy, so no fps is expected; it would need a CPU-bound scene to show one. | **Not ported**, unproven. |
+| Descriptor slots: contiguous search, admit already-resident textures under pressure | Our allocator is block/size-class based; 0135 and 0148 cover the pressure cases measured here. | **No port.** |
+| `--sparse-textures`, `--no-upload-ahead`, `--capture-readbacks` flags | Our equivalents are the window shape (`VICTORY_WINDOW_KB/TAILS`), the texture budget, and diagnostics switches already in the presets. | **Covered.** |
+
+## 3. `kry-vex-gta/XBOX-Inspector`
+
+A Rust desktop/CLI tool (v0.3.0, MIT, one commit) for inventorying an Xbox
+Series X|S build, checking its open ranges and doing a launch preflight.  It
+never modifies the source folder and writes reports to a separate `work\`
+directory.  It is the successor to SimuXBOX 0.1.0 (MIT), whose format
+observations and snapshot-bound indexes it reuses; the Rust is independent.
+
+It is a real tool, not a mock-up: versioned report schema
+(`xbox-inspector-report/1`), a 300-check register, SHA-256 sums, a selftest
+that builds its own streams, integration tests for range indexes (including
+Cyrillic and spaces in paths), and a bounded ZLIB verifier (64 MiB per block,
+2 GiB per session, Adler-32 and end-of-stream checks).  Its `xbs-ranges` crate
+builds and passes 30 tests here; `xbs-core` builds and passes 1.
+
+### What was integrated, and how
+
+The *method* was integrated as a new Kalaga command,
+`python -m kalaga inspect`, written from scratch in Python for our glue layer.
+No Rust source was copied.  The module's docstring and this document credit
+the upstream project.
+
+| XBOX-Inspector | `kalaga/buildinfo.py` |
+|---|---|
+| Recursive inventory; symlinks/reparse points never followed, recorded as skipped | `inventory()` + `_is_link()`; `SKIPPED_LINK` entries |
+| Prefix classification (RPF9, RDS5/ETPF, PE, XVD, regf, mrm_pri2, PNG, XML, Bink, empty) | `classify_prefix()` and `quick_pe_kind()`; same observable prefixes |
+| RPF9 64-byte profile: words at 0x04/0x08/0x0c/0x18/0x1c, variant at 0x2c, header SHA-256, candidate catalog `[64, word_04)`, status `ENCRYPTED_OR_UNRESOLVED` | `read_rpf9()`; same fields and the same refusal to claim encryption |
+| Bounded PE intake: machine, DLL flag, entry in executable code, sections, imports | `parse_pe()`; PE32 and PE32+, ≤ 1024-byte optional header, ≤ 96 sections, import names capped |
+| Preflight: declared executable, static PE, missing dependencies, blockers, "launch ready" only as a static statement | `preflight()`; **changed**: console-only imports (`xmem.dll`, `d3d12_xs.dll`, `GameInput.dll`, `chad.dll`, `xg_xs.dll`, `XCRDAPI.dll`, `xapu.dll`, `AcpHal.dll`, `xgameruntime.dll`) are reported separately because VIctory-RDNA's HLE supplies them |
+| Versioned JSON report; Markdown export | `kalaga-build-inspection/1`, `--out`/`--md` |
+| Range indexes and their verification | Not ported; `--diff PREVIOUS.json` answers the practical question "did this extraction lose or shrink anything?" |
+| Report folder separate from the source | `write_report()` refuses a path inside the inspected root |
+| Deep RDS5 block expansion, Bink index, GUI, MCP server, fonts, snapshot-bound indexes | Not ported; see "Rejected" below |
+
+The upstream preflight would have blocked on this PC's real dump, because it
+does not know the console modules: it lists `xmem.dll`, `d3d12_xs.dll`,
+`GameInput.dll`, `chad.dll`, `xg_xs.dll`, `XCRDAPI.dll`, `xapu.dll` and
+`AcpHal.dll` as missing.  Our port checks the module names VIctory-RDNA's
+`victory-hle` registers (`crates/victory-hle/src/lib.rs` and the `dlls:` tables
+in `modules/*.rs`, checked 2026-12-01) and reports them as supplied by the
+layer.
+
+### What it reports on the real build
+
+```text
+build      : D:\GTA 6\GTA6.Xbox.v1.0.2.1-CYBERLEEK
+identity   : Grand Theft Auto VI (id=7952987A version=1.0.2.1)
+files      : 109  (208.6 GiB)
+types      : PE DLL 16, PE executable 1, PE without an executable entry 1,
+             PNG image 5, PRI resources 1, RDS5 texture store 57,
+             Registry hive 1, RPF9 container 22, Unknown 1, XML text 3,
+             XVD disk image 1
+preflight  : game_scarlett_master.exe found; x64 executable,
+             entry 0x56a1ec8 in executable code; ready (static only)
+issues     : 0 error(s), 0 warning(s)
+```
+
+- 22 RPF9 headers, each with its candidate catalog region (for example
+  `levels.rpf` `0x40..0x1b070`) and header SHA-256; 0 bad headers.
+- 64 imports on the executable; the 8 console modules above are separated.
+- 57 RDS5 texture stores (62.2 GB) identified by signature only.
+- `Catalog000.bin` (815,104 bytes) is classified as a PE without an executable
+  entry, which is what it is.
+- Wall time: **0.34 s** for 109 files / 208.6 GiB, because only 64-byte
+  prefixes and header ranges are read.  The JSON is 54 KB, the Markdown 4 KB.
+
+## What Kalaga already covered before this review
+
+| Area | Where |
+|---|---|
+| Live DXGI budget sizing textures, targets and card-buffer copies (8 GB tier) | rdna 0148, `docs/performance.md` "The card's live budget" |
+| Texture allocation: size classes, best fit, drain, small mips when full | rdna 0135, "Texture memory: the 1,556 MB with no texel" |
+| Residency priority for render targets | rdna 0141 (off in the preset: no frame here) |
+| Indirect clamp merging | rdna 0129, "The 4,725 indirect executions" |
+| Read-back and upload pools, remap skip measurement | rdna 0147 |
+| Helper-lane / triangle-edge correctness | rdna 0138, 0139 |
+| Copy scoping and direct aliases from the Leonida comparison | rdna 0150, 0151 |
+| Fixable benchmark (fixed frame window, input replay, spread and verdict) | rdna 0140, `scripts/bench.py` |
+| FSR 4K and FSR 3.1 frame generation | `VICTORY_FSR_4K`, rdna 0144 |
+| Save copies, game-slot queue, slot dashboard | `scripts/gameslot.py`, `kalaga/gameslot.py`, `scripts/slotboard.py` |
+
+This is why the low-end fork's headline items are not new here: most of them
+are the same ideas under different switch names, already ported and, in
+several cases, already measured on this PC.
+
+## RX 7600 8 GB compatibility assessment
+
+| Feature | Fits the RX 7600? | Why |
+|---|---|---|
+| Low-end clamp pooling | Yes, already here | Same allocator pattern |
+| Low-end 64 KiB copy trim | Only with a 64 KiB card-copy floor | Inert at our 1 MiB floor; lowering the floor costs card memory |
+| Low-end title-priority cap | Nothing to cap here | Our runtime does not raise title threads |
+| Low-end CPU-side work (thin lists, XMA ahead) | Not applicable | Their frame was CPU-bound on 4C/8T; ours is GPU-bound on 6C/12T |
+| DexNom RT/BVH | No | ~1 fps on a 24 GB card; our builder is off and already crashes the title |
+| DexNom FSR 4.1.2 | No | ML generator requires RX 9000 |
+| DexNom quad/helper-lane fixes | Yes, already here | 0138 + triangle-edge test |
+| DexNom upload fills / parallel preludes | Not shown | Needs a CPU-bound scene; unmeasured |
+| XBOX-Inspector inventory/preflight | Yes | GPU-agnostic; 0.34 s on the real dump |
+
+## Licensing
+
+- **Kalaga tooling:** GPL-2.0-or-later.
+- **XBOX-Inspector:** MIT.  Its method was reimplemented independently in
+  Python; the attribution is in `kalaga/buildinfo.py`'s docstring and in this
+  file.  MIT permits more than that, but no Rust code was copied, so there is
+  nothing new to relicense.
+- **`victory-low-end` and `DexNom/VIctory`:** GPL-3.0(-or-later).  No code was
+  copied.  Their measurements and switch names are cited as research.  If code
+  were ever merged, the combined runtime would need a GPL-3.0-compatible
+  distribution decision; Kalaga's GPL-2.0-or-later can be upgraded for that,
+  but the runtime's own GPL-3.0 already governs that tree.  This review does
+  not make that decision.
+- No game files, executable dumps, keys or saves are in the repository; the
+  inspector reads the user's dump and writes reports outside it.
+
+## Benchmarks
+
+**No runtime or preset change was made**, so there is no before/after fps to
+report, and none is invented.  The measured cost of the new tool on this PC:
+
+| Measurement | Result |
+|---|---|
+| `kalaga inspect` on the real dump (109 files, 208.6 GiB) | 0.34 s wall, 0.02 s user |
+| Files classified | 109; 22 RPF9, 16 PE DLL, 1 PE executable, 57 RDS5, 5 PNG, 3 XML, 1 PRI, 1 regf, 1 XVD, 1 unknown, 1 PE without entry |
+| RPF9 headers read and hashed | 22; 0 bad |
+| Preflight | x64 executable, entry in `.text` (0x56a1ec8), 0 missing dependencies after console modules are separated |
+| Issues | 0 errors, 0 warnings |
+| JSON / Markdown | 54 KB / 4 KB |
+
+The fork's own fps and memory figures are quoted as upstream claims, not as
+results from this machine.  The game was not launched for this review: no
+runtime code changed, and the game slot was left free for the chats that are
+measuring the runtime.
+
+## Enabling and disabling
+
+The inspector has no effect on the runtime and needs no switch:
+
+```powershell
+python -m kalaga inspect                          # summary of the configured dump
+python -m kalaga inspect --dir "D:\GTA 6\GTA6.Xbox.v1.0.2.1-CYBERLEEK" `
+    --out logs\build-inspection.json --md logs\build-inspection.md
+python -m kalaga inspect --diff logs\build-inspection.json   # after a re-extract
+python -m kalaga inspect --hash-all               # explicit, slow: hashes every byte
+```
+
+The report is refused inside the inspected folder.  Exit code 0 means no error
+finding, 2 means the build has a blocking finding, 1 means the report path or
+the previous report was unusable.
+
+To revert the integration, delete `kalaga/buildinfo.py` and
+`tests/test_buildinfo.py`, drop the `buildinfo` import, `cmd_inspect` and the
+`inspect` subparser from `kalaga/cli.py`, and remove the README/doc entries.
+Nothing else imports it, and no runtime or preset refers to it.
+
+Experimental runtime features stay off exactly as before; this review did not
+change a preset.  The switches discussed here, if ever tried, are:
+
+```text
+VICTORY_CARD_COPY_TRIM=0|1     (not implemented here; would need the 64 KiB floor)
+VICTORY_CARD_BUFFERS_MIN_KB    (64 lowers the floor; default/tier is 1024 here)
+VICTORY_FILL_WORKERS           (not present in this tree)
+VICTORY_PARALLEL_PRELUDES      (not present in this tree)
+```
+
+## Rejected, and why
+
+| Item | Reason |
+|---|---|
+| Replacing VIctory-RDNA with `victory-low-end` | Different base (VI-BR-PORT), CPU-bound target, and its 8 GB tuning is for a 4C/8T CPU; replacing a measured runtime with an unmeasured fork violates the handoff rules. |
+| `VICTORY_CARD_BUFFERS_MIN_KB=64` without the trim | Adds card memory for thousands of tiny copies on a card already over budget. |
+| DexNom's RT path | 1.1–1.3 fps on 24 GB; our card is smaller and already at 4–5 fps in 4K quality. |
+| DexNom's FSR 4.1.2 | RX 9000 requirement. |
+| RDS5/ETPF deep block expansion in our inspector | It would make Kalaga parse game archives, which `docs/architecture.md` explicitly forbids ("never parses an archive beyond its four-byte header").  Signature-level identification is kept. |
+| Bink KB2j/KB2n index verification | Needs per-file frame tables and a video decoder context; no failure mode here has pointed at it. |
+| XBOX-Inspector's GUI, MCP server, fonts, snapshot-bound indexes | Kalaga is a CLI glue layer, stdlib only; the indexes are bound to another tool's snapshots and cannot be reused safely. |
+| Copying the inspector's Rust | Every useful part is a few hundred lines of header parsing; a Python port avoids a second toolchain and fits the existing CLI. |
+
+## Known limitations
+
+- RPF9 catalogs are **not** parsed; only the 64-byte header and a candidate
+  region are reported.  No encryption is claimed from entropy or byte
+  patterns, matching both upstream's and our own rule.
+- RDS5/ETPF stores are identified by signature only; their tables and blocks
+  are not decoded.
+- The preflight is static.  "Ready" means the declared executable exists, is
+  x64, has an entry point in executable code, and its non-system,
+  non-console imports are present.  It does not prove a launch.
+- The console-module list is tied to VIctory-RDNA's HLE as of 2026-12-01.  If
+  a future runtime drops one, the inspector will keep calling it supplied; the
+  list is one constant (`CONSOLE_DLLS`) and should be reviewed with the HLE.
+- `--hash-all` reads every byte (208.6 GiB here) and is deliberately opt-in.
+- Diff keys are lower-cased paths (Windows is case-insensitive); a rename that
+  only changes case appears as a reclassification or a pair of add/remove.
+- A symlink test skips on accounts that cannot create symlinks; the code path
+  is shared with Windows reparse points, which are skipped without creating
+  anything.
+- No fps or memory measurement of any runtime change is claimed, because none
+  was made.
+
+## Follow-ups
+
+1. If the card-copy floor is ever lowered to 64 KiB, port
+   `VICTORY_CARD_COPY_TRIM` with it and A/B the card's resident bytes and
+   preparing time at the boat.
+2. Ask the shader chat to check DexNom's cube-map explicit-gradient mip fix
+   against our emitter; a capture showing the defect would justify a patch.
+3. If a CPU-bound scene is ever measured, try `VICTORY_FILL_WORKERS` and
+   parallel preludes there, not on the boat.
+4. Keep `D:\portwatch` out of the repository; re-clone by commit if a
+   follow-up needs the sources.

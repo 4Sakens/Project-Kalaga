@@ -29,16 +29,16 @@ with the rest.
 | Research | Xbox2Windows (`xbox2windows/`) | static-recompilation fixtures and tooling |
 | **Glue** | `kalaga/` here | discovery, validation, readiness, build, staging, launch, diagnostics |
 
-The glue layer deliberately contains no game logic. It never parses an archive
-beyond its four-byte header, never writes into the dump, and never decides what
-a runtime should render.
+The glue layer deliberately contains no game logic. It never parses an archive's
+catalog (the optional inspector reads at most its 64-byte header), never writes
+into the dump, and never decides what a runtime should render.
 
 ## Pipeline stages
 
 1. **Command-line entry point**: `python -m kalaga <command>`; global config discovery (`--config`, `KALAGA_CONFIG`, `kalaga.toml`, defaults).
 2. **Config**: `kalaga/config.py` resolves `game.dir` and how each runtime is expected to be laid out.
 3. **Locate**: `gamefs.find_games()` walks the configured root, reading `MicrosoftGame.Config` to identify candidates.
-4. **Validate**: `gamefs.scan()` reads `TitleId`, `Version`, publisher, executable names, counts files and rejects non-RPF9 archives; `gamefs.verify_manifest()` compares names and sizes against the release `.torrent`. Two exit-code paths are distinguished: I/O problems versus a genuinely unsupported dump.
+4. **Validate**: `gamefs.scan()` reads `TitleId`, `Version`, publisher, executable names, counts files and rejects non-RPF9 archives; `gamefs.verify_manifest()` compares names and sizes against the release `.torrent`. Two exit-code paths are distinguished: I/O problems versus a genuinely unsupported dump. An optional `kalaga inspect` goes further without leaving the boundary: a 64-byte RPF9 header profile, bounded PE headers and a static preflight, all read-only and with no archive catalog parsed.
 5. **Doctor**: `doctor.detect()` resolves what the machine can do (GPU, driver, RAM, disk free, Rust toolchain, MSVC linker, DXC, .NET). PATH is not trusted, and toolchain discovery also looks in `%USERPROFILE%\.cargo\bin`.
 6. **Plan**: `plan.assess()` turns the previous two stages into a list of blockers, each with a concrete fix. It is deterministic and fully unit-tested; this is what makes a failed launch explicable instead of mysterious.
 7. **Build**: `kalaga build` runs `cargo build` with the configured target. On machines without Visual Studio the `x86_64-pc-windows-gnu`/`gnullvm` triple is the usable path; the runtime's own `rust-toolchain.toml` still pins its supported toolchain, so the whole thing is reproducible.

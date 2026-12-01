@@ -9,7 +9,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import candidates, config, doctor, gamefs, gameslot, launch, plan, presets, session, tune, upstream, util
+from . import buildinfo, candidates, config, doctor, gamefs, gameslot, launch, plan, presets, session, tune, upstream, util
 
 EXIT_OK = 0
 EXIT_INVALID_GAME = 2
@@ -1113,6 +1113,87 @@ def cmd_report(args) -> int:
     return EXIT_OK if scan.ok else EXIT_INVALID_GAME
 
 
+def _inspect_summary(report: buildinfo.BuildReport) -> str:
+    lines = [
+        f"build      : {report.root}",
+        f"identity   : {report.identity.name or 'unknown'} "
+        f"(id={report.identity.title_id or '-'} version={report.identity.version or '-'})",
+        f"files      : {report.file_count}  ({buildinfo.human_bytes(report.logical_bytes)})",
+    ]
+    kinds = ", ".join(
+        f"{buildinfo.KIND_LABELS.get(kind, kind)} {totals['files']}"
+        for kind, totals in report.by_kind().items()
+    )
+    if kinds:
+        lines.append(f"types      : {kinds}")
+    pe = report.preflight.pe
+    if report.preflight.executable_found:
+        shape = "not parsed"
+        if pe:
+            where = "in" if pe.entry_in_executable_section else "outside"
+            shape = (
+                f"{pe.machine_name} {'DLL' if pe.is_dll else 'executable'}, "
+                f"entry 0x{pe.entry_rva:x} {where} executable code"
+            )
+        verdict = "ready (static only)" if report.preflight.launch_ready else "blocked"
+        lines.append(f"preflight  : {report.preflight.executable_path} found; {shape}; {verdict}")
+    else:
+        declared = report.preflight.declared_executable or "no executable declared"
+        lines.append(f"preflight  : {declared} not found")
+    errors = sum(1 for issue in report.issues if issue.severity == "error")
+    lines.append(f"issues     : {errors} error(s), {len(report.issues) - errors} warning(s)")
+    return "\n".join(lines)
+
+
+def _inspect_diff_text(diff: dict) -> str:
+    lines = [
+        f"diff       : +{len(diff['added'])} added, -{len(diff['removed'])} removed, "
+        f"{len(diff['grown'])} grew, {len(diff['shrunk'])} shrank, "
+        f"{len(diff['reclassified'])} reclassified; "
+        f"looks incomplete: {'yes' if diff['looks_incomplete'] else 'no'}",
+    ]
+    for name in diff["removed"]:
+        lines.append(f"  - gone: {name}")
+    for item in diff["shrunk"][:10]:
+        lines.append(f"  - smaller: {item['source_path']} {item['before']} -> {item['after']} bytes")
+    return "\n".join(lines)
+
+
+def cmd_inspect(args) -> int:
+    directory = Path(args.dir) if args.dir else _ensure_game_dir(_cfg(args))
+    if not directory or not Path(directory).is_dir():
+        print("error: no build folder; pass --dir or configure game.dir", file=sys.stderr)
+        return EXIT_INVALID_GAME
+    try:
+        report = buildinfo.inspect(directory, hash_all=args.hash_all)
+    except buildinfo.InspectError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_INVALID_GAME
+    diff = None
+    if args.diff:
+        try:
+            previous = json.loads(Path(args.diff).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"error: cannot read the previous report: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        diff = buildinfo.diff_reports(previous, report.to_dict())
+    try:
+        if args.out:
+            print(f"report written to {buildinfo.write_report(report, args.out)}")
+        if args.md:
+            print(f"report written to {buildinfo.write_report(report, args.md, markdown=True)}")
+    except buildinfo.InspectError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    elif not args.quiet:
+        print(_inspect_summary(report))
+        if diff is not None:
+            print(_inspect_diff_text(diff))
+    return EXIT_OK if report.ok else EXIT_INVALID_GAME
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", help="path to kalaga.toml")
@@ -1243,6 +1324,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", help="output path")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("inspect", parents=[common], help="inventory a build and validate its structure")
+    p.add_argument("--dir", help="folder to inspect (default: the configured dump)")
+    p.add_argument("--out", help="write the JSON report here (outside the dump)")
+    p.add_argument("--md", help="write a Markdown report here (outside the dump)")
+    p.add_argument("--diff", help="compare with an earlier JSON report")
+    p.add_argument("--hash-all", action="store_true", help="SHA-256 every file (slow on a large dump)")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(func=cmd_inspect)
     return parser
 
 

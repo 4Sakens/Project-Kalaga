@@ -123,6 +123,8 @@ presents exactly as before. Details, switches and what the game runs showed:
 copy kalaga.example.toml kalaga.toml     # set your paths
 python -m kalaga doctor                    # hardware + toolchain
 python -m kalaga validate                  # dump identity, archives, manifest
+python -m kalaga inspect --out logs\build-inspection.json --md logs\build-inspection.md
+                                           # inventory, RPF9 headers, PE preflight, diff
 python -m kalaga plan                      # what can run, and what blocks it
 python -m kalaga build                     # builds the selected runtime
 python -m kalaga home --runtime-dir D:\VIctory-RDNA   # everything below, in order, for a first evening
@@ -163,7 +165,9 @@ code, [docs/architecture.md](docs/architecture.md) for how the layers fit, and
 [docs/shadow-mask-test.md](docs/shadow-mask-test.md) for the five-program
 light-path test, [docs/light-passes.md](docs/light-passes.md) for the pass map
 and repository updates, [docs/upstream-review.md](docs/upstream-review.md)
-for the upstream/PR review, [docs/pc-test.md](docs/pc-test.md) for PC controls
+for the upstream/PR review, [docs/portwatch-integration-review.md](docs/portwatch-integration-review.md)
+for the three PortWatch repositories reviewed and what was taken from them,
+[docs/pc-test.md](docs/pc-test.md) for PC controls
 (mouse-look, Esc), the loading-video fix and the frame-rate switches, and
 [docs/graphics-plan.md](docs/graphics-plan.md) for the plan to fix the
 lighting and graphics, and [docs/related-work.md](docs/related-work.md) for
@@ -174,7 +178,7 @@ what the other projects and forks have working.
 ```text
 ZZ-box/                       (github.com/4Sakens/Project-Kalaga)
 ├── kalaga/                   integration toolkit (Python, stdlib only)
-├── tests/                    33 unit tests; KALAGA_REAL_GAME adds the real-dump check
+├── tests/                    237 unit tests; KALAGA_REAL_GAME adds the real-dump check
 ├── docs/
 │   ├── launcher.md           commands, configuration, troubleshooting
 │   ├── architecture.md       how the pipeline composes the runtimes
@@ -186,6 +190,7 @@ ZZ-box/                       (github.com/4Sakens/Project-Kalaga)
 │   ├── shadow-mask-test.md   five light-path programs; exact-mask + cell result
 │   ├── light-passes.md       light-pass map and 2026-11-24 repository check
 │   ├── upstream-review.md    forks, PRs/issues, trial integration, licences
+│   ├── portwatch-integration-review.md  three PortWatch repositories, what was taken/rejected
 │   ├── pc-test.md            mouse-look, Esc, loading-video fix, fps switches
 │   ├── graphics-plan.md      ordered plan for the black shadows and graphics
 │   ├── related-work.md       survey of the other projects and forks
