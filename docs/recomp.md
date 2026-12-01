@@ -113,9 +113,9 @@ below), and why the figures quoted here are only the trap's.
 ### Where this stands (2026-11-30)
 
 Built and checked: the registry (Phase 0), the `.pdata` function map, the
-attribution meter with its window gate, the reader and its tests — 489
+attribution meter with its window gate, the reader and its tests — 490
 `victory-gpu` tests, 63 `victory-loader`, 20 `victory-core`, 41 `victory-pe`
-and 165 of the repository's Python tests pass (one `victory-loader` test,
+and the repository's Python suite (177 tests, 1 skipped) passes (one `victory-loader` test,
 `threads::tests::exit_ends_the_other_threads_first`, failed once under another
 chat's build and passes alone: a flake under load, not this work).
 
