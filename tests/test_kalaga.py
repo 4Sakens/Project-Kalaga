@@ -214,10 +214,9 @@ class ConfigTests(TempCase):
         self.assertTrue(cfg.launch.warp)
         self.assertEqual(cfg.launch.extra_env["VICTORY_LOG"], "trace")
 
-    def test_missing_file_falls_back_to_defaults(self) -> None:
-        cfg = config.load(self.root / "absent.toml")
-        self.assertIsNone(cfg.path)
-        self.assertEqual(cfg.runtime.preferred, "victory")
+    def test_a_missing_explicit_config_file_is_an_error(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            config.load(self.root / "absent.toml")
 
 
 class PlanTests(TempCase):
@@ -673,6 +672,11 @@ class CliTests(TempCase):
         self.assertEqual(code, cli.EXIT_USAGE)
         self.assertIn("error:", out)
 
+    def test_a_missing_explicit_config_is_a_usage_error(self) -> None:
+        code, out = self._run(["locate", "--config", str(self.root / "absent.toml")])
+        self.assertEqual(code, cli.EXIT_USAGE)
+        self.assertIn("config file not found", out)
+
     def test_locate_json_without_a_game_fails(self) -> None:
         empty = self.root / "empty"
         empty.mkdir()
@@ -690,8 +694,9 @@ class CliTests(TempCase):
         game = make_game(self.root)
         path = self.root / "dry-run.toml"
         path.write_text(
-            f"[game]\ndir = '{game}'\n[runtime]\nvictory_dir = '{runtime}'\n"
-            f"logs_dir = '{self.root / 'logs'}'\n",
+            f"logs_dir = '{self.root / 'logs'}'\n"
+            f"[game]\ndir = '{game}'\n"
+            f"[runtime]\nvictory_dir = '{runtime}'\n",
             encoding="utf-8",
         )
         scan = gamefs.scan(game)
@@ -705,7 +710,7 @@ class CliTests(TempCase):
     def test_launch_dry_run_stages_nothing(self) -> None:
         from unittest import mock
         path, scan, cfg, assessment = self._dry_run_setup()
-        launch_plan = launch.compose(assessment, scan, cfg, stage=False)
+        launch_plan = launch.compose(assessment, scan, cfg, stage=False, create_logs=False)
         with mock.patch.object(cli.doctor, "detect", return_value=make_environment()), \
                 mock.patch.object(cli.plan, "assess", return_value=assessment), \
                 mock.patch.object(cli.launch, "compose", return_value=launch_plan) as compose, \
@@ -714,6 +719,8 @@ class CliTests(TempCase):
         self.assertEqual(code, cli.EXIT_OK, out)
         staged.assert_not_called()
         self.assertFalse(compose.call_args.kwargs["stage"])
+        self.assertFalse(compose.call_args.kwargs["create_logs"])
+        self.assertFalse((self.root / "logs").exists())
 
     def test_prepare_dry_run_stages_nothing(self) -> None:
         from unittest import mock
@@ -726,6 +733,7 @@ class CliTests(TempCase):
             )
         self.assertEqual(code, cli.EXIT_OK, out)
         staged.assert_not_called()
+        self.assertFalse((self.root / "logs").exists())
 
 
 @unittest.skipUnless(

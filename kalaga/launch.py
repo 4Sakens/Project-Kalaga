@@ -241,6 +241,7 @@ def compose(
     cfg: Config,
     *,
     stage: bool = True,
+    create_logs: bool = True,
 ) -> LaunchPlan:
     if assessment.executable is None:
         raise RuntimeError(
@@ -251,7 +252,8 @@ def compose(
         raise RuntimeError("no title executable found; run `kalaga validate`")
 
     logs = cfg.logs_dir
-    logs.mkdir(parents=True, exist_ok=True)
+    if create_logs:
+        logs.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     log_path = logs / f"{assessment.runtime}-{stamp}.log"
 

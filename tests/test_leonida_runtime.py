@@ -142,7 +142,7 @@ class LeonidaPresetTests(Fixture):
         self.assertEqual(presets.runtime_for("rx7600-rdna", preferred="xcl"), "xcl")
 
     def test_the_default_runtime_and_preset_are_unchanged(self) -> None:
-        cfg = config.load(self.root / "no-such-file.toml")
+        cfg = config.Config()
         self.assertEqual(cfg.runtime.preferred, "victory")
         self.assertEqual(cfg.launch.preset, "")
         self.assertEqual(plan.RUNTIMES[0], "victory")

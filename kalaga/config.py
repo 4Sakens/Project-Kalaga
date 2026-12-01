@@ -123,8 +123,10 @@ def load(path: str | os.PathLike | None = None) -> Config:
                 break
 
     cfg = Config()
-    if explicit is None or not explicit.is_file():
+    if explicit is None:
         return cfg
+    if not explicit.is_file():
+        raise FileNotFoundError(f"config file not found: {explicit}")
 
     data = tomllib.loads(explicit.read_text(encoding="utf-8"))
     game = data.get("game", {})

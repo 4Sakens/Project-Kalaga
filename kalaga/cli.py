@@ -308,7 +308,13 @@ def cmd_launch(args) -> int:
                 print(f"    fix: {blocker.fix}", file=sys.stderr)
         return EXIT_NOT_READY
 
-    launch_plan = launch.compose(assessment, scan, cfg, stage=not args.dry_run)
+    launch_plan = launch.compose(
+        assessment,
+        scan,
+        cfg,
+        stage=not args.dry_run,
+        create_logs=not args.dry_run,
+    )
     staged = [] if args.dry_run else launch.stage_dependencies(assessment, cfg)
     print(f"runtime : {launch_plan.runtime}")
     print(f"command : {launch_plan.display()}")
@@ -878,7 +884,8 @@ def cmd_prepare(args) -> int:
             print("note    : no shader sources found in the game folder; skipping `shaders`")
     if not args.skip_warm:
         steps.append(("warm", [exe, "warm"]))
-    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
+    if not args.dry_run:
+        cfg.logs_dir.mkdir(parents=True, exist_ok=True)
     for name, argv in steps:
         print(f"$ {' '.join(argv)}  (cwd {cwd})")
         if args.dry_run:
