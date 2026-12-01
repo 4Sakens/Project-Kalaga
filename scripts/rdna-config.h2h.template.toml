@@ -1,0 +1,45 @@
+# VIctory-RDNA side of the Leonida head-to-head: a copy of logs\rdna-config.toml
+# (the user's play config is never edited) with the diagnostics build, its own
+# copy of the save, scripted keys and the runtime's own frame captures.
+# The runner (logs\measure-leonida.sh) rewrites @CAPTURE@ and @DATA@.
+[game]
+dir = ""
+root = "D:\\GTA 6"
+expected_title_id = "7952987A"
+expected_version = "1.0.2.1"
+min_free_gib = 8.0
+
+[runtime]
+preferred = "victory"
+victory_dir = "D:/VIctory-RDNA"
+xcl_dir = "D:\\xcl"
+fivestar_dir = "fivestar"
+target = "x86_64-pc-windows-gnu"
+toolchain = "1.98.1-x86_64-pc-windows-gnu"
+toolchain_bin = "D:\\projectz-deps\\mingw64\\bin"
+dxc_dir = "D:\\projectz-deps\\dxc"
+# The F9 capture and VICTORY_KEYS live behind the diagnostics feature, so the
+# head-to-head runs the diag build (the play shortcut runs release).
+profile = "diag"
+
+[launch]
+console = "series-x"
+warp = false
+log = "info"
+timeout = 0
+
+[launch.extra_env]
+VICTORY_AMBIENT_SPECULAR = "0"
+VICTORY_DATA_DIR = "@DATA@"
+VICTORY_KBM_GTA = "1"
+VICTORY_THIN_THREADS = "4"
+VICTORY_UNDER_THREADS = "3"
+VICTORY_ASK_GAP_KB = "1024"
+VICTORY_GLYPHS = "D:/ZZ-box/logs/keycaps-glyphs.txt"
+# The account picker and the boat's dialogs: the long list another chat's runs used.
+VICTORY_KEYS = "25:Enter,40:Enter,55:Enter,70:Enter,85:Enter,100:Enter,115:Enter,130:Enter,145:Enter,160:Enter,175:Enter,200-204:Enter,215-219:Enter,230-234:Enter,245-249:Enter,260-264:Enter,275-279:Enter,290-294:Enter,305-309:Enter,320-324:Enter,335-339:Enter,350-354:Enter,365-369:Enter,380-384:Enter,395-399:Enter,410-414:Enter,425-429:Enter,440-444:Enter,455-459:Enter,470-474:Enter,485-489:Enter,500-504:Enter,515-519:Enter,530-534:Enter,545-549:Enter,560-564:Enter,575-579:Enter,590-594:Enter"
+# Same moments as the Leonida side: the 30th and the 80th frame after the
+# world's first, and 140 and 260 after it (the title's capture code).
+VICTORY_CAPTURE = "@CAPTURE@"
+VICTORY_CAPTURE_WORLD = "1"
+VICTORY_CAPTURE_WORLD_ALSO = "140,260"

@@ -266,10 +266,11 @@ def assess(
                     break
             if result.executable:
                 break
-        if result.executable and cfg.runtime.target and result.executable.parent.name != profiles[0]:
+        launcher_exe = source / "target" / profiles[0] / "leonida.exe"
+        if result.executable and cfg.runtime.target and result.executable != launcher_exe:
             result.notes.append(
                 f"the binary is the --target build ({result.executable}); its launcher starts "
-                f"target\\{profiles[0]}\\leonida.exe and rebuilds when that is missing, so "
+                f"{launcher_exe} and rebuilds when that is missing, so "
                 "`kalaga build --runtime leonida` copies it there"
             )
         # The diag profile is the one the launcher starts and the one with the

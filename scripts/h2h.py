@@ -269,14 +269,16 @@ def run(argv: list[str], name: str, timeout: float, after_world: float,
 
 
 LABELS = {
-    "lp-def-1": "Leonida, default",
-    "lp-def-2": "Leonida, default",
-    "lp-match-1": "Leonida, matched (4K at 0.667)",
-    "lp-match-2": "Leonida, matched (4K at 0.667)",
-    "lp-1440-1": "Leonida, 1440p native",
-    "lp-1440-2": "Leonida, 1440p native",
-    "vp-quality-1": "VIctory-RDNA, rx7600-rdna-quality",
-    "vp-quality-2": "VIctory-RDNA, rx7600-rdna-quality",
+    "lp-def-1": "Leonida, default (1440p out, dynamic)",
+    "lp-def-2": "Leonida, default (1440p out, dynamic)",
+    "lp-match-1": "Leonida, matched (4K out at 0.667)",
+    "lp-match-2": "Leonida, matched (4K out at 0.667)",
+    "l1440-1": "Leonida, 1440p in and out",
+    "l1440-2": "Leonida, 1440p in and out",
+    "vp-quality-1": "VIctory-RDNA, rx7600-rdna-quality (4K at 0.67)",
+    "vp-quality-2": "VIctory-RDNA, rx7600-rdna-quality (4K at 0.67)",
+    "v1440-1": "VIctory-RDNA, 1440p in and out",
+    "v1440-2": "VIctory-RDNA, 1440p in and out",
     "lp-warm": "Leonida, warm-up (not measured)",
     "vp-warm": "VIctory-RDNA, warm-up (not measured)",
 }
@@ -285,8 +287,8 @@ LABELS = {
 def table(results: list[dict], measured: bool = True) -> str:
     """The rows of the report's table, from the JSON `run` wrote."""
 
-    head = ("| run | config | fps | ms/frame | p99 of the reports | worst report | draws | "
-            "card busy | preparing | VRAM in use / budget | reports | device removed |\n"
+    head = ("| run | config | fps | ms/frame | p99 of the reports | draws | "
+            "card busy | preparing | card wait | VRAM in use / budget | reports | device removed |\n"
             "|---|---|---|---|---|---|---|---|---|---|---|---|")
     rows = [head]
     for m in results:
@@ -299,16 +301,16 @@ def table(results: list[dict], measured: bool = True) -> str:
             vram = f"{m['vram_used_mb']} / {m['vram_budget_mb']} MB"
             if over > 0:
                 vram += f" (**{over} MB over**)"
-        rows.append("| {name} | {label} | {fps} | {ms} | {p99} | {worst} | {draws} | {busy} | "
-                    "{prep} | {vram} | {n} | {removed} |".format(
+        rows.append("| {name} | {label} | {fps} | {ms} | {p99} | {draws} | {busy} | "
+                    "{prep} | {wait} | {vram} | {n} | {removed} |".format(
                         name=name, label=LABELS.get(name, ""),
                         fps=m.get("fps_median") if m.get("fps_median") is not None else "-",
                         ms=m.get("ms_median") if m.get("ms_median") is not None else "-",
                         p99=m.get("ms_p99") if m.get("ms_p99") is not None else "-",
-                        worst=m.get("ms_max") if m.get("ms_max") is not None else "-",
                         draws=m.get("draws_median") if m.get("draws_median") is not None else "-",
                         busy=f"{m['busy_median']} %" if m.get("busy_median") is not None else "-",
                         prep=f"{m['preparing_median']} ms" if m.get("preparing_median") is not None else "-",
+                        wait=f"{m['gpu_median']} ms" if m.get("gpu_median") is not None else "-",
                         vram=vram, n=m.get("samples", 0),
                         removed="**yes**" if m.get("device_removed") else "no",
                     ))

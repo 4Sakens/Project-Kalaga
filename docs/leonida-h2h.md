@@ -22,8 +22,8 @@ every number read the same way from each runtime's own log.
   number to learn from (below).
 - **The picture is not one-sided.** At the boat Leonida draws the water's surface, the wake and the
   phone's map; ours draws flat water and an empty phone card. In the intro's beach montage ours
-  white-washes the frame for 16-27 s in both runs (Leonida draws that shot), while Leonida's 1440p
-  runs drop the ground for one frame.
+  white-washes the frame for 15-28 s in every run (Leonida draws that shot). The marsh's black wedge
+  appears in both runtimes' captures of that stretch, so it is not counted against either.
 - **So: not a switch.** `rx7600-rdna-quality` stays the default — it is 2.5 to 5 times faster in
   every like-for-like pair. Leonida goes in beside it as `rx7600-leonida`, which runs its one
   playable configuration (dynamic 1080-1440p, ~11 fps), for whoever wants that picture. Its cheap
@@ -67,11 +67,12 @@ the world to 1920x1080 for a slow frame.
 
 ## How it was measured
 
-- **Two bookings, both never overlapping another chat's game**:
-  `python scripts/gameslot.py run --name leonida-h2h --minutes 70 -- bash logs/measure-leonida.sh`
+- **Two bookings, both never overlapping another chat's game**, and both runners are in the repo:
+  `python scripts/gameslot.py run --name leonida-h2h --minutes 70 -- bash scripts/measure-leonida.sh`
   (19:53-20:49: the build, the shader translation, both warm-ups, six measured launches) and
-  `--name leonida-h2h-1440 --minutes 30 -- bash logs/measure-leonida-1440.sh`
-  (21:53-22:19: four measured launches at 1440p).
+  `--name leonida-h2h-1440 --minutes 30 -- bash scripts/measure-leonida-1440.sh`
+  (21:53-22:19: four measured launches at 1440p). Each generates its configs from
+  `scripts/rdna-config.h2h.template.toml`.
 - **Warm-ups, not measured**: Leonida default for 300 s of world (its first session makes the
   pipelines; that run read 0.4 fps while 1,014 pipelines were being made, then 11 fps) and ours
   for 180 s. This is the one place the two sides are not symmetric: Leonida paid for its pipeline
@@ -92,27 +93,31 @@ the world to 1920x1080 for a slow frame.
 - **Captures at the same moments**: each runtime's own capture (the same code in both trees)
   writes the presented frame at half size at the world's frame +2, +6, +30, +80, and at +140 and
   +260, plus every power-of-two frame. `logs/h2h/caps-*/`.
+- **Brightness over a run**: `python scripts/h2h_brightness.py [run]` reads those captures back and
+  prints the stretches whose mean is above 0.80 (white-out) or below 0.04 (black), in seconds
+  after the world. It is where the white-wash numbers below come from, and it runs on either
+  runtime's log: `python scripts/h2h_brightness.py vp-quality-1`.
 - **Not measured**: input latency, sound, story progress, sessions longer than the window, and any
   second card (there is only the RX 7600).
 
 ## Measured
 
-`python scripts/h2h.py table` over `logs/h2h-results/*.json`, medians over the window; "busy" is
-the card, "preparing" and "card wait" the submit thread's own work and its wait for the card; VRAM
-is the highest the card's own counter saw against the budget it reported.
+This is `python scripts/h2h.py table`'s output over `logs/h2h-results/*.json`, medians over the
+window; "busy" is the card, "preparing" and "card wait" the submit thread's own work and its wait
+for the card; VRAM is the highest the card's own counter saw against the budget it reported.
 
-| run | runtime and settings | fps | ms/frame | p99 of the reports | draws/frame | card busy | preparing | card wait | VRAM in use / budget | reports | device removed |
+| run | config | fps | ms/frame | p99 of the reports | draws | card busy | preparing | card wait | VRAM in use / budget | reports | device removed |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| lp-def-1 | Leonida, default (1440p out, dynamic) | **11.2** | **89.1** | 3928.6 | 3625 | 79 % | 39.4 ms | 7.0 ms | 7072 / 6393 MB (**785 MB over**) | 43 | no |
-| lp-def-2 | Leonida, default | **10.9** | **91.4** | 3794.1 | 3839 | 78 % | 40.5 ms | 6.2 ms | 7186 / 6408 MB (**918 MB over**) | 43 | no |
+| lp-def-1 | Leonida, default (1440p out, dynamic) | 11.2 | 89.1 | 3928.6 | 3625 | 79 % | 39.4 ms | 7.0 ms | 7072 / 6393 MB (**785 MB over**) | 43 | no |
 | lp-match-1 | Leonida, matched (4K out at 0.667) | 1.4 | 690.3 | 1839.8 | 2871 | 98 % | 65.4 ms | 585.7 ms | 7884 / 6274 MB (**1612 MB over**) | 41 | no |
-| lp-match-2 | Leonida, matched | 2.2 | 444.6 | 1423.3 | 2603 | 98 % | 55.9 ms | 364.5 ms | 7922 / 6368 MB (**1664 MB over**) | 43 | no |
-| l1440-1 | Leonida, 1440p native | 1.2 | 803.1 | 2178.8 | 3754 | 97 % | 69.6 ms | 684.1 ms | 7629 / 6389 MB (**1408 MB over**) | 40 | no |
-| l1440-2 | Leonida, 1440p native | 2.1 | 487.0 | 1473.3 | 2632 | 98 % | 57.5 ms | 358.5 ms | 7627 / 6384 MB (**1369 MB over**) | 41 | no |
-| vp-quality-1 | VIctory-RDNA, `rx7600-rdna-quality` | **4.9** | **203.8** | 1755.6 | 3422 | 73 % | 115.5 ms | 7.9 ms | 8036 / 6115 MB (**1909 MB over**) | 42 | no |
-| vp-quality-2 | VIctory-RDNA, `rx7600-rdna-quality` | **5.5** | **182.7** | 1661.5 | 3607 | 75 % | 111.8 ms | 7.4 ms | 7697 / 6263 MB (**1577 MB over**) | 43 | no |
-| v1440-1 | ours, 1440p out at native 1440p | **5.8** | **169.1** | 1251.5 | 3421 | 54 % | 105.1 ms | 5.5 ms | 7782 / 6323 MB (**1604 MB over**) | 42 | no |
-| v1440-2 | ours, 1440p out at native 1440p | **6.6** | **150.6** | 606.7 | 3693 | 59 % | 100.5 ms | 2.7 ms | 7532 / 6308 MB (**1367 MB over**) | 43 | no |
+| vp-quality-1 | VIctory-RDNA, rx7600-rdna-quality (4K at 0.67) | 4.9 | 203.8 | 1755.6 | 3422 | 73 % | 115.5 ms | 7.9 ms | 8036 / 6115 MB (**1909 MB over**) | 42 | no |
+| lp-match-2 | Leonida, matched (4K out at 0.667) | 2.2 | 444.6 | 1423.3 | 2603 | 98 % | 55.9 ms | 364.5 ms | 7922 / 6368 MB (**1664 MB over**) | 43 | no |
+| lp-def-2 | Leonida, default (1440p out, dynamic) | 10.9 | 91.4 | 3794.1 | 3839 | 78 % | 40.5 ms | 6.2 ms | 7186 / 6408 MB (**918 MB over**) | 43 | no |
+| vp-quality-2 | VIctory-RDNA, rx7600-rdna-quality (4K at 0.67) | 5.5 | 182.7 | 1661.5 | 3607 | 75 % | 111.8 ms | 7.4 ms | 7697 / 6263 MB (**1577 MB over**) | 43 | no |
+| l1440-1 | Leonida, 1440p in and out | 1.2 | 803.1 | 2178.8 | 3754 | 97 % | 69.6 ms | 684.1 ms | 7629 / 6389 MB (**1408 MB over**) | 40 | no |
+| l1440-2 | Leonida, 1440p in and out | 2.1 | 487.0 | 1473.3 | 2632 | 98 % | 57.5 ms | 358.5 ms | 7627 / 6384 MB (**1369 MB over**) | 41 | no |
+| v1440-1 | VIctory-RDNA, 1440p in and out | 5.8 | 169.1 | 1251.5 | 3421 | 54 % | 105.1 ms | 5.5 ms | 7782 / 6323 MB (**1604 MB over**) | 42 | no |
+| v1440-2 | VIctory-RDNA, 1440p in and out | 6.6 | 150.6 | 606.7 | 3693 | 59 % | 100.5 ms | 2.7 ms | 7532 / 6308 MB (**1367 MB over**) | 43 | no |
 
 What the table says:
 
@@ -139,12 +144,14 @@ What the table says:
 
 ## The pictures
 
-Half-size frames, both runtimes' own capture, saved under `logs/h2h/caps-*/` (the folder is
-git-ignored: nothing from the game goes into the repository). The runs pass the intro at very
-different speeds (1.2 to 11 fps), so each pair below is the same *shot* and not the same instant:
-the boat pair is about 20 s apart in story time, the beach pair 40 s.
+Half-size frames, both runtimes' own capture, saved under `logs/h2h/caps-*/` (git-ignored: nothing
+from the game goes into the repository). The runs pass the intro at very different speeds (1.2 to
+11 fps), but the world anchor lines two of the pairs up exactly: the boat pair is 2 s apart
+(world+260 s against +258 s), and the marsh shot is **the same second** on both sides (world+131 s
+in each). The picks are copied to `logs/h2h/picks/final/`, also git-ignored — they render on this
+PC, not in the repository's web view.
 
-**The boat, gameplay, both at 3840x2160 output.** Ours on the left, Leonida matched on the right:
+**The boat, gameplay, both at 3840x2160 output.** Ours at world+260 s, Leonida matched at +258 s:
 
 ![Ours at the boat](../logs/h2h/picks/final/boat-ours.jpg)
 ![Leonida at the boat](../logs/h2h/picks/final/boat-leonida-match.jpg)
@@ -159,24 +166,25 @@ the boat pair is about 20 s apart in story time, the beach pair 40 s.
   size as ours.
 - **HUD size**: identical at 4K, as it should be — both lay the HUD out for a 3840x2160 output.
 
-**The intro's beach shot.** Ours at world+136 s of run 1, Leonida matched at +128 s of run 2 (the
-same shot of the man facing the water), then Leonida's 1440p default at its own +120 s:
+**The intro's marsh shot, the same second both sides.** Ours at world+131 s of run 1, Leonida
+matched at +131 s of run 2:
 
-![Ours on the beach](../logs/h2h/picks/final/whiteout-ours.jpg)
-![Leonida matched on the beach](../logs/h2h/picks/final/beach-leonida-4k-a.jpg)
-![Leonida 1440p on the beach](../logs/h2h/picks/final/beach-leonida.jpg)
+![Ours on the marsh](../logs/h2h/picks/final/whiteout-ours.jpg)
+![Leonida matched on the marsh](../logs/h2h/picks/final/beach-leonida-4k.jpg)
 
 - **Ours is white-washed here, and it is not one frame.** Over the window the picture averages
-  above 0.80 brightness for **27 s in run 1** (world+124 to +150) and **16 s in run 2** (+136 to
-  +152), at the same story beats; several of those frames are a white field with ghosted figures.
-  Leonida's 4K runs never go above 0.55. This is a real defect of ours, in both runs.
-- **Leonida drops the ground once, at 1440p.** In both of its *default* (1440p) runs one frame of
-  this montage has a black hole where the near sand and water should be (third picture, +120 s),
-  while it draws the same shot correctly in the 4K pair and later in the 1440p run. So both
-  runtimes have a transient fault in this stretch, and not the same one.
-- The missing ground is the failure our shore fix (patch 0142: a mesh dispatch record's first count
-  run alone) was written for. Leonida's tree carries an equivalent (`leonida-gpu/src/indirect.rs`),
-  and its 1440p default still showed it for a moment.
+  above 0.80 brightness for **27 s in run 1** (world+124 to +150), **16 s in run 2** (+136 to
+  +152), and in the 1440p pair **28 s** (+119 to +147) and **15 s** (+129 to +144) — at the same
+  story beats, four runs out of four. Several of those frames are a white field with ghosted
+  figures. At the same second Leonida draws the shot (second picture): the bridge on the horizon,
+  the water, the lily pads, the man's shirt, all readable. `python scripts/h2h_brightness.py` is
+  the measurement; Leonida's 4K runs stay at or below 0.55 over their whole window (its 1440p runs
+  reach 0.78 and 0.85 at their own bright shots, not at this one).
+- **The marsh's black wedge is in both arms.** Leonida's 1440p default at its +120 s shows a black
+  slab where the near water should be (`beach-leonida.jpg`), and ours has one too at +160 s
+  (`beach-ours.jpg`). So it is not evidence against either runtime's tree: it is the game's own
+  missing water/ground geometry at this save, the fault our 0142 (a mesh dispatch record's first
+  count alone) was written for. Both trees claim that fix; both arms show the wedge somewhere.
 
 **Cinematics and faces.** Both are good: skin, hair and the orange window light read correctly in
 both, and at 4K both are equally sharp. At its 1440p output Leonida is visibly softer (it is a
@@ -218,8 +226,8 @@ price of its frame rate.
 - **A repeatable benchmark** (`scripts/bench.py`, patch 0140): a window counted in frames with the
   input replayed by frame.
 - **What it does worse here**: the boat's water detail and the phone's map (above), and the
-  16-27 s white-washed stretch of the intro's beach montage in both runs. Its 4K picture is the
-  price it pays for staying inside the frame rate.
+  15-28 s white-washed stretch of the intro's marsh shot in all four of its runs. Its 4K picture
+  is the price it pays for staying inside the frame rate.
 
 ## What Leonida lacks of this project's AMD work
 
@@ -231,7 +239,7 @@ tree has the fix, not that it was measured here.
 | 0001 Belobug #363 | `ds_bpermute_b32` across a wave's two 32-lane halves | **Present** | `emit/lower.rs:7113-7120`, `emit/paired.rs:531` ("GFX10 bpermute addresses only the destination lane's own half") |
 | 0123 | `s_min`/`s_max` set SCC to their comparison, not to "result is zero" | **Present** | `emit/lower.rs:8195-8204` (`scalar_minmax_scc`) |
 | 0138 | Pixel wave operations over helper lanes | **Present** | `emit/lower.rs:6886-6953` (`helpers_read`, the whole-quad mode) |
-| **0142** | A mesh dispatch record runs its **first count alone** (X, Y=Z=1): the near ground and sand at the water's edge were missing | **Present** | `leonida-gpu/src/indirect.rs:145`, test at `:2610` — yet one frame of the beach shot above shows exactly that hole at 1440p |
+| **0142** | A mesh dispatch record runs its **first count alone** (X, Y=Z=1): the near ground and sand at the water's edge were missing | **Present** | `leonida-gpu/src/indirect.rs:145`, test at `:2610` — and yet the marsh wedge above shows in its captures too (and in ours, which carry this patch), in a frame each |
 | **0145** | Every prompt answered with this PC's keys by replacing the glyph movie | **Present** (it is Leonida's method; ours was ported from it) | `tools/prompt_glyph_movies.py`, `tools/live_prompt_glyphs.py` |
 | 0128 / 0130 | Key caps drawn over the pad's prompts, the mouse's shapes | **Present**, its own form | `-PcGlyphs`, `d3d12/README.md` |
 | **0125** | `v_mad_u64_u32`'s carry computed on the dwords, because AMD's D3D12 compiler answers one 64-bit compare wrong when the addend shares a register with the factor (124 of 324 cases) | **Missing**: still the one 64-bit compare our patch replaces | `emit/lower.rs:10432` (`IULT(r, x)` on the i64 result) |

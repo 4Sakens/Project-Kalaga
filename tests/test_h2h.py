@@ -120,5 +120,28 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(metrics["vram_over_mb"], 1400)
 
 
+class TableTests(unittest.TestCase):
+    def test_a_row_carries_every_column_the_report_shows(self):
+        metrics = {"name": "v1440-1", "fps_median": 5.8, "ms_median": 169.1, "ms_p99": 1251.5,
+                   "draws_median": 3421, "busy_median": 54, "preparing_median": 105.1,
+                   "gpu_median": 5.5, "vram_used_mb": 7782, "vram_budget_mb": 6323,
+                   "vram_over_mb": 1604, "samples": 42, "device_removed": False}
+        head, _, row = h2h.table([metrics]).splitlines()
+        self.assertIn("card wait", head)
+        self.assertEqual(head.count("|"), 13)  # twelve columns
+        self.assertEqual(row.count("|"), 13)
+        self.assertIn("VIctory-RDNA, 1440p in and out", row)
+        self.assertIn("5.5 ms", row)
+        self.assertIn("1604 MB over", row)
+
+    def test_a_run_without_a_card_wait_says_so_instead_of_zero(self):
+        text = h2h.table([{"name": "x", "samples": 1}])
+        self.assertIn("| x |  | - | - | - | - | - | - | - | - | 1 | no |", text)
+
+    def test_the_warm_ups_stay_out_of_the_table(self):
+        text = h2h.table([{"name": "lp-warm", "samples": 1}, {"name": "x", "samples": 1}])
+        self.assertNotIn("lp-warm", text)
+
+
 if __name__ == "__main__":
     unittest.main()
