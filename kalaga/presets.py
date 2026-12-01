@@ -337,19 +337,19 @@ PRESETS: dict[str, Preset] = {
             summary="VIctory-RDNA, Series X at its 4K output drawn at 2/3: sharpest picture, HUD at its size",
             checkout="rdna",
             console="series-x",
-            # No VICTORY_TEXTURE_BUDGET_MB here (it was 4,608): a fixed cap
-            # makes `room` return before the card's budget is looked at, and at
-            # the boat that ran 2,135 MB over a 5,573 MB live budget at 90 %
-            # card busy. Without it the runtime's 8 GB tier admits textures at
-            # 65 % of the *live* budget (rdna 0147, crossducking/RAZDA4A-XEN
-            # #1): 1,272-1,682 MB over, 60-77 % busy, 4.5-5.3 against 3.4 fps,
-            # and the same frames show the same textures (docs/performance.md,
-            # "The card's live budget").
+            # The 4,608 MB texture cap stays until the play build carries rdna
+            # 0148, the live-budget policy (crossducking/RAZDA4A-XEN #1): 65 % of
+            # the card's *live* budget, 1,024-2,048 MB kept for targets, card
+            # buffers at an eighth. Without 0148 in the binary, removing the cap
+            # hands the job to the boot-budget tier, which no run on this PC has
+            # measured; 0148 itself has never run in game (docs/performance.md,
+            # "The card's live budget"). Drop _EIGHT_GB_SERIES_X deliberately,
+            # with an in-game check, when the play build includes 0148.
             # _SIX_CORES: 7.6 vs 6.8 fps median in the same boat scene on the
             # 5600X; VICTORY_ASK_GAP_KB=1024 on top: 8.6 (2026-11-28).
             # _WINDOW_SHAPE: the memory the crash report points at (4 GB of
             # windows, 2.6 GB of it whole cells nobody read).
-            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K, **_SIX_CORES,
+            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K, **_EIGHT_GB_SERIES_X, **_SIX_CORES,
             # VICTORY_PC_KEYCAPS: the prompts show the keyboard's and the
             # mouse's own keys while the keyboard layer is on (docs/pc-prompts.md).
                  **_SMALL_CULL, **_WINDOW_SHAPE, "VICTORY_ASK_GAP_KB": "1024",
