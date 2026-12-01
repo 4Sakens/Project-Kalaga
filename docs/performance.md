@@ -2162,7 +2162,7 @@ title's own dynamic resolution (1080-1440 lines) and upscaler, about 10,500 draw
 runs 7-8.5 fps at the boat, 3840x2160 output at 0.67 scale. The ranked table of their measured
 changes, what each maps to here, and what we already had is `docs/leonida-compare.md`.
 
-**The setting is not the 2x.** Their 2.07-2.49 Mpx with the title's upscaler against our 3.72 Mpx
+**Prior runs point away from the setting as the 2x.** Their 2.07-2.49 Mpx with the title's upscaler against our 3.72 Mpx
 is a real difference, but ours draws only about 3.9k commands a frame against their ~10.5k, and
 our own 1080p arm cost the same as 4K: at this point the frame is not output-bound. The
 4K-at-0.67 against 2560x1440-at-1.0 A/B is queued; no number is claimed before it runs.
@@ -2181,7 +2181,8 @@ movie is 0145.
   (-0.9) on their RTX 4060 Ti, the card's copy 1.9-2.0 ms instead of 3.6. The cached copy is keyed
   by the path as well as the view, so `VICTORY_AB` measures it by turns. WARP test
   `alias_direct_copies_texture_to_texture` passed, with and without `VICTORY_D3D12_DEBUG=1`
-  (`VICTORY_D3D12_WARP=1`), plus the pair-table test.
+  set (`VICTORY_D3D12_WARP=1`; the debug layer itself is not installed here, the
+  variable only warns), plus the pair-table test.
 - **0151 `VICTORY_COPY_SCOPED`**: a title buffer copy or a copy at its place in a list forgets only
   the ahead copies it can change (spans touching the write, or a 64 KiB page the title shows
   elsewhere of it), instead of every ahead copy; a step that runs our code still forgets all, and

@@ -40,10 +40,10 @@ pixels. Their card does **more draws** in 56 ms. The prior evidence points at
 the runtime's cost per command and per copy, not the resolution; the queued
 A/B is what can confirm it.
 
-This turn's A/B against the Leonida-like arm (2560x1440 output, the title's own
-upscaler at 1.0) is in [the measurement](#measured-here-what-we-took) below;
-the A/B's captures will answer "does the game's own upscaler keep the HUD at
-1440p" (the handoff's 4K-HUD fact); they are still queued.
+The A/B against the Leonida-like arm (2560x1440 output, the title's own
+upscaler at 1.0) is still queued; [the measurement](#measured-here-what-we-took)
+below will carry it when it runs. Its captures will answer "does the game's own
+upscaler keep the HUD at 1440p" (the handoff's 4K-HUD fact).
 
 ## Ranked: their measured changes, and whether we have them
 
