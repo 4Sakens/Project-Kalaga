@@ -20,7 +20,8 @@ from .config import REPO_ROOT
 class Preset:
     name: str
     summary: str
-    # Which VIctory checkout the switches belong to ("rdna", "belobug" or "fork").
+    # Which VIctory checkout the switches belong to ("rdna", "belobug" or "fork"),
+    # or "leonida" for mandy's own runtime, whose switches are LEONIDA_*.
     # Switches one fork reads are ignored by another, so a mismatch is
     # harmless but does nothing.
     checkout: str
@@ -455,6 +456,18 @@ PRESETS: dict[str, Preset] = {
             env={**_BELOBUG_COMMON, **_BELOBUG_SAFE_WAYS, **_EIGHT_GB_SERIES_S},
         ),
         Preset(
+            name="rx7600-leonida",
+            summary="ProjectLeonida/mandy's own D3D12 runtime: Series X at 2560x1440 with the title's dynamic resolution (1080-1440 lines), set up by its own launcher",
+            checkout="leonida",
+            console="series-x",
+            # No switches: Leonida's launcher sets the project's own researched
+            # LEONIDA_* defaults. In the head-to-head on this PC it ran 10.9-11.2
+            # fps at the Chapter I boat where this project's Series X preset ran
+            # 4.9-5.5 fps, but its picture is a 1440p one: 1440p output and HUD,
+            # not 4K (docs/leonida-h2h.md).
+            env={},
+        ),
+        Preset(
             name="rx7600-fork",
             summary="current fxceless/victory-fork checkout, Series X, docs/pc-test.md run 3 + AMD skips",
             checkout="fork",
@@ -474,6 +487,10 @@ PATH_VARIABLES = frozenset({
     "VICTORY_DATA_DIR",
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_DXC_DIR",
+    # Leonida's own places, not switches.
+    "LEONIDA_GAME_DIR",
+    "LEONIDA_CACHE_DIR",
+    "LEONIDA_DATA_DIR",
 })
 
 
@@ -509,6 +526,23 @@ def safe_variant(preset: Preset) -> Preset | None:
         env=env,
         amd_skips=preset.amd_skips,
     )
+
+
+def runtime_for(name: str, preferred: str = "victory") -> str:
+    """Which runtime a preset launches.
+
+    Every VIctory preset runs victory.exe (or the xcl one); mandy's own preset is
+    a different runtime, with its own executable and its own launcher.
+    """
+
+    if name:
+        try:
+            preset = get(name)  # resolves a +safe variant as the launch does
+        except RuntimeError:
+            preset = None
+        if preset is not None and preset.checkout == "leonida":
+            return "leonida"
+    return preferred or "victory"
 
 
 def get(name: str) -> Preset:

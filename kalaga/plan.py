@@ -13,7 +13,9 @@ from pathlib import Path
 from . import doctor, gamefs
 from .config import Config
 
-RUNTIMES = ("victory", "xcl")
+# Rosters of the same code family. "leonida" is mandy's own checkout: another
+# project's runtime, launched by its own launcher, with LEONIDA_* switches.
+RUNTIMES = ("victory", "xcl", "leonida")
 
 
 @dataclass
@@ -128,7 +130,23 @@ BUILD_ONLY_BLOCKERS = frozenset({"no-cargo", "no-linker"})
 
 
 def _runtime_dir(runtime: str, cfg: Config) -> Path:
-    return Path(cfg.runtime.victory_dir if runtime == "victory" else cfg.runtime.xcl_dir)
+    if runtime == "victory":
+        return Path(cfg.runtime.victory_dir)
+    if runtime == "leonida":
+        return Path(cfg.runtime.leonida_dir)
+    return Path(cfg.runtime.xcl_dir)
+
+
+def leonida_crate(source_dir: Path) -> Path:
+    """mandy's Rust workspace: the checkout's ``d3d12/`` folder."""
+
+    return Path(source_dir) / "d3d12"
+
+
+def leonida_launcher(source_dir: Path) -> Path:
+    """Leonida's own launcher, which applies its researched defaults."""
+
+    return Path(source_dir) / "scripts" / "play-d3d12.ps1"
 
 
 def _exe_candidates(source_dir: Path, target: str, profile: str, name: str) -> list[Path]:
@@ -147,12 +165,13 @@ def _build_argv(
     target: str,
     toolchain: str = "",
     profile: str = "release",
+    features: str = "diagnostics",
 ) -> list[str]:
     argv = [env.tool("cargo").path or "cargo"]
     if toolchain:
         argv.append(f"+{toolchain}")
     if profile == "diag":
-        argv += ["build", "--profile", "diag", "-p", package, "--features", "diagnostics"]
+        argv += ["build", "--profile", "diag", "-p", package, "--features", features]
     else:
         argv += ["build", "--release", "-p", package]
     if target:
@@ -178,17 +197,34 @@ def assess(
             Blocker("game", f"game files are not usable: {details}", "run `kalaga validate`")
         )
 
-    if not result.source_dir.is_dir():
-        result.blockers.append(
-            Blocker(
-                "source-missing",
-                f"runtime source directory not found: {result.source_dir}",
-                "clone the runtime or point the config at it",
+    if runtime == "leonida":
+        # mandy's workspace has its runtime crate in d3d12/; the checkout root
+        # only holds it, so this is also the "is the checkout there" test.
+        source = leonida_crate(result.source_dir)
+        if not (source / "Cargo.toml").is_file():
+            result.blockers.append(
+                Blocker(
+                    "source-missing",
+                    f"no mandy D3D12 checkout at {result.source_dir} "
+                    "(d3d12/Cargo.toml is missing)",
+                    "clone https://github.com/ProjectLeonida/mandy and set "
+                    "runtime.leonida_dir to its folder",
+                )
             )
-        )
-        return result
+            return result
+    else:
+        source = result.source_dir
+        if not source.is_dir():
+            result.blockers.append(
+                Blocker(
+                    "source-missing",
+                    f"runtime source directory not found: {source}",
+                    "clone the runtime or point the config at it",
+                )
+            )
+            return result
 
-    result.can_build = _buildable_source(result.source_dir, env, result, cfg)
+    result.can_build = _buildable_source(source, env, result, cfg)
 
     target = cfg.runtime.target
     profiles = (
@@ -215,6 +251,44 @@ def assess(
                     "containing dxcompiler.dll",
                 )
             )
+    elif runtime == "leonida":
+        crate = source
+        for profile in profiles:
+            for candidate in _exe_candidates(crate, target, profile, "leonida.exe"):
+                if candidate.is_file():
+                    result.executable = candidate
+                    break
+            if result.executable:
+                break
+        # The diag profile is the one the launcher starts and the one with the
+        # scripted keys and the runtime's own captures; mimalloc is what that
+        # project's own build script passes beside it.
+        result.build_command = _build_argv(
+            env, "leonida", target, cfg.runtime.toolchain, cfg.runtime.profile,
+            features="diagnostics,mimalloc",
+        )
+        if not leonida_launcher(result.source_dir).is_file():
+            result.blockers.append(
+                Blocker(
+                    "no-launcher",
+                    f"{leonida_launcher(result.source_dir)} is missing",
+                    "the checkout is incomplete: clone it again",
+                )
+            )
+        if not env.dxcompiler:
+            result.blockers.append(
+                Blocker(
+                    "no-dxcompiler",
+                    "dxcompiler.dll was not found: console shaders cannot be translated",
+                    "install the Windows SDK (DXC) or set runtime.dxc_dir",
+                )
+            )
+        result.notes.append(
+            "Leonida starts through its own launcher (scripts/play-d3d12.ps1), which applies "
+            "its own defaults: Series X at 2560x1440 with the title's dynamic resolution "
+            "(1080-1440 lines) and its own upscaler. Its saves and caches stay under "
+            "%LOCALAPPDATA%\\Leonida\\d3d12, its own folder."
+        )
     else:
         for candidate in _exe_candidates(result.source_dir, target, profiles[0], "xcl.exe"):
             if candidate.is_file():

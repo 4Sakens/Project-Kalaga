@@ -24,6 +24,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_GAME_ROOT = r"D:\GTA 6"
 DEFAULT_VICTORY_DIR = r"D:\VIctory"
 DEFAULT_XCL_DIR = r"D:\xcl"
+# ProjectLeonida/mandy's checkout (its D3D12 runtime is the d3d12/ folder inside it).
+DEFAULT_LEONIDA_DIR = r"D:\Leonida"
 
 
 @dataclass
@@ -41,6 +43,10 @@ class RuntimeConfig:
     preferred: str = "victory"
     victory_dir: str = DEFAULT_VICTORY_DIR
     xcl_dir: str = DEFAULT_XCL_DIR
+    # Another runtime that runs the same title: mandy's own D3D12 one. Its
+    # launch is its own (scripts/play-d3d12.ps1, which applies its defaults) and
+    # its switches are LEONIDA_*, not VICTORY_*.
+    leonida_dir: str = DEFAULT_LEONIDA_DIR
     fivestar_dir: str = "fivestar"
     # Rust target triple; empty = host default (x86_64-pc-windows-msvc).
     # A gnullvm triple builds without Visual Studio (bundled lld).
@@ -135,6 +141,7 @@ def load(path: str | os.PathLike | None = None) -> Config:
         preferred=_as_str(runtime.get("preferred"), "victory").lower(),
         victory_dir=_as_str(runtime.get("victory_dir"), DEFAULT_VICTORY_DIR),
         xcl_dir=_as_str(runtime.get("xcl_dir"), DEFAULT_XCL_DIR),
+        leonida_dir=_as_str(runtime.get("leonida_dir"), DEFAULT_LEONIDA_DIR),
         fivestar_dir=_as_str(runtime.get("fivestar_dir"), "fivestar"),
         target=_as_str(runtime.get("target")),
         dxc_dir=_as_str(runtime.get("dxc_dir")),

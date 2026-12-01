@@ -207,6 +207,33 @@ def victory_env(cfg: Config, preset: presets.Preset | None) -> tuple[dict[str, s
     return env, notes
 
 
+def leonida_env(cfg: Config, preset: presets.Preset | None) -> tuple[dict[str, str], list[str]]:
+    """The environment a leonida process gets: inherited, preset, extra_env.
+
+    Leonida reads ``LEONIDA_*`` switches of its own, and its launcher sets its
+    own researched defaults for them before starting the title, so an inherited
+    one would be overwritten anyway: with a preset they are dropped (paths
+    kept) and the note says so, as ``victory_env`` does for ``VICTORY_*``.
+    """
+
+    env = dict(os.environ)
+    notes: list[str] = []
+    if preset:
+        dropped = sorted(
+            k for k in env
+            if k.upper().startswith("LEONIDA_") and k.upper() not in presets.PATH_VARIABLES
+        )
+        for key in dropped:
+            del env[key]
+        if dropped:
+            notes.append("preset: ignored inherited " + ", ".join(dropped)
+                         + " (put them in [launch.extra_env] to keep them)")
+        env.update(presets.environment(preset))
+        notes.append(f"preset {preset.name}: {preset.summary}")
+    env.update(cfg.launch.extra_env)
+    return env, notes
+
+
 def compose(assessment: Assessment, scan: gamefs.GameScan, cfg: Config) -> LaunchPlan:
     if assessment.executable is None:
         raise RuntimeError(
@@ -249,6 +276,26 @@ def compose(assessment: Assessment, scan: gamefs.GameScan, cfg: Config) -> Launc
         argv += cfg.launch.extra_args
         env.update(cfg.launch.extra_env)  # still the last word, over VICTORY_LOG too
         notes.extend(stage_fidelityfx(assessment, env))
+    elif assessment.runtime == "leonida":
+        env, notes = leonida_env(cfg, preset)
+        console = cfg.launch.console or (preset.console if preset else "") or "series-x"
+        # Its own launcher is the entry point: it applies the project's
+        # researched LEONIDA_* defaults (Series X, 1440p, dynamic resolution,
+        # ray tracing off, stores beside the guard ...), which no preset here
+        # could reproduce without copying that list and watching it drift.
+        script = Path(assessment.source_dir) / "scripts" / "play-d3d12.ps1"
+        argv = [
+            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", str(script), "-Game", str(scan.directory),
+        ]
+        if console == "series-s":
+            argv.append("-SeriesS")
+        if cfg.launch.warp:
+            notes.append("WARP is a victory switch; Leonida has none, so this run is on the card")
+        argv += cfg.launch.extra_args
+        env["LEONIDA_GAME_DIR"] = str(scan.directory)
+        env.update(cfg.launch.extra_env)  # still the last word
+        cwd = str(assessment.source_dir)
     else:
         env = dict(os.environ)
         notes = []

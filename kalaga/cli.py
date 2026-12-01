@@ -195,7 +195,13 @@ def cmd_build(args) -> int:
         toolchain_bin=cfg.runtime.toolchain_bin,
     )
     runtime = args.runtime or cfg.runtime.preferred
-    source = Path(cfg.runtime.victory_dir if runtime == "victory" else cfg.runtime.xcl_dir)
+    if runtime == "victory":
+        source = Path(cfg.runtime.victory_dir)
+    elif runtime == "leonida":
+        # mandy's workspace: the runtime crate is the checkout's d3d12/ folder.
+        source = plan.leonida_crate(Path(cfg.runtime.leonida_dir))
+    else:
+        source = Path(cfg.runtime.xcl_dir)
     cargo = env.tool("cargo")
     if not cargo.present:
         print("cargo is not installed; install Rust from https://rustup.rs", file=sys.stderr)
@@ -222,13 +228,13 @@ def cmd_build(args) -> int:
         return EXIT_NOT_READY
 
     profile = ["--profile", "diag"] if args.diag else ["--release"]
-    package = "victory" if runtime == "victory" else "xcl"
+    package = {"victory": "victory", "leonida": "leonida"}.get(runtime, "xcl")
     argv = [cargo.path]
     if cfg.runtime.toolchain:
         argv.append(f"+{cfg.runtime.toolchain}")
     argv += ["build", *profile, "-p", package]
     if args.diag:
-        argv += ["--features", "diagnostics"]
+        argv += ["--features", "diagnostics,mimalloc" if package == "leonida" else "diagnostics"]
     if cfg.runtime.target:
         argv += ["--target", cfg.runtime.target]
     cfg.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -280,7 +286,9 @@ def cmd_launch(args) -> int:
         dxc_dir=cfg.runtime.dxc_dir,
         toolchain_bin=cfg.runtime.toolchain_bin,
     )
-    runtime = args.runtime or cfg.runtime.preferred
+    # A preset of another runtime picks that runtime: rx7600-leonida is not a
+    # set of VICTORY_* switches for victory.exe.
+    runtime = args.runtime or presets.runtime_for(cfg.launch.preset, cfg.runtime.preferred)
     assessment = plan.assess(runtime, env, scan, cfg)
     if args.json:
         print(json.dumps(assessment.to_dict(), indent=2))

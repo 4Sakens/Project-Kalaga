@@ -627,7 +627,9 @@ class CliTests(TempCase):
         payload = json.loads(out_path.read_text(encoding="utf-8"))
         self.assertEqual(payload["game"]["identity"]["title_id"], "7952987A")
         self.assertTrue(payload["game"]["ok"])
-        self.assertEqual(len(payload["runtimes"]), 2)
+        # victory, xcl, and mandy's own runtime (runtime.leonida_dir).
+        self.assertEqual(len(payload["runtimes"]), len(plan.RUNTIMES))
+        self.assertIn("leonida", {r["runtime"] for r in payload["runtimes"]})
 
 
 @unittest.skipUnless(
