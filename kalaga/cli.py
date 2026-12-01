@@ -1165,7 +1165,10 @@ def cmd_inspect(args) -> int:
         for path in written:
             print(f"report written to {path}")
     if args.json:
-        print(json.dumps(report.to_dict(), indent=2))
+        payload = report.to_dict()
+        if diff is not None:
+            payload["diff"] = diff
+        print(json.dumps(payload, indent=2))
     elif not args.quiet:
         print(report.summary())
         if diff is not None:

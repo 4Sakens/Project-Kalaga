@@ -377,6 +377,14 @@ class DiffTests(TempCase):
         with self.assertRaises(buildinfo.InspectError):
             buildinfo.diff_reports({"schema": "something-else", "files": []}, report)
 
+    def test_malformed_archive_entry_is_rejected(self) -> None:
+        game = make_build(self.root)
+        report = buildinfo.inspect(game).to_dict()
+        broken = dict(report)
+        broken["rpf9"] = [{}]
+        with self.assertRaises(buildinfo.InspectError):
+            buildinfo.diff_reports(broken, report)
+
 
 class WriteTests(TempCase):
     def test_write_failure_is_an_inspect_error(self) -> None:
@@ -433,6 +441,20 @@ class CliTests(TempCase):
         foreign.write_text('{"schema": "other"}', encoding="utf-8")
         code = cli.main(["inspect", "--dir", str(game), "--diff", str(foreign), "--quiet"])
         self.assertEqual(code, cli.EXIT_USAGE)
+
+    def test_inspect_json_carries_the_diff(self) -> None:
+        game = make_build(self.root)
+        first = self.root / "reports" / "first.json"
+        cli.main(["inspect", "--dir", str(game), "--out", str(first), "--quiet"])
+        (game / "extra.rpf").write_bytes(rpf9())
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cli.main(["inspect", "--dir", str(game), "--diff", str(first), "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(payload["schema"], buildinfo.SCHEMA)
+        self.assertEqual(payload["diff"]["schema"], "kalaga-build-inspection-diff/1")
+        self.assertEqual(payload["diff"]["added"], ["extra.rpf"])
 
     def test_inspect_json_and_markdown(self) -> None:
         game = make_build(self.root)

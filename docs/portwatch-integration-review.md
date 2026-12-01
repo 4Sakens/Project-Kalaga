@@ -6,14 +6,13 @@ Three PortWatch repositories were reviewed against Project Kalaga on
 this machine faster, more stable or easier to diagnose, and to leave the
 working runtime alone when it does not.
 
-**Result in one line:** two integrations — a read-only build inspector
-(`python -m kalaga inspect`) and an opt-in runtime port that pools the clamp
-buffers and keeps a first one under the driver's 64 KiB bucket
-(`VICTORY_CLAMP_POOL=1`, patch 0152) — and **no change to the default runtime**:
-the port is off by default and was not measured in game (the shared slot was
-held by another chat), so no fps or card-memory result is claimed.  The
-low-end fork's separate 64 KiB card-copy trim remains inert at this preset's
-1 MiB card-copy floor.
+**Result in one line:** one integration and one opt-in runtime port — a
+read-only build inspector (`python -m kalaga inspect`) and a clamp-buffer
+pool (`VICTORY_CLAMP_POOL=1`, patch 0152) — and **no change to the default
+runtime**: the port is off by default and was not measured in game (the
+shared slot was held by another chat), so no fps or card-memory result is
+claimed.  The low-end fork's separate 64 KiB card-copy trim remains inert at
+this preset's 1 MiB card-copy floor.
 
 | Repository | Commit reviewed | Licence | Size | Verdict |
 |---|---|---|---|---|
@@ -74,7 +73,7 @@ reduces the card's memory use.
 
 | Upstream idea | Our state (checked) | Decision |
 |---|---|---|
-| Reuse the lists' clamp buffers instead of making one per list (`VICTORY_CLAMP_POOL`) | **Not covered before:** `SPARE_BATCH` pools 256 KiB *batch* buffers, not the 64 KiB `indirect_args` clamp buffer, which every clamping `HostList` allocates for its life and `reset_recycled` did not return. Patch 0152 adds a pool (up to 64) and sizes a first buffer at 65,280 bytes, under the driver's 256 KiB bucket for an exact 64 KiB commit. | **Ported, opt-in (0152), unmeasured in game.** |
+| Reuse the lists' clamp buffers instead of making one per list (`VICTORY_CLAMP_POOL`) | **Not covered before:** `SPARE_BATCH` pools 256 KiB *batch* buffers, not the 64 KiB `indirect_args` clamp buffer, which every clamping `HostList` allocates for its life and `reset_recycled` did not return. Patch 0152 adds a pool (up to 64 of the 65,280-byte buffers) and sizes a first buffer for a clamp that fits at 65,280 bytes, under the driver's 256 KiB bucket; a larger first clamp stays on 64 KiB steps. | **Implemented, opt-in (0152), unmeasured in game.** |
 | Size a small card copy below 64 KiB so the driver's 256 KiB bucket is not used (`VICTORY_CARD_COPY_TRIM`) | Not present. Our `card_limits()` admits a card copy only at ≥ 1 MiB, pinned by the quality preset (`VICTORY_CARD_BUFFERS_MIN_MB=1`, `kalaga/presets.py:246`; the Eight tier's own default is 16 MiB), so no 64 KiB copy ever gets a card side and the trim would change nothing. | **Conditional; not enabled.** See below. |
 | Put *all* small copies on the card (`VICTORY_CARD_BUFFERS_MIN_KB=64`) and trim them | Our switch exists but the preset leaves it at 1 MiB. Lowering it would reallocate the same card-buffer cap (512 MB, up to 768 MB under the live policy) toward thousands of tiny buffers, evicting larger copies; it is not a cap increase, but it is a poor trade on a card already 1.3–2.1 GB over budget. The fork's net −1.5 GB depends on its own allocator and a CPU-bound frame. | **Rejected for now**, unmeasured here. |
 | Hold the title's threads at normal priority (`VICTORY_TITLE_PRIORITY_MAX=0`) | Our runtime never raises the title's threads: only its own helpers are set below/above normal (`release.rs`, `picked.rs`, `pipeline/make.rs`, `queue/behind.rs`). There is nothing to cap. | **Not applicable.** |
@@ -110,19 +109,24 @@ opportunity is per clamping list, not per frame.
 
 Patch 0152 adds `VICTORY_CLAMP_POOL=1`:
 
-- a first clamp buffer is 65,280 bytes (`clamp_bytes_for`), which the driver
-  commits in its 64 KiB bucket instead of the 256 KiB bucket an exact 64 KiB
-  buffer takes (upstream's RX 7600 measurement, not ours);
-- `reset_recycled` returns the buffer to a pool of up to 64, and the next list
-  takes one that is large enough; batch buffers are pooled after every reset
-  too, not only when the recording used none;
+- a first clamp buffer for a clamp that fits is 65,280 bytes
+  (`clamp_bytes_for`), which the driver commits in its 64 KiB bucket instead
+  of the 256 KiB bucket an exact 64 KiB buffer takes (upstream's RX 7600
+  measurement, not ours); a larger first clamp is rounded up to 64 KiB steps
+  as before;
+- `reset_recycled` returns a 65,280-byte buffer to a pool of up to 64, and the
+  next list takes one that is large enough; grown buffers are not pooled, so
+  the pool cannot hold a lot of the card;
 - off by default: with the variable unset, the allocation, naming and reset
   paths are unchanged.
 
 Checks run: `cargo test -p victory-gpu clamp_tests` (2 passed: the 65,280-byte
-boundary and the pooled/grown allocation widths); the full series (129 patches,
-0001–0152) applies in order on `c0d38c34`; `cargo check -p victory-gpu` passes
-at its tip.  Not run: the in-game A/B.  `switchab` held the shared game slot
+boundary and the pooled/grown allocation widths), and with the switch on and
+one test thread, `cargo test -p victory-gpu a_reset_list_lends --
+--test-threads=1` (a WARP test where a second list takes the first list's
+pooled buffer).  The full series (129 patches, 0001–0152) applies in order on
+`c0d38c34`; `cargo check -p victory-gpu` passes at its tip.  Not run: the
+in-game A/B.  `switchab` held the shared game slot
 from 12:24 to 13:54 on 2026-12-01, and a second instance is not allowed.  The
 exact A/B, for the next free slot, is in "Follow-ups".
 
@@ -187,8 +191,9 @@ the upstream project.
 
 The upstream preflight would have blocked on this PC's real dump, because it
 does not know the console modules: it lists `xmem.dll`, `d3d12_xs.dll`,
-`GameInput.dll`, `chad.dll`, `xg_xs.dll`, `XCRDAPI.dll`, `xapu.dll` and
-`AcpHal.dll` as missing.  Our port checks the module names VIctory-RDNA's
+`GameInput.dll`, `chad.dll`, `xg_xs.dll`, `XCRDAPI.dll`, `xapu.dll`,
+`AcpHal.dll` and `xgameruntime.dll` (when imported) as missing.  Our port
+checks the module names VIctory-RDNA's
 `victory-hle` registers (`crates/victory-hle/src/lib.rs` and the `dlls:` tables
 in `modules/*.rs`, checked 2026-12-01) and reports them as supplied by the
 layer.
@@ -210,7 +215,8 @@ issues     : 0 error(s), 0 warning(s)
 
 - 22 RPF9 headers, each with its candidate catalog region (for example
   `levels.rpf` `0x40..0x1b070`) and header SHA-256; 0 bad headers.
-- 64 imports on the executable; the 8 console modules above are separated.
+- 64 imports on the executable; the eight console modules this executable
+  imports are separated (nine names are known).
 - 57 RDS5 texture stores (62.2 GB) identified by signature only.
 - `Catalog000.bin` (815,104 bytes) is classified as a PE without an executable
   entry, which is what it is.
@@ -281,7 +287,7 @@ review, and a second instance is not allowed.  What was run:
 | Preflight | x64 executable, entry in `.text` (0x56a1ec8), 0 missing dependencies after console modules are separated |
 | Issues | 0 errors, 0 warnings |
 | JSON / Markdown | 54 KB / 4 KB |
-| Clamp port, unit tests | `cargo test -p victory-gpu clamp_tests`: 2 passed |
+| Clamp port, tests | `cargo test -p victory-gpu clamp_tests`: 2 passed; cross-list WARP test with `VICTORY_CLAMP_POOL=1` and one thread |
 | Clamp port, series | 129 patches (0001–0152) apply in order on `c0d38c34`; `cargo check -p victory-gpu` passes at the tip |
 | Clamp port, in game | **not run** (slot held); no memory or fps number is claimed |
 
@@ -304,6 +310,9 @@ python -m kalaga inspect --hash-all               # explicit, slow: hashes every
 The report is refused inside the inspected folder.  Exit code 0 means no error
 finding, 2 means the build has a blocking finding, 1 means the report path or
 the previous report was unusable.
+
+With `--diff`, `--json` adds a `"diff"` key to the report object instead of
+silently dropping the comparison.
 
 The runtime port is separate and off unless asked for; add this to a copy of
 the launch config (never the play config) and launch normally:

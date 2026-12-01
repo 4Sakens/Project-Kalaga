@@ -975,8 +975,22 @@ def diff_reports(previous: dict, current: dict) -> dict:
                     "after": after.get("file_type"),
                 }
             )
-    before_headers = {item["rel"].lower(): item["header_sha256"] for item in previous.get("rpf9", [])}
-    after_headers = {item["rel"].lower(): item["header_sha256"] for item in current.get("rpf9", [])}
+    def headers(report: dict) -> dict[str, str]:
+        items = report.get("rpf9", [])
+        if not isinstance(items, list):
+            raise InspectError("report rpf9 is not a list")
+        found: dict[str, str] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                raise InspectError("report rpf9 entry is not an object")
+            rel, sha = item.get("rel"), item.get("header_sha256")
+            if not isinstance(rel, str) or not isinstance(sha, str):
+                raise InspectError("report rpf9 entry lacks rel/header_sha256")
+            found[rel.lower()] = sha
+        return found
+
+    before_headers = headers(previous)
+    after_headers = headers(current)
     header_changed = sorted(
         key
         for key in before_headers.keys() & after_headers.keys()
