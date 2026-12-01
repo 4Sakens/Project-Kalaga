@@ -88,12 +88,12 @@ cannot launch at the same time.
 
 **No two chats are measuring the same binary.** Each number belongs to the tree in its row, not to the series.
 
-| Build | Where | Series | Binary / result |
-|---|---|---|---|
-| The user's play build | `D:/VIctory-RDNA`, branch `kalaga-prs` at `4c770909` | **0130 + 0148's live-budget port** (f87c33fd + 1 commit; 0131-0147 not in it) | **both profiles rebuilt 2026-12-01**: release 11:35, 59,397,369 B (the shortcut runs release) and diag 08:24; both carry the live-budget cap; a 50 s release run at 11:48 logged 768 MB at a 7,365 MB live budget |
-| The fullcheck / A-B test tree | `D:/VIctory-RDNA-mainbuild` at `02b67355` | through **0147** (124; **no 0148**) | diag and release 2026-11-30 18:56; fixed 512 MB cap on this card, not the live policy |
-| The series' tip test tree | `D:/VIctory-RDNA-samebuild2` | through **0151** (the 128 patches on `c0d38c34`; **has 0148**) | `samebuild-tip`: **4.4/4.0** last-25 / h2h (the measure), **4.9/4.9** (the first), busy 97-98 %; live-budget policy |
-| The series (source of truth) | the series' code at `a492724` (the patches; the docs/handoff on top, this file) | **128 patches, 0001-0151; has 0148** | applies in order on `c0d38c34` with plain `git am --keep-cr`, exit 0 (`logs/series-main-apply.out`) |
+| Build | Where | Series | 0148 | Binary / result |
+|---|---|---|---|---|
+| The user's play build | `D:/VIctory-RDNA`, branch `kalaga-prs` at `4c770909` | **0130 + 0148's live-budget port** (f87c33fd + 1 commit; 0131-0147 not in it) | **yes** | **both profiles rebuilt 2026-12-01**: release 11:35, 59,397,369 B (the shortcut runs release), diag 08:24; release picker run 11:48 (50 s, playcheck save copy) logged 768 MB at a 7,365 MB live budget and the 4,608 MB texture cap; the in-world proof is the diag |
+| The fullcheck / A-B test tree | `D:/VIctory-RDNA-mainbuild` at `02b67355` | through **0147** (124) | **no** | diag and release 2026-11-30 18:56; fixed 512 MB cap |
+| The series' tip test tree | `D:/VIctory-RDNA-samebuild2` | through **0151** (the 128 patches on `c0d38c34`) | **yes** | `samebuild-tip`: **4.4/4.0** last-25 / h2h (the measure), **4.9/4.9** (the first), busy 97-98 % |
+| The series (source of truth) | the series' code at `a492724` (the patches; the docs/handoff on top, this file) | **128 patches, 0001-0151** | **yes** | applies in order on `c0d38c34` with plain `git am --keep-cr`, exit 0 (`logs/series-main-apply.out`) |
 
 Every other chat's worktree is its own branch slice, cut from the `kalaga-prs` of its start
 date plus its own patch: the eight 0130+patch trees (one is 112 — correct carries 0138+0139)
@@ -103,19 +103,16 @@ are churn 0130+0147, correct 0130+0138/0139, bench 0130+0140, prepare 0130+0143,
 keycaps from about 0105, framegen from `d7579387`. So a chat's fps is a number for *its* slice,
 not for series, and the fullcheck's 0147 is four patches short of main (0148-0151 are not in it).
 
-**Policy drift (checked 2026-12-01 11:48):** a source scan of the worktrees'
-`crates/victory-gpu/src/vram.rs` (the live-budget test) finds 0148 in nine: play and
-livebuf (`4c770909`), leonida, vramfit, samebuild2, series-clean, series-leonida,
-seriescheck2 and vramseries. The other 41 worktrees are pre-0148, including the
-fullcheck/0147 tree and the tracked eight 0130+patch slices; those tracked builds'
-fixed cap defaults to 512 MB on this card (the base arm), so their fps is not a
-4c770909 number. The shortcut runs the **release** profile: that binary was still the
-2026-11-29 pre-0148 build and was rebuilt from `4c770909` at 11:35 (59,397,369 B).
-A 50 s release run on the playcheck save copy (11:48, `logs/victory-20261201-114815.log`)
-logged the live policy at `live_budget_mb=7365` with `card_buffers_max_mb=768` and
-the fixed 4,608 MB texture cap, then timed out as intended, with no device removal;
-the diag (08:24) is the A/B-verified binary. The old fork `D:/VIctory`
-(`rx7600-fork`) is a different base and stays outside this policy.
+**0148 source scan (checked 2026-12-01 11:48):** 9 of the 50 RDNA worktrees have
+the live-budget code: play/livebuf (`4c770909`), leonida, vramfit, samebuild2,
+series-clean, series-leonida, seriescheck2, vramseries; the other 41, including the
+fullcheck/0147 and the eight 0130+patch slices above, are pre-0148 and were not
+changed. Their fixed cap defaults to 512 MB on this card (the base arm), so their fps
+is not a 4c770909 number; some of the nine are source-only, and the table's three
+build rows are the build-level checks. The play release needed no `kalaga prepare`
+(4c770909 changes no shaders); its picker run's policy line is in the table, and the
+in-world proof remains the diag. The old fork `D:/VIctory` (`rx7600-fork`) is outside
+this policy.
 
 **The controlled comparison is done — `samebuild`, 2026-11-30 23:17-00:01, all four runs
 dirty=0:** the play tree as it then was (0130) ran **6.1/7.4 fps** in the h2h window and **6.4/7.7** in the
