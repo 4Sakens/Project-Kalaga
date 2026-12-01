@@ -751,6 +751,38 @@ class BuildReport:
         lines.append("")
         return "\n".join(lines)
 
+    def summary(self) -> str:
+        """The few lines `kalaga inspect` prints: identity, size, preflight, issues."""
+        lines = [
+            f"build      : {self.root}",
+            f"identity   : {self.identity.name or 'unknown'} "
+            f"(id={self.identity.title_id or '-'} version={self.identity.version or '-'})",
+            f"files      : {self.file_count}  ({human_bytes(self.logical_bytes)})",
+        ]
+        kinds = ", ".join(
+            f"{KIND_LABELS.get(kind, kind)} {totals['files']}"
+            for kind, totals in self.by_kind().items()
+        )
+        if kinds:
+            lines.append(f"types      : {kinds}")
+        pe = self.preflight.pe
+        if self.preflight.executable_found:
+            shape = "not parsed"
+            if pe:
+                where = "in" if pe.entry_in_executable_section else "outside"
+                shape = (
+                    f"{pe.machine_name} {'DLL' if pe.is_dll else 'executable'}, "
+                    f"entry 0x{pe.entry_rva:x} {where} executable code"
+                )
+            verdict = "ready (static only)" if self.preflight.launch_ready else "blocked"
+            lines.append(f"preflight  : {self.preflight.executable_path} found; {shape}; {verdict}")
+        else:
+            declared = self.preflight.declared_executable or "no executable declared"
+            lines.append(f"preflight  : {declared} not found")
+        errors = sum(1 for issue in self.issues if issue.severity == "error")
+        lines.append(f"issues     : {errors} error(s), {len(self.issues) - errors} warning(s)")
+        return "\n".join(lines)
+
 
 def inventory(root: Path, *, hash_all: bool = False) -> tuple[list[FileEntry], list[gamefs.Issue]]:
     """Walk *root* without following links and classify every file."""
@@ -890,16 +922,29 @@ def inspect(root: str | os.PathLike, *, hash_all: bool = False) -> BuildReport:
 def diff_reports(previous: dict, current: dict) -> dict:
     """What changed between two inspection reports, and whether it looks partial."""
 
+    for label, report in (("previous", previous), ("current", current)):
+        if not isinstance(report, dict) or report.get("schema") != SCHEMA:
+            schema = report.get("schema") if isinstance(report, dict) else None
+            raise InspectError(f"{label} report is not {SCHEMA}: {schema!r}")
+
     def index(report: dict) -> dict[str, dict]:
-        return {
-            entry["source_path"].lower(): entry
-            for entry in report.get("files", [])
-        }
+        entries = report.get("files")
+        if not isinstance(entries, list):
+            raise InspectError("report has no files list")
+        found: dict[str, dict] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise InspectError("report file entry is not an object")
+            path, size = entry.get("source_path"), entry.get("source_size")
+            if not isinstance(path, str) or not isinstance(size, int):
+                raise InspectError("report file entry lacks source_path/source_size")
+            found[path.lower()] = entry
+        return found
 
     old, new = index(previous), index(current)
     added = sorted(new.keys() - old.keys())
     removed = sorted(old.keys() - new.keys())
-    grown, shrunk, rekind = [], [], []
+    grown, shrunk, rekind, rewritten = [], [], [], []
     for key in sorted(old.keys() & new.keys()):
         before, after = old[key], new[key]
         if before["source_size"] != after["source_size"]:
@@ -909,12 +954,25 @@ def diff_reports(previous: dict, current: dict) -> dict:
                 "after": after["source_size"],
             }
             (grown if after["source_size"] > before["source_size"] else shrunk).append(item)
-        if before["file_type"] != after["file_type"]:
+        elif (
+            before.get("source_sha256")
+            and after.get("source_sha256")
+            and before["source_sha256"] != after["source_sha256"]
+        ):
+            # Same bytes on disk by size, different content: a hash pass sees it.
+            rewritten.append(
+                {
+                    "source_path": after["source_path"],
+                    "before": before["source_sha256"],
+                    "after": after["source_sha256"],
+                }
+            )
+        if before.get("file_type") != after.get("file_type"):
             rekind.append(
                 {
                     "source_path": after["source_path"],
-                    "before": before["file_type"],
-                    "after": after["file_type"],
+                    "before": before.get("file_type"),
+                    "after": after.get("file_type"),
                 }
             )
     before_headers = {item["rel"].lower(): item["header_sha256"] for item in previous.get("rpf9", [])}
@@ -932,6 +990,7 @@ def diff_reports(previous: dict, current: dict) -> dict:
         "removed": [old[key]["source_path"] for key in removed],
         "grown": grown,
         "shrunk": shrunk,
+        "hash_changed": rewritten,
         "reclassified": rekind,
         "archive_header_changed": header_changed,
         "files_before": len(old),
@@ -950,14 +1009,17 @@ def write_report(report: BuildReport, path: str | os.PathLike, *, markdown: bool
     """Write a report outside the inspected tree (the source stays read-only)."""
 
     target = Path(path)
-    root = report.root.resolve()
-    if target.resolve().is_relative_to(root):
-        raise InspectError(f"refusing to write inside the inspected folder: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if markdown:
-        target.write_text(report.to_markdown(), encoding="utf-8")
-    else:
-        target.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
+    try:
+        root = report.root.resolve()
+        if target.resolve().is_relative_to(root):
+            raise InspectError(f"refusing to write inside the inspected folder: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if markdown:
+            target.write_text(report.to_markdown(), encoding="utf-8")
+        else:
+            target.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        raise InspectError(f"cannot write {target}: {exc}") from exc
     return target
 
 

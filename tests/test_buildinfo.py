@@ -6,6 +6,8 @@ folder, so no game file, executable dump or save is needed or produced.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import struct
 import tempfile
@@ -356,8 +358,41 @@ class DiffTests(TempCase):
         diff = buildinfo.diff_reports(before, after)
         self.assertEqual(diff["archive_header_changed"], ["common.rpf"])
 
+    def test_same_size_content_change_is_named(self) -> None:
+        game = make_build(self.root)
+        before = buildinfo.inspect(game, hash_all=True).to_dict()
+        after = buildinfo.inspect(game, hash_all=True).to_dict()
+        changed = next(entry for entry in after["files"] if "source_sha256" in entry)
+        changed["source_sha256"] = "0" * 64
+        diff = buildinfo.diff_reports(before, after)
+        self.assertEqual(
+            [item["source_path"] for item in diff["hash_changed"]],
+            [changed["source_path"]],
+        )
+        self.assertTrue(diff["complete"])
+
+    def test_foreign_report_is_rejected(self) -> None:
+        game = make_build(self.root)
+        report = buildinfo.inspect(game).to_dict()
+        with self.assertRaises(buildinfo.InspectError):
+            buildinfo.diff_reports({"schema": "something-else", "files": []}, report)
+
 
 class WriteTests(TempCase):
+    def test_write_failure_is_an_inspect_error(self) -> None:
+        game = make_build(self.root)
+        report = buildinfo.inspect(game)
+        target = self.root / "reports" / "taken"
+        target.mkdir(parents=True)
+        with self.assertRaises(buildinfo.InspectError):
+            buildinfo.write_report(report, target)
+
+    def test_summary_names_the_preflight_and_types(self) -> None:
+        game = make_build(self.root)
+        text = buildinfo.inspect(game).summary()
+        self.assertIn("preflight  :", text)
+        self.assertIn("game_scarlett_master.exe", text)
+
     def test_refuses_to_write_inside_the_dump(self) -> None:
         game = make_build(self.root)
         report = buildinfo.inspect(game)
@@ -382,6 +417,23 @@ class WriteTests(TempCase):
 
 
 class CliTests(TempCase):
+    def test_inspect_quiet_prints_nothing(self) -> None:
+        game = make_build(self.root)
+        out = self.root / "reports" / "quiet.json"
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cli.main(["inspect", "--dir", str(game), "--out", str(out), "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(buffer.getvalue(), "")
+
+    def test_inspect_rejects_a_foreign_diff_report(self) -> None:
+        game = make_build(self.root)
+        foreign = self.root / "reports" / "foreign.json"
+        foreign.parent.mkdir(parents=True)
+        foreign.write_text('{"schema": "other"}', encoding="utf-8")
+        code = cli.main(["inspect", "--dir", str(game), "--diff", str(foreign), "--quiet"])
+        self.assertEqual(code, cli.EXIT_USAGE)
+
     def test_inspect_json_and_markdown(self) -> None:
         game = make_build(self.root)
         out = self.root / "reports" / "one.json"

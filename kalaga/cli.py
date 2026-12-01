@@ -1113,42 +1113,11 @@ def cmd_report(args) -> int:
     return EXIT_OK if scan.ok else EXIT_INVALID_GAME
 
 
-def _inspect_summary(report: buildinfo.BuildReport) -> str:
-    lines = [
-        f"build      : {report.root}",
-        f"identity   : {report.identity.name or 'unknown'} "
-        f"(id={report.identity.title_id or '-'} version={report.identity.version or '-'})",
-        f"files      : {report.file_count}  ({buildinfo.human_bytes(report.logical_bytes)})",
-    ]
-    kinds = ", ".join(
-        f"{buildinfo.KIND_LABELS.get(kind, kind)} {totals['files']}"
-        for kind, totals in report.by_kind().items()
-    )
-    if kinds:
-        lines.append(f"types      : {kinds}")
-    pe = report.preflight.pe
-    if report.preflight.executable_found:
-        shape = "not parsed"
-        if pe:
-            where = "in" if pe.entry_in_executable_section else "outside"
-            shape = (
-                f"{pe.machine_name} {'DLL' if pe.is_dll else 'executable'}, "
-                f"entry 0x{pe.entry_rva:x} {where} executable code"
-            )
-        verdict = "ready (static only)" if report.preflight.launch_ready else "blocked"
-        lines.append(f"preflight  : {report.preflight.executable_path} found; {shape}; {verdict}")
-    else:
-        declared = report.preflight.declared_executable or "no executable declared"
-        lines.append(f"preflight  : {declared} not found")
-    errors = sum(1 for issue in report.issues if issue.severity == "error")
-    lines.append(f"issues     : {errors} error(s), {len(report.issues) - errors} warning(s)")
-    return "\n".join(lines)
-
-
 def _inspect_diff_text(diff: dict) -> str:
     lines = [
         f"diff       : +{len(diff['added'])} added, -{len(diff['removed'])} removed, "
         f"{len(diff['grown'])} grew, {len(diff['shrunk'])} shrank, "
+        f"{len(diff['hash_changed'])} changed in place, "
         f"{len(diff['reclassified'])} reclassified; "
         f"looks incomplete: {'yes' if diff['looks_incomplete'] else 'no'}",
     ]
@@ -1156,6 +1125,8 @@ def _inspect_diff_text(diff: dict) -> str:
         lines.append(f"  - gone: {name}")
     for item in diff["shrunk"][:10]:
         lines.append(f"  - smaller: {item['source_path']} {item['before']} -> {item['after']} bytes")
+    for item in diff["hash_changed"][:10]:
+        lines.append(f"  - rewritten: {item['source_path']} (same size, new SHA-256)")
     return "\n".join(lines)
 
 
@@ -1176,19 +1147,27 @@ def cmd_inspect(args) -> int:
         except (OSError, json.JSONDecodeError) as exc:
             print(f"error: cannot read the previous report: {exc}", file=sys.stderr)
             return EXIT_USAGE
-        diff = buildinfo.diff_reports(previous, report.to_dict())
+        try:
+            diff = buildinfo.diff_reports(previous, report.to_dict())
+        except buildinfo.InspectError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+    written: list[Path] = []
     try:
         if args.out:
-            print(f"report written to {buildinfo.write_report(report, args.out)}")
+            written.append(buildinfo.write_report(report, args.out))
         if args.md:
-            print(f"report written to {buildinfo.write_report(report, args.md, markdown=True)}")
+            written.append(buildinfo.write_report(report, args.md, markdown=True))
     except buildinfo.InspectError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    if written and not args.quiet and not args.json:
+        for path in written:
+            print(f"report written to {path}")
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
     elif not args.quiet:
-        print(_inspect_summary(report))
+        print(report.summary())
         if diff is not None:
             print(_inspect_diff_text(diff))
     return EXIT_OK if report.ok else EXIT_INVALID_GAME
