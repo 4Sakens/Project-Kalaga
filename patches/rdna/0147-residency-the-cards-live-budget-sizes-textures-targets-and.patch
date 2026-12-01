@@ -1,0 +1,739 @@
+From 9aac08b4a42bc71d0a75843185a9791d87e56360 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Mon, 30 Nov 2026 17:11:52 -0500
+Subject: [PATCH] residency: the card's live budget sizes textures, targets and
+ card buffers
+
+crossducking/RAZDA4A-XEN #1 (nathanbzrr, "fit 8GB safe profile to live VRAM
+budget") measured on an RX 7600 8 GB that DXGI's local budget is about 7.4 GB
+at boot and about 5.9 GB in play: DWM and the title's first world frame lower
+it. At 78 % of the boot budget with 1,024 MB kept for render targets and card
+buffer copies up to 1,024 MB the process ran 0.5-1.3 GB over the live one and
+stalled in 200 ms copy-backs (3.67 fps native); 65 % / 2,048 MB / 768 MB took
+it to 12.7 fps, 6,169 MB peak under a 5,934-5,981 MB live budget, 0 OOM and 0
+device removals.
+
+Our three numbers were written against the boot budget too, and the playing
+preset's fixed VICTORY_TEXTURE_BUDGET_MB=4608 never consulted it at all.
+`vram` re-reads the local budget while the title plays (once a second at most,
+and on the first question), fixes the tier from the first budget seen - a card
+does not change size mid-run - and derives the three numbers from the live
+budget on the 8 GB tier: a third of it kept for render targets (1,024-2,048
+MB), an eighth of it for card buffer copies (512-768 MB) and textures at 65 %.
+The 12, 16 and large tiers keep exactly the numbers they had, and
+VICTORY_TEXTURE_ROOM_PERCENT, VICTORY_CARD_ROOM_FOR_TARGETS_MB and
+VICTORY_CARD_BUFFERS_MB still win over the policy.
+
+The residency line now prints the policy beside the budget it was computed
+from, and a fixed texture cap is logged where it is read (it makes `room`
+return before the budget is looked at).
+
+Four unit tests for the tiers, and the card-limits test now checks the
+live-budget numbers (8 GB: 768 MB at boot, 741 MB at 5,934 MB).
+---
+ crates/victory-gpu/src/copystat.rs |  16 ++
+ crates/victory-gpu/src/lib.rs      |   2 +
+ crates/victory-gpu/src/resource.rs |  48 ++--
+ crates/victory-gpu/src/shadow.rs   | 148 ++++++------
+ crates/victory-gpu/src/vram.rs     | 359 +++++++++++++++++++++++++++++
+ 5 files changed, 486 insertions(+), 87 deletions(-)
+ create mode 100644 crates/victory-gpu/src/vram.rs
+
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+index 30dee34..ab8c70c 100644
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -867,6 +867,22 @@ fn log_memory() {
+             mb(buffer_copies),
+             crate::host::priority_given(),
+         );
++        // The numbers the line above is admitted at, and where they came
++        // from: the live budget, a tier's shares of it (crate::vram,
++        // crossducking/RAZDA4A-XEN #1). A run's log then shows both at the
++        // same moment.
++        let policy = crate::vram::policy();
++        tracing::info!(
++            "the policy it is admitted at, from the live budget: textures at {} % of it, {} MB kept for render targets, \
++             card buffer copies from {} KB to {} MB ({} tier, live budget {} MB); VICTORY_TEXTURE_ROOM_PERCENT, \
++             VICTORY_CARD_ROOM_FOR_TARGETS_MB and VICTORY_CARD_BUFFERS_MB win over these",
++            policy.texture_room_percent,
++            policy.targets_room >> 20,
++            policy.card_buffers_min >> 10,
++            policy.card_buffers_max >> 20,
++            policy.tier.name(),
++            policy.live >> 20,
++        );
+     }
+     // What else holds memory: the map, on a thread of its own, with every
+     // sixth line; and what the shader table and the pipeline library keep.
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index db502c6..175bc03 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -102,6 +102,8 @@ mod memory;
+ mod shadow;
+ #[cfg(windows)]
+ mod tiles;
++#[cfg(windows)]
++mod vram;
+ pub mod signature;
+ mod switch;
+ #[cfg(all(windows, feature = "diagnostics"))]
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index d619fc1..4256693 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2171,7 +2171,16 @@ fn texture_limit() -> Option<u64> {
+     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+     *LIMIT.get_or_init(|| {
+         let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
++        let limit = mb.trim().parse::<u64>().ok().map(|mb| mb << 20)?;
++        // Said, because a fixed cap is what makes the card run over its budget
++        // by design: [`room`] returns `filled < limit` before it looks at the
++        // live budget at all (docs/performance.md).
++        tracing::info!(
++            texture_budget_mb = limit >> 20,
++            live_budget_mb = crate::vram::policy().live >> 20,
++            "textures are capped at a fixed size: the card's live budget is not consulted (VICTORY_TEXTURE_BUDGET_MB)"
++        );
++        Some(limit)
+     })
+ }
+ 
+@@ -2275,8 +2284,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+ 
+ /// The bytes of the card's memory the texture queue leaves free for
+ /// render targets and other host copies the host itself writes that are
+-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
+-/// before) less what such copies hold now.
++/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (0: none, as before;
++/// without it, [`crate::vram`]: a third of the card's live budget up to
++/// 2,048 MB on an 8 GB card and 3,072 MB on the others) less what such
++/// copies hold now.
+ ///
+ /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
+ /// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
+@@ -2293,13 +2304,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+ #[cfg(windows)]
+ pub(crate) fn targets_room_kept() -> u64 {
+     use std::sync::atomic::Ordering::Relaxed;
+-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+-    let most = *MOST.get_or_init(|| {
+-        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
+-            .ok()
+-            .and_then(|v| v.trim().parse::<u64>().ok())
+-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+-    });
++    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    let most = SET
++        .get_or_init(|| {
++            std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
++                .ok()
++                .and_then(|v| v.trim().parse::<u64>().ok())
++                .map(|mb| mb.min(8192) << 20)
++        })
++        // Without the switch: a third of the card's live budget, at most
++        // 2,048 MB (3,072 MB on the other tiers; `crate::vram`).
++        .unwrap_or_else(crate::vram::targets_room_bytes);
+     // Every host texture's bytes less those of the copies the title fills.
+     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+     most.saturating_sub(targets)
+@@ -2330,15 +2345,22 @@ pub(crate) fn room_lately() -> bool {
+ /// textures wait (runs 170-174); the card copies of title buffers from
+ /// 1 MiB up take 449 MB more of the card than before (941 against 492),
+ /// and 94 gives the textures about that much back.
++///
++/// Without the switch the share comes from the tier and the live budget
++/// ([`crate::vram`]): 65 on an 8 GB card (crossducking/RAZDA4A-XEN #1),
++/// 90 on the others.
+ #[cfg(windows)]
+ fn room_percent() -> u64 {
+-    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+-    *PERCENT.get_or_init(|| {
++    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    SET.get_or_init(|| {
+         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
+             .ok()
+             .and_then(|v| v.trim().parse::<u64>().ok())
+-            .map_or(90, |percent| percent.clamp(50, 97))
++            .map(|percent| percent.clamp(50, 97))
+     })
++    // Without the switch: 65 on an 8 GB card, 90 on every other, from the
++    // card's live budget (`crate::vram`, crossducking/RAZDA4A-XEN #1).
++    .unwrap_or_else(crate::vram::texture_room_percent)
+ }
+ 
+ /// For the card accounting line ([`card_accounting`]): the title texture
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index b18d795..1321405 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -185,42 +185,16 @@ pub(crate) fn cards() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").is_none_or(|v| v != "0"))
+ }
+ 
+-/// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
+-/// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
+-///
+-/// - Unknown (`None`, e.g. WARP) or `<= 12 GiB` (8–12 GB cards, whose WDDM
+-///   budget is below 12 GiB): `(16, 512)` MiB, matching the 12 GB baseline.
+-/// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
+-///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
+-/// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
+-///   capping at 25% of local budget (at most 8 GiB) so "before" twins (up to 2x)
+-///   still leave headroom for textures and render targets.
+-fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
+-    let Some(budget_bytes) = local_vram_budget else {
+-        return (16, 512);
+-    };
+-    let budget_mb = budget_bytes >> 20;
+-    const TWELVE_GIB_MB: u64 = 12 * 1024;
+-    const TWENTY_GIB_MB: u64 = 20 * 1024;
+-    if budget_mb <= TWELVE_GIB_MB {
+-        (16, 512)
+-    } else if budget_mb < TWENTY_GIB_MB {
+-        (4, 2048)
+-    } else {
+-        (1, (budget_mb / 4).min(8192))
+-    }
+-}
+-
+-/// Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and
+-/// optional explicit MiB overrides from `VICTORY_CARD_BUFFERS_MIN_MB` /
++/// Resolve `(min_bytes, max_bytes)` from the tier's defaults and optional
++/// explicit MiB overrides from `VICTORY_CARD_BUFFERS_MIN_MB` /
+ /// `VICTORY_CARD_BUFFERS_MB`.
+ fn resolve_card_limits(
+-    local_vram_budget: Option<u64>,
++    default_min_mb: u64,
++    default_max_mb: u64,
+     min_mb_override: Option<u64>,
+     max_mb_override: Option<u64>,
+ ) -> (u64, u64) {
+     const MIB: u64 = 1 << 20;
+-    let (default_min_mb, default_max_mb) = default_card_limits_mb(local_vram_budget);
+     let min_bytes = min_mb_override.unwrap_or(default_min_mb).saturating_mul(MIB).max(MIB);
+     let max_bytes = max_mb_override.unwrap_or(default_max_mb).saturating_mul(MIB);
+     (min_bytes, max_bytes)
+@@ -230,40 +204,56 @@ fn resolve_card_limits(
+ /// most bytes of such copies (their "before" twins not counted: a copy
+ /// shaders write takes its size twice), both in bytes:
+ /// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
+-/// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
+-/// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
+-/// on `>= 20 GiB` budgets), and explicit env vars always override.
++///
++/// Defaults follow the card's tier and its *live* budget ([`crate::vram`]): on
++/// an 8 GB card the cap is an eighth of the live budget, 512-768 MB (768 MB at
++/// the boot budget, 741 MB at #1's measured 5,934 MB;
++/// crossducking/RAZDA4A-XEN #1), on `<= 12 GiB` budgets 16 MiB / 512 MiB, on
++/// 16 GB cards 4 MiB / 2,048 MiB, on `>= 20 GiB` budgets 1 MiB / a quarter of
++/// the budget up to 8,192 MiB. Explicit env vars always override.
+ fn card_limits() -> (u64, u64) {
+-    static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+-    *LIMITS.get_or_init(|| {
++    use std::sync::atomic::Ordering::Relaxed;
++    // The switches, read once; the defaults follow the live budget, so a card
++    // that loses budget in play loses card-buffer copies with it.
++    static OVER: std::sync::OnceLock<(Option<u64>, Option<u64>, u64)> = std::sync::OnceLock::new();
++    let &(min_mb, max_mb, min_kb) = OVER.get_or_init(|| {
+         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+-        let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+-        let (mut min_bytes, max_bytes) = resolve_card_limits(
+-            vram_budget,
++        let min_kb = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .filter(|kib| *kib > 0)
++            .unwrap_or(0);
++        (
+             env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
+             env_mb("VICTORY_CARD_BUFFERS_MB"),
+-        );
+-        // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
+-        // least size in KiB, so that it can go under 1 MiB: 64 is every title
+-        // buffer. Copies under 1 MiB are nearly all there are and few bytes;
+-        // in the PC's memory every load, store and atomic a shader does on
+-        // them crosses the bus.
+-        if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
+-            && kib > 0
+-        {
+-            min_bytes = kib << 10;
+-        }
+-        if card_all() {
+-            min_bytes = 0;
+-        }
++            min_kb,
++        )
++    });
++    let (tier_min, tier_max) = crate::vram::card_buffer_limits_bytes_now();
++    let (mut min_bytes, max_bytes) = resolve_card_limits(tier_min >> 20, tier_max >> 20, min_mb, max_mb);
++    // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the least
++    // size in KiB, so that it can go under 1 MiB: 64 is every title buffer.
++    // Copies under 1 MiB are nearly all there are and few bytes; in the PC's
++    // memory every load, store and atomic a shader does on them crosses the
++    // bus.
++    if min_kb > 0 {
++        min_bytes = min_kb << 10;
++    }
++    if card_all() {
++        min_bytes = 0;
++    }
++    // Said once per change, since these numbers now follow the live budget: a
++    // run's log shows the cap moving as the card's budget does.
++    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
++    if LOGGED.swap(max_bytes, Relaxed) != max_bytes {
+         tracing::info!(
+-            vram_budget_mb = vram_budget.map(|b| b >> 20),
++            live_budget_mb = crate::vram::policy().live >> 20,
+             card_buffers_min_kb = min_bytes >> 10,
+             card_buffers_max_mb = max_bytes >> 20,
+             "card buffer limits"
+         );
+-        (min_bytes, max_bytes)
+-    })
++    }
++    (min_bytes, max_bytes)
+ }
+ 
+ /// Bytes alive of copies' card sides, and of their "before" twins.
+@@ -6798,7 +6788,7 @@ pub(crate) fn exact_line(frames: f64) {
+ #[cfg(test)]
+ mod window_tests {
+     use super::{
+-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
++        WINDOW, cover, grid, holder, longest_tail, resolve_card_limits,
+         tail_of, window_of, window_victims,
+     };
+ 
+@@ -6823,33 +6813,43 @@ mod window_tests {
+     }
+ 
+     #[test]
+-    fn card_limits_scale_with_local_vram_budget() {
++    fn card_limits_scale_with_the_live_vram_budget() {
+         const GIB: u64 = 1 << 30;
+         const MIB: u64 = 1 << 20;
++        // The tier comes from the first budget seen and the numbers from the
++        // budget the card has now (`crate::vram`).
++        let limits = |boot: u64, live: u64| {
++            let (least, most) = crate::vram::card_buffer_limits_bytes(Some(boot), Some(live));
++            (least >> 20, most >> 20)
++        };
+ 
+-        // Unknown (WARP / query failure) and <= 12 GiB keep the 12 GB baseline.
+-        assert_eq!(default_card_limits_mb(None), (16, 512));
+-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 512));
+-        assert_eq!(default_card_limits_mb(Some(11 * GIB)), (16, 512));
+-        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 512));
++        // Unknown (WARP / query failure) keeps the 12 GB baseline.
++        assert_eq!(crate::vram::card_buffer_limits_bytes(None, None), (16 * MIB, 512 * MIB));
++        // 8 GB cards: #1's 768 MB cap at the boot budget, less as it falls.
++        assert_eq!(limits(8 * GIB, 8 * GIB), (16, 768));
++        assert_eq!(limits(7365 * MIB, 6432 * MIB), (16, 768));
++        assert_eq!(limits(7365 * MIB, 5934 * MIB), (16, 741));
++        // 12 GB tier.
++        assert_eq!(limits(11 * GIB, 11 * GIB), (16, 512));
++        assert_eq!(limits(12 * GIB, 12 * GIB), (16, 512));
+ 
+         // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
+-        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
+-        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 2048));
+-        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 2048));
+-        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 2048));
++        assert_eq!(limits(13 * GIB, 13 * GIB), (4, 2048));
++        assert_eq!(limits(14 * GIB, 14 * GIB), (4, 2048));
++        assert_eq!(limits(15 * GIB, 15 * GIB), (4, 2048));
++        assert_eq!(limits(16 * GIB, 16 * GIB), (4, 2048));
+ 
+         // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
+-        assert_eq!(default_card_limits_mb(Some(20 * GIB)), (1, 5120));
+-        assert_eq!(default_card_limits_mb(Some(24 * GIB)), (1, 6144));
+-        assert_eq!(default_card_limits_mb(Some(32 * GIB)), (1, 8192));
+-        assert_eq!(default_card_limits_mb(Some(48 * GIB)), (1, 8192));
++        assert_eq!(limits(20 * GIB, 20 * GIB), (1, 5120));
++        assert_eq!(limits(24 * GIB, 24 * GIB), (1, 6144));
++        assert_eq!(limits(32 * GIB, 32 * GIB), (1, 8192));
++        assert_eq!(limits(48 * GIB, 48 * GIB), (1, 8192));
+ 
+         // Explicit env overrides always win, clamp min to >= 1 MiB, and saturate on overflow.
+-        assert_eq!(resolve_card_limits(Some(32 * GIB), Some(8), Some(4096)), (8 * MIB, 4096 * MIB));
+-        assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
+-        assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
+-        assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
++        assert_eq!(resolve_card_limits(1, 8192, Some(8), Some(4096)), (8 * MIB, 4096 * MIB));
++        assert_eq!(resolve_card_limits(16, 512, Some(0), Some(1024)), (MIB, 1024 * MIB));
++        assert_eq!(resolve_card_limits(16, 512, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
++        assert_eq!(resolve_card_limits(16, 512, None, None), (16 * MIB, 512 * MIB));
+     }
+ 
+     /// An ask that may take any window takes the longest that holds all of
+diff --git a/crates/victory-gpu/src/vram.rs b/crates/victory-gpu/src/vram.rs
+new file mode 100644
+index 0000000..b99c848
+--- /dev/null
++++ b/crates/victory-gpu/src/vram.rs
+@@ -0,0 +1,359 @@
++//! The card's memory budget as it is *now*, and the three numbers that follow
++//! it: how much of the budget textures may fill, how much is kept for render
++//! targets, and how much of it title buffer copies may take.
++//!
++//! nathanbzrr's crossducking/RAZDA4A-XEN #1 ("fit 8GB safe profile to live
++//! VRAM budget") measured on an RX 7600 8 GB that DXGI's budget is about
++//! 7.4 GB when the title starts and about 5.9 GB in play: DWM and the
++//! title's first world frame lower it. A policy written against the boot
++//! budget is written against ~1.5 GB that are gone by then. With textures
++//! admitted at 78 % of it, 1,024 MB kept for render targets and card buffer
++//! copies up to 1,024 MB, the process ran 0.5-1.3 GB over the live budget
++//! and stalled in 200 ms copy-backs (3.67 fps native); at 65 % / 2,048 MB /
++//! 768 MB it held 6,169 MB against a 5,934-5,981 MB live budget for
++//! 12.7 fps, 0 OOM and 0 device removals.
++//!
++//! This module keeps those three numbers, and takes them from the live
++//! budget: DXGI's local budget is re-read while the title plays (at most
++//! once a second, and on the first question), the tier is fixed from the
++//! first budget seen - a card does not change size mid-run - and the numbers
++//! are recomputed whenever the budget moves by 128 MB or more. The 12, 16
++//! and large tiers keep the numbers they had.
++//!
++//! | tier  | boot budget | textures | targets kept              | card buffers        |
++//! |-------|-------------|----------|---------------------------|---------------------|
++//! | 8 GB  | <= 9 GiB    | 65 %     | live / 3, 1,024-2,048 MB  | live / 8, 512-768 MB |
++//! | 12 GB | <= 12 GiB   | 90 %     | 3,072 MB                  | 512 MB              |
++//! | 16 GB | < 20 GiB    | 90 %     | 3,072 MB                  | 2,048 MB            |
++//! | large | >= 20 GiB   | 90 %     | 3,072 MB                  | live / 4, <= 8,192 MB |
++//!
++//! Overrides: `VICTORY_TEXTURE_ROOM_PERCENT`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB`
++//! and `VICTORY_CARD_BUFFERS_MB` still win over every number here (the presets
++//! and the A/B configs use them); each is read by its own consumer.
++#![cfg_attr(not(test), allow(dead_code))]
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++/// One mebibyte, as the numbers in the docs are written.
++pub(crate) const MIB: u64 = 1 << 20;
++/// One gibibyte.
++pub(crate) const GIB: u64 = 1 << 30;
++
++/// Which budget tier the card is in, from the first local budget seen.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub(crate) enum Tier {
++    Eight,
++    Twelve,
++    Sixteen,
++    Large,
++}
++
++impl Tier {
++    pub(crate) fn name(self) -> &'static str {
++        match self {
++            Tier::Eight => "8 GB",
++            Tier::Twelve => "12 GB",
++            Tier::Sixteen => "16 GB",
++            Tier::Large => "large",
++        }
++    }
++}
++
++/// The three numbers, for one tier at one budget.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Policy {
++    pub(crate) tier: Tier,
++    /// The live local budget the numbers were computed from, in bytes.
++    pub(crate) live: u64,
++    /// The share of its budget the texture queue may fill.
++    pub(crate) texture_room_percent: u64,
++    /// Bytes kept free for render targets the host writes but has not made.
++    pub(crate) targets_room: u64,
++    /// The smallest title buffer whose copy goes to the card, and the most
++    /// bytes of such copies, when no switch says otherwise.
++    pub(crate) card_buffers_min: u64,
++    pub(crate) card_buffers_max: u64,
++}
++
++/// The tier a card of `budget` bytes is in. `budget` is the first local
++/// budget seen - the boot one on this PC (7,365 MB at startup, 6,432 MB in
++/// play), so a card that loses budget in play is not re-tiered.
++pub(crate) fn tier_of(budget: u64) -> Tier {
++    const NINE_GIB: u64 = 9 * GIB;
++    const TWELVE_GIB: u64 = 12 * GIB;
++    const TWENTY_GIB: u64 = 20 * GIB;
++    if budget <= NINE_GIB {
++        Tier::Eight
++    } else if budget <= TWELVE_GIB {
++        Tier::Twelve
++    } else if budget < TWENTY_GIB {
++        Tier::Sixteen
++    } else {
++        Tier::Large
++    }
++}
++
++impl Policy {
++    /// The numbers for `tier` at `live` (bytes).
++    pub(crate) fn of(tier: Tier, live: u64) -> Policy {
++        let (texture_room_percent, targets_room, card_buffers_min, card_buffers_max) = match tier {
++            // #1's numbers, the targets and the cap taken as shares of the
++            // live budget (a third, an eighth), with #1's own values as their
++            // ceilings: at the boot budget (7,365 MB) they are exactly
++            // 2,048 MB and 768 MB, and in play (5,934 MB) they fall to
++            // 1,978 MB and 741 MB as the budget does.
++            Tier::Eight => (
++                65,
++                (live / 3).clamp(1024 * MIB, 2048 * MIB),
++                16 * MIB,
++                (live / 8).clamp(512 * MIB, 768 * MIB),
++            ),
++            Tier::Twelve => (90, 3072 * MIB, 16 * MIB, 512 * MIB),
++            Tier::Sixteen => (90, 3072 * MIB, 4 * MIB, 2048 * MIB),
++            Tier::Large => (90, 3072 * MIB, MIB, (live / 4).min(8192 * MIB)),
++        };
++        Policy {
++            tier,
++            live,
++            texture_room_percent,
++            targets_room,
++            card_buffers_min,
++            card_buffers_max,
++        }
++    }
++}
++
++/// The card's buffer-copy limits for a `(boot, live)` budget pair, in bytes:
++/// what [`Policy`] says, for a caller that has the numbers but not the state
++/// (`shadow`'s tests, and the first question before a budget was seen).
++pub(crate) fn card_buffer_limits_bytes(boot: Option<u64>, live: Option<u64>) -> (u64, u64) {
++    match (boot, live) {
++        (Some(boot), Some(live)) if live > 0 => {
++            let policy = Policy::of(tier_of(boot), live);
++            (policy.card_buffers_min, policy.card_buffers_max)
++        }
++        // No budget: upstream's own defaults (16 MB / 512 MB).
++        _ => (16 * MIB, 512 * MIB),
++    }
++}
++
++// The state: the first budget seen (the tier), the live budget the numbers
++// were computed from, and the numbers themselves. Read without a lock by the
++// texture queue and the card-copy path, which ask thousands of times a frame.
++static SEEN: AtomicU64 = AtomicU64::new(0);
++static LIVE: AtomicU64 = AtomicU64::new(0);
++/// `u64::MAX` until a budget was seen.
++static TIER: AtomicU64 = AtomicU64::new(u64::MAX);
++static TEXTURE_ROOM_PERCENT: AtomicU64 = AtomicU64::new(90);
++static TARGETS_ROOM: AtomicU64 = AtomicU64::new(3072 * MIB);
++static CARD_BUFFERS_MIN: AtomicU64 = AtomicU64::new(16 * MIB);
++static CARD_BUFFERS_MAX: AtomicU64 = AtomicU64::new(512 * MIB);
++/// When the budget may be read again (`crate::host::coarse_ms` + 1000).
++static NEXT_SAMPLE: AtomicU64 = AtomicU64::new(0);
++/// The numbers last written to the log, to say each change once.
++static LOGGED: AtomicU64 = AtomicU64::new(u64::MAX);
++
++fn tier_number(tier: Tier) -> u64 {
++    match tier {
++        Tier::Eight => 0,
++        Tier::Twelve => 1,
++        Tier::Sixteen => 2,
++        Tier::Large => 3,
++    }
++}
++
++fn number_tier(n: u64) -> Tier {
++    match n {
++        0 => Tier::Eight,
++        1 => Tier::Twelve,
++        2 => Tier::Sixteen,
++        _ => Tier::Large,
++    }
++}
++
++/// Re-reads the card's local budget and, when it moved by 128 MB or more (or
++/// this is the first look), recomputes the three numbers from it. Once a
++/// second at most: every caller of [`policy`] comes through here, so the
++/// budget is followed while the title plays without a query per texture.
++pub(crate) fn maybe_sample() {
++    let now = crate::host::coarse_ms();
++    let next = NEXT_SAMPLE.load(Relaxed);
++    // The first look is not waited for (a budget is wanted as soon as there is
++    // a device); after it, once a second.
++    if now < next && LIVE.load(Relaxed) != 0 {
++        return;
++    }
++    if NEXT_SAMPLE
++        .compare_exchange(next, now.saturating_add(1000), Relaxed, Relaxed)
++        .is_err()
++    {
++        return;
++    }
++    if let Some([budget, ..]) = crate::host::host().and_then(|host| host.video_memory()) {
++        apply(budget);
++    }
++}
++
++/// [`maybe_sample`]'s second half: the budget for the numbers.
++fn apply(budget: u64) {
++    if budget == 0 {
++        return;
++    }
++    let seen = SEEN.fetch_max(budget, Relaxed).max(budget);
++    if TIER.load(Relaxed) == u64::MAX {
++        let _ = TIER.compare_exchange(u64::MAX, tier_number(tier_of(seen)), Relaxed, Relaxed);
++    }
++    let tier = number_tier(TIER.load(Relaxed));
++    let last = LIVE.swap(budget, Relaxed);
++    if last != 0 && budget.abs_diff(last) < 128 * MIB {
++        return;
++    }
++    let policy = Policy::of(tier, budget);
++    TEXTURE_ROOM_PERCENT.store(policy.texture_room_percent, Relaxed);
++    TARGETS_ROOM.store(policy.targets_room, Relaxed);
++    CARD_BUFFERS_MIN.store(policy.card_buffers_min, Relaxed);
++    CARD_BUFFERS_MAX.store(policy.card_buffers_max, Relaxed);
++    let signature = (policy.texture_room_percent << 48)
++        ^ ((policy.targets_room >> 20) << 20)
++        ^ ((policy.card_buffers_max >> 20) << 4)
++        ^ tier_number(tier);
++    if LOGGED.swap(signature, Relaxed) != signature {
++        tracing::info!(
++            tier = tier.name(),
++            live_budget_mb = budget >> 20,
++            largest_budget_mb = seen >> 20,
++            texture_room_percent = policy.texture_room_percent,
++            targets_room_mb = policy.targets_room >> 20,
++            card_buffers_min_mb = policy.card_buffers_min >> 20,
++            card_buffers_max_mb = policy.card_buffers_max >> 20,
++            "the card's memory policy follows its live budget (a VICTORY_* switch still wins)"
++        );
++    }
++}
++
++/// The numbers now: samples the budget if the last look is a second old.
++pub(crate) fn policy() -> Policy {
++    maybe_sample();
++    let live = LIVE.load(Relaxed);
++    let tier = match TIER.load(Relaxed) {
++        // No budget was read yet (no host, WARP): today's numbers.
++        u64::MAX => Tier::Twelve,
++        n => number_tier(n),
++    };
++    Policy {
++        tier,
++        live,
++        texture_room_percent: TEXTURE_ROOM_PERCENT.load(Relaxed),
++        targets_room: TARGETS_ROOM.load(Relaxed),
++        card_buffers_min: CARD_BUFFERS_MIN.load(Relaxed),
++        card_buffers_max: CARD_BUFFERS_MAX.load(Relaxed),
++    }
++}
++
++/// The share of the card's budget the texture queue may fill
++/// ([`crate::resource::room`]).
++pub(crate) fn texture_room_percent() -> u64 {
++    policy().texture_room_percent
++}
++
++/// The bytes the texture queue keeps free for render targets not made yet
++/// ([`crate::resource::targets_room_kept`]).
++pub(crate) fn targets_room_bytes() -> u64 {
++    policy().targets_room
++}
++
++/// `(smallest, largest)` title buffer whose copy goes to the card's memory.
++pub(crate) fn card_buffer_limits_bytes_now() -> (u64, u64) {
++    let policy = policy();
++    (policy.card_buffers_min, policy.card_buffers_max)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The RX 7600 this project runs on: 7,365 MB at startup, 6,432 MB in
++    /// play (docs/performance.md "The card's memory: 1.3 GB over budget").
++    const BOOT: u64 = 7365 * MIB;
++    const PLAY: u64 = 6432 * MIB;
++
++    #[test]
++    fn an_eight_gigabyte_card_takes_the_pr_numbers_from_its_live_budget() {
++        let boot = Policy::of(tier_of(BOOT), BOOT);
++        assert_eq!(boot.tier, Tier::Eight);
++        assert_eq!(boot.texture_room_percent, 65);
++        // #1's own 2,048 MB and 768 MB, at the budget it wrote them for.
++        assert_eq!(boot.targets_room, 2048 * MIB);
++        assert_eq!(boot.card_buffers_max, 768 * MIB);
++
++        // The title's first world frame lowers the budget: the targets and
++        // the cap follow it down instead of staying at the boot figures.
++        let play = Policy::of(tier_of(BOOT), PLAY);
++        assert_eq!(play.live, PLAY);
++        assert_eq!(play.texture_room_percent, 65);
++        // A third of 6,432 MB and an eighth of it are 2,144 and 804 MB, over
++        // #1's ceilings: 2,048 and 768.
++        assert_eq!(play.targets_room, 2048 * MIB);
++        assert_eq!(play.card_buffers_max, 768 * MIB);
++
++        // #1's measured gameplay budget.
++        let measured = Policy::of(tier_of(BOOT), 5934 * MIB);
++        assert!(measured.targets_room < boot.targets_room);
++        assert!(measured.card_buffers_max < boot.card_buffers_max);
++        assert_eq!(measured.targets_room, 1978 * MIB);
++        assert_eq!(measured.card_buffers_max, 5934 * MIB / 8); // 741.75 MB
++    }
++
++    #[test]
++    fn an_eight_gigabyte_card_that_boots_small_is_still_that_tier() {
++        // A 6 GB card is the same policy at a smaller share of it, and a live
++        // budget under 9 GiB does not re-tier a 12 GB card.
++        assert_eq!(tier_of(6 * GIB), Tier::Eight);
++        assert_eq!(tier_of(9 * GIB), Tier::Eight);
++        assert_eq!(tier_of(9 * GIB + MIB), Tier::Twelve);
++        // On a 2 GiB budget both shares are under their floors: 1,024 MB kept
++        // and a 512 MB cap.
++        assert_eq!(Policy::of(Tier::Eight, 2 * GIB).targets_room, 1024 * MIB);
++        assert_eq!(Policy::of(Tier::Eight, 2 * GIB).card_buffers_max, 512 * MIB);
++        assert_eq!(tier_of(11 * GIB), Tier::Twelve);
++        // A 12 GB card whose budget falls to 8 GiB keeps its tier's numbers.
++        let twelve = Policy::of(tier_of(11 * GIB), 8 * GIB);
++        assert_eq!(twelve.tier, Tier::Twelve);
++        assert_eq!(twelve.texture_room_percent, 90);
++        assert_eq!(twelve.targets_room, 3072 * MIB);
++        assert_eq!(twelve.card_buffers_max, 512 * MIB);
++    }
++
++    #[test]
++    fn the_other_tiers_keep_the_numbers_they_had() {
++        let twelve = Policy::of(tier_of(11 * GIB), 11 * GIB);
++        assert_eq!(
++            (twelve.texture_room_percent, twelve.targets_room, twelve.card_buffers_max),
++            (90, 3072 * MIB, 512 * MIB)
++        );
++        assert_eq!(twelve.card_buffers_min, 16 * MIB);
++
++        let sixteen = Policy::of(tier_of(15 * GIB), 15 * GIB);
++        assert_eq!(
++            (sixteen.texture_room_percent, sixteen.targets_room, sixteen.card_buffers_max),
++            (90, 3072 * MIB, 2048 * MIB)
++        );
++        assert_eq!(sixteen.card_buffers_min, 4 * MIB);
++
++        let large = Policy::of(tier_of(24 * GIB), 24 * GIB);
++        assert_eq!(
++            (large.texture_room_percent, large.targets_room, large.card_buffers_max),
++            (90, 3072 * MIB, 6144 * MIB)
++        );
++        assert_eq!(large.card_buffers_min, MIB);
++        // Its cap is a quarter of the live budget, at most 8 GiB.
++        assert_eq!(Policy::of(tier_of(32 * GIB), 32 * GIB).card_buffers_max, 8192 * MIB);
++        assert_eq!(Policy::of(tier_of(48 * GIB), 48 * GIB).card_buffers_max, 8192 * MIB);
++    }
++
++    #[test]
++    fn a_card_with_no_budget_keeps_the_upstream_defaults() {
++        assert_eq!(card_buffer_limits_bytes(None, None), (16 * MIB, 512 * MIB));
++        assert_eq!(card_buffer_limits_bytes(Some(8 * GIB), Some(0)), (16 * MIB, 512 * MIB));
++    }
++}
+-- 
+2.56.0.windows.2
+

@@ -440,13 +440,22 @@ class LaunchTests(TempCase):
             self.assertNotIn("VICTORY_PIPELINE_WORKERS", env, name)
             self.assertNotIn("VICTORY_VIEW_THREADS", env, name)
 
-    def test_8gb_presets_cap_textures_but_not_card_buffers(self) -> None:
+    def test_8gb_presets_cap_textures_except_the_one_on_the_live_budget(self) -> None:
         from kalaga import presets
+        # rx7600-rdna-quality rides the runtime's live-budget policy instead
+        # (rdna 0147, crossducking/RAZDA4A-XEN #1; docs/performance.md "The
+        # card's live budget"): at the boat the card was 453-863 MB less over
+        # its budget and the same frames showed the same textures.
+        live_policy = {"rx7600-rdna-quality"}
+        self.assertEqual(live_policy - set(presets.PRESETS), set())
         for name, preset in presets.PRESETS.items():
             env = presets.environment(preset)
             if preset.checkout in ("rdna", "belobug"):
                 # The family already defaults card buffers to 512 MiB on 8 GB.
                 self.assertNotIn("VICTORY_CARD_BUFFERS_MB", env, name)
+                if name in live_policy:
+                    self.assertNotIn("VICTORY_TEXTURE_BUDGET_MB", env, name)
+                    continue
                 want = "4608" if preset.console == "series-x" else "5120"
                 self.assertEqual(env.get("VICTORY_TEXTURE_BUDGET_MB"), want, name)
 

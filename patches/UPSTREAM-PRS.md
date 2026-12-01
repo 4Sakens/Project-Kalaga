@@ -1809,3 +1809,53 @@ title's remaps are a loading cost (1,884,914 calls, 192 s, 0 already in place).
 worse direction, p99 within +/-12 ms, fps within 0.1. So the switches stay out
 of `rx7600-rdna-quality`; the patch is the instrument and the pooling that
 ran, for whoever wants them where the recording threads are the limit.
+
+## The 8 GB card's memory in play: RAZDA4A-XEN #1 (rdna 0147, 2026-11-30)
+
+crossducking/RAZDA4A-XEN #1 by nathanbzrr, "fit 8GB safe profile to live VRAM
+budget" (merged 2026-11-28), measured on an RX 7600 8 GB that the DXGI local
+budget a process is given is about 7.4 GB at boot and about 5.9 GB in play -
+DWM and the title's first world frame lower it - so the 8 GB profile written
+against the boot number (78 % of it for textures, 1,024 MB kept for render
+targets, card-buffer copies up to 1,024 MB) left the process 0.5-1.3 GB over
+the live one and stalling in 200 ms copy-backs: 3.67 fps native. Its three
+numbers - 65 %, 2,048 MB, 768 MB - reached 12.7 fps native, a 6,169 MB peak
+under a 5,934-5,981 MB live budget, 0 out-of-memory, 0 emergency reclaim and 0
+device removals; the old 1,536/1,536 overrides gave 6.8 fps.
+
+Ported by hand as rdna 0147 (`crates/victory-gpu/src/vram.rs`). This tree has
+no `compute_vram_policy`, so the policy has its own module and the three
+consumers ask it (`resource::room`'s share, `resource::targets_room_kept`,
+`shadow::card_limits`). One thing #1 does not do is taken as well: the numbers
+are not fixed at boot but re-derived from the budget in play, re-read from
+`DXGI_QUERY_VIDEO_MEMORY_INFO` while the title plays (once a second at most),
+with the tier fixed from the first budget seen - a card does not change size
+mid-run - and the numbers recomputed when the budget moves by 128 MB or more.
+On the 8 GB tier #1's values are the ceilings of shares of the live budget:
+
+| #1 (RAZDA4A-XEN) | here |
+|---|---|
+| an 8 GB safe preset that sets the texture share to 65 % | the 8 GB tier's default texture share; `VICTORY_TEXTURE_ROOM_PERCENT` overrides it |
+| `CARD_ROOM_FOR_TARGETS_MB=2048` | a third of the live budget kept for targets, at most 2,048 MB; the switch overrides it |
+| `CARD_BUFFERS_MB=768` | an eighth of the live budget for card buffer copies, 512-768 MB; the switch overrides it |
+| one policy computed from the budget read at boot | the same numbers re-derived as the budget moves |
+
+The 12, 16 and large tiers keep exactly the numbers they had (90 %, 3,072 MB
+targets, and 512 / 2,048 / a quarter of the budget for card buffers), four
+unit tests cover the tiers, and the shadow test now checks the live-budget
+numbers (768 MB at the 7,365 MB boot budget, 741 MB at 5,934 MB).
+
+**Measured on this PC** (RX 7600 8 GB, `rx7600-rdna-quality`, the boat, one
+booking of 5 runs; `docs/performance.md`, "The card's live budget"): the
+policy followed the budget in play - 6,174 and 5,757 MB in two runs, against
+7,365 MB at boot - and sized targets to 2,048 / 1,916 MB and card buffers to
+768 / 718 MB from it. The card stayed 1,272-1,682 MB over a 5,726-6,160 MB
+budget (today: 2,135 MB over 5,573 MB), ran 60-77 % busy instead of 90 %, and
+prepared 14-18 ms instead of 25. fps: 4.53 and 5.28 against 3.41 (one run);
+the runs shared the PC with 7-10 other chats' builds and the scene drifted, so
+the runner calls the difference not proven. The same frames at world+1050 show
+the same textures (no missing, late or blurred texture at 65 %), and the
+`rx7600-rdna-quality` preset now leaves its fixed 4,608 MB cap out and takes
+these numbers. At 4K the overrun is the non-texture floor, so 65 % halves it
+rather than removing it; the 1080p Series S profile #1 measured is where its
+numbers fit as measured.

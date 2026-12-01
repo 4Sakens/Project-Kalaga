@@ -1999,3 +1999,126 @@ No switch is added to `rx7600-rdna-quality`: nothing here moved the frame.
   upload pool never hits), and price the read-back pool where the threads that
   record read-backs are the limit — the loading and streaming stretches, where
   the mappings also live — rather than at the boat, which is card-bound.
+
+## The card's live budget: what textures, targets and card buffers are sized by (2026-11-30)
+
+nathanbzrr's crossducking/RAZDA4A-XEN #1, "fit 8GB safe profile to live VRAM
+budget" (merged 2026-11-28), is the first memory policy of this code family
+written for the budget Windows' video memory manager gives a process *in play*.
+On an RX 7600 8 GB it measured the local budget at about 7.4 GB at boot and
+about 5.9 GB in play - DWM and the title's first world frame lower it - so a
+policy written against the boot number is written against ~1.5 GB that are
+gone. At 78 % of the boot budget, 1,024 MB kept for render targets and
+card-buffer copies up to 1,024 MB, that process stood 0.5-1.3 GB over the live
+budget and stalled in 200 ms copy-backs (3.67 fps native). Its three numbers -
+65 %, 2,048 MB, 768 MB - gave 12.7 fps native, a 6,169 MB peak under a
+5,934-5,981 MB live budget, 0 out-of-memory and 0 device removals; a control
+run with the old 1,536/1,536 overrides gave 6.8 fps.
+
+### What our runtime was doing
+
+`rx7600-rdna-quality` sets `VICTORY_TEXTURE_BUDGET_MB=4608`, and
+`resource::room` answers `filled < limit` before it looks at the card's budget
+at all (the section above, "The card's memory: 1.3 GB over budget"): the
+texture cap, the 3,072 MB kept for render targets and the 512 MB cap on card
+buffer copies were each written against the boot budget, and the residency line
+put the card 1,335 MB over its 6,432 MB budget at the boat.
+
+### rdna 0147: the three numbers follow the live budget
+
+`crates/victory-gpu/src/vram.rs` re-reads `DXGI_QUERY_VIDEO_MEMORY_INFO`'s
+local budget while the title plays - at most once a second, on the first
+question and whenever a policy number is asked for - and recomputes the three
+numbers when the budget moves by 128 MB or more. The tier (8 / 12 / 16 /
+large) is fixed from the first budget seen: a card does not change size
+mid-run. On the 8 GB tier #1's numbers are kept as ceilings and taken as
+shares of the live budget:
+
+| 8 GB tier | boot budget (7,365 MB) | in play (5,934-6,432 MB) |
+|---|---:|---:|
+| textures may fill | 65 % | 65 % |
+| kept for render targets | 2,048 MB | 1,978-2,048 MB (a third of the budget) |
+| card buffer copies up to | 768 MB | 741-768 MB (an eighth of it) |
+
+The 12, 16 and large tiers keep exactly the numbers they had (90 %, 3,072 MB
+and 512 / 2,048 / a quarter of the budget respectively);
+`VICTORY_TEXTURE_ROOM_PERCENT`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB` and
+`VICTORY_CARD_BUFFERS_MB` still win over the policy. A fixed
+`VICTORY_TEXTURE_BUDGET_MB` still short-circuits all of it, and now says so in
+the log, because it is what makes the card run over budget by design.
+
+The residency line prints the policy beside the budget it was computed from:
+
+```text
+residency, the card as the system counts it: budget 6406 MB, in use 7710 MB (over by 1304 MB / 0 MB free); ...
+the policy it is admitted at, from the live budget: textures at 65 % of it, 2048 MB kept for render targets, card buffer copies from 16384 KB to 768 MB (8 GB tier, live budget 6406 MB); ...
+```
+
+Four unit tests cover the tiers (`vram::tests`), and the card-limits test in
+`shadow` now checks the live-budget numbers (768 MB at the boot budget, 741 MB
+at 5,934 MB).
+
+### Measured on this PC
+
+At the Series X preset, at the boat (one booking, 5 runs, `logs/bench-input.txt`,
+`VICTORY_BENCH=450,600`, captures at world+450 and world+1050):
+
+| run | settings | fps | card busy | preparing | draws/frame | budget / in use | over |
+|---|---|---:|---:|---:|---:|---|---|
+| a1 | today | - | - | - | - | - | the title crashed (0xc0000005 at `victory-image+0x23cf683`, a write at 0x0) before the window; no device removal |
+| b2 | live | 5.28 | 60 % | 14.2 ms | 1,001 | 5,726 / 7,408 MB | 1,682 MB |
+| b3 | live | 4.53 | 77 % | 17.8 ms | 2,460 | 6,160 / 7,433 MB | 1,272 MB |
+| a4 | today | 3.41 | 90 % | 25.0 ms | 3,264 | 5,573 / 7,708 MB | 2,135 MB |
+
+The live arm's two runs average 4.91 fps against today's 3.41 (one run), and
+carry 453-863 MB less over the budget, with the card 60-77 % busy instead of
+90 % and preparing 14-18 ms instead of 25 - fewer 200 ms copy-backs, which is
+the mechanism #1 describes. The policy line shows the numbers following the
+budget in play: `textures at 65 % of it, 2048 MB kept for render targets, card
+buffer copies from 16384 KB to 768 MB (8 GB tier, live budget 6174 MB)` at
+6,160 MB and `... 1916 MB ... 718 MB (... live budget 5757 MB)` at 5,726 MB.
+
+Three things keep this from being a proof, and they are why the preset change
+below rests on the picture as well: all three measured runs shared the PC with
+7-10 cargo/rustc builds from other chats (the runner marks them CONTENDED);
+the scene was not identical between runs (1,001-3,264 draws - the input tape is
+frame-indexed, and at 2-5 fps the same frames land at different places in the
+world); and today's first run crashed in the title's own code before its
+window. The runner's own test says the difference is **not proven** (+30.5 %,
+gap 1.50 fps against a 0.38 fps allowance).
+
+### The picture at the same moments
+
+`logs/caps-quality-live/frame-2792.png` is today at world+1050 and
+`frame-2739.png` is live at world+1050 (both 3,840x2,160, which `capture`
+halves to 1,920x1,080): the same boat, the same bridge, the same shoreline.
+Zoomed to native pixels, the engine covers' "320" decals, the seats, the hull
+and the far trees carry the same detail in both, and the live arm has no
+missing, late or blurred texture. At 65 % the picture holds.
+
+### What 65 % does not do at 4K
+
+The live arm still ran 1,272-1,682 MB over a 5,726-6,160 MB budget. At that
+budget the non-texture floor is what is over - blocks, 1,916-2,048 MB of
+targets, 718-768 MB of card buffer copies, windows and the rest - so no
+texture share can bring the card under: raising the share makes it worse, and
+lowering it only starves the picture. #1's numbers fit the 1080p Series S
+profile it measured; at Series X's 4K they halve the overrun, not remove it.
+The `rx7600-rdna-balanced` arm could not be measured with this tape: at 18 fps
+the tape's recorded presses land inside the measured window and the title sits
+in a 59-draw screen, so its booking is owed.
+
+### The preset
+
+`rx7600-rdna-quality` no longer sets `VICTORY_TEXTURE_BUDGET_MB` (it was
+4,608): the runtime's 8 GB tier sizes the three numbers from the live budget
+for it (rdna 0147). The change rests on the same frames - the picture holds -
+and on the memory the two arms' own residency lines report, 453-863 MB less
+over the budget with the card 60-77 % busy instead of 90 %; the fps is what a
+quiet booking should confirm. The other presets that carry the cap (balanced,
+xlite, framegen, belobug) are unchanged: their arms were not measured, and
+`balanced` in particular could not be, because at 18 fps the tape's recorded
+presses land inside the measured window and the title sits in a 59-draw
+screen.
+
+
