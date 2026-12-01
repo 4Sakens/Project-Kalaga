@@ -269,7 +269,9 @@ this driver.
 ## Recommendation
 
 **Stay on VIctory-RDNA for playing this preset, and offer Leonida beside it.** The toolkit gains
-one runtime and one preset; nothing that plays now changes.
+one runtime and one preset. The one change to what plays is the quality preset's card-buffer cap,
+now sized by the live budget and measured at +28-45 % at the boat (`docs/leonida-cpu.md`); the
+4,608 MB texture cap is unchanged, and the other 8 GB presets (and their +safe retries) keep their 512 MB card-buffer cap until each is measured.
 
 1. **`rx7600-rdna-quality` stays the default.** It is 2.5-3.5x faster at this project's 4K output
    and 3.1-4.8x faster at equal 1440p pixels, its hitches are less than half as long, and it is
@@ -280,10 +282,14 @@ one runtime and one preset; nothing that plays now changes.
    water and the phone screen right. Its costs, plainly: a softer 1440p picture, 3.8-second
    freezes, and its saves in its own folder (`%LOCALAPPDATA%\Leonida\d3d12`), not this project's.
    It is **not** the faster runtime at equal pixels, and the doc says so.
-3. **Port these from Leonida, in this order**: its 39-70 ms frame preparation (the CPU is our wall
-   at 4K, and it is theirs too at every setting; understanding why their submit thread is three
-   times cheaper is worth more than any single switch), its live-budget split of the card (our 4K
-   picture loses the water's detail to the overrun), and its in-run A/B switch pattern
-   (`LEONIDA_AB`) for measuring on this PC.
+3. **Done (2026-12-01): the 39-70 ms frame preparation is bisected and ported.**
+   `docs/leonida-cpu.md` finds 43-55 % of our 104-115 ms in the snapshot pass: 215-242 MB a frame
+   of title-buffer copies the 512 MB card-buffer cap had turned away, where Leonida holds 1,167 MB
+   on the card and snapshots 2 MB. rdna 0148's live-budget cap (an eighth of the card's budget,
+   512-768 MB) is now in the play build, and on that commit's worktree and play builds at the boat it gives 6.4/7.1 fps against
+   5.0/4.9 (two full live arms, both above both base arms; a 60-180 s repeat agrees on the
+   mechanism), preparing 31.6-32.3 ms against 104-112, snapshots 1.5-3.2 against 52-58. The texture half of
+   the live-budget split still waits for a clean 4K A/B (the 4,608 MB cap stays; the 0148 booking measured the 65 % share under contention, not proven), and its in-run A/B
+   switch pattern (`LEONIDA_AB`) is still the measuring idea to take.
 
 None of that is a reason to stop using this runtime here; all of it is worth having inside it.

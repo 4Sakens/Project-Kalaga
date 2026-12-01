@@ -53,6 +53,23 @@ BUSY = re.compile(r"the card about (\d+)% busy by this count")
 VRAM = re.compile(r"the card's own: budget (\d+) MB, in use (\d+) MB")
 # "budget 6318 MB, in use 7223 MB (over by 905 MB / 0 MB free)"
 RESIDENCY = re.compile(r"budget (\d+) MB, in use (\d+) MB \((over|under) by")
+# The preparing line: where the submitting thread's time went, in the same
+# words in both trees ("<ms> snapshots" is the snapshot copy ahead of a
+# submission; "copies in the card's memory" is the card's own compare).
+SPLIT = re.compile(
+    r"preparing per frame, the submitting thread: ([\d.]+) ms asking the write watch "
+    r"\(([\d.]+) of them finding what to ask\), ([\d.]+) putting the title.s bytes under "
+    r"flights. writes, ([\d.]+) in the lists. steps \(refreshes ([\d.]+) in ([\d.]+) flushes "
+    r"of ([\d.]+), ([\d.]+) of them known to copy nothing, ([\d.]+) on several threads, "
+    r"([\d.]+) one at a time in ([\d.]+) before shader writes; copies and fills ([\d.]+), "
+    r"the refreshes before copies among them\), ([\d.]+) snapshots, ([\d.]+) for copies in "
+    r"the card.s memory, ([\d.]+) sending the lists.*?ahead of these ([\d.]+) waiting for "
+    r"the submission lock, ([\d.]+) planning steps done on the card, ([\d.]+) waiting for "
+    r"flights, ([\d.]+) the heaps. records and what is swept; at the end ([\d.]+) waiting "
+    r"for the heaps. records")
+SPLIT_FIELDS = ("ask", "ask_hit", "put", "lists", "refreshes", "flushes", "refreshes_n",
+                "flush_none", "flush_wide", "one_at_a_time", "before_writes", "copies_fills",
+                "snapshots", "card_copies", "send", "lock", "plan", "flights", "heaps", "end")
 # "frame saved path=D:\ZZ-box\logs\h2h\caps-v-quality-1\frame-1950.png"
 CAPTURE = re.compile(r"frame saved path=(.+?frame-(\d+)\.png)")
 REMOVED = re.compile(r"device removed|device lost|DEVICE_REMOVED|0x887A0005", re.I)
@@ -90,8 +107,15 @@ def parse(path: str | os.PathLike) -> dict:
     reports: list[dict] = []
     busy: list[dict] = []
     vram: list[dict] = []
+    phases: list[dict] = []
     for raw in text.splitlines():
         line = ANSI.sub("", raw)
+        match = SPLIT.search(line)
+        if match:
+            stamp = STAMP.match(line)
+            phases.append({"t": _stamp(stamp.group(1)) if stamp else None,
+                           **{name: float(value) for name, value in zip(SPLIT_FIELDS, match.groups())}})
+            continue
         match = FPS.search(line)
         if match and DRAWS.search(line):
             stamp = STAMP.match(line)
@@ -130,6 +154,7 @@ def parse(path: str | os.PathLike) -> dict:
         "reports": reports,
         "busy": busy,
         "vram": vram,
+        "phases": phases,
         "world": world,
         "world_reports": sum(1 for r in reports if r["draws"] >= WORLD_DRAWS),
         "device_removed": removed[:4],
@@ -168,7 +193,7 @@ def window(parsed: dict, after: float = 60.0, length: float = 240.0) -> dict:
     end = start + length
     inside = [r for r in parsed["reports"] if r["t"] is not None and start <= r["t"] < end]
     if not inside:
-        return {"reached_world": True, "samples": 0, "window_s": length,
+        return {"reached_world": True, "samples": 0, "window_s": 0.0,
                 "device_removed": bool(parsed["device_removed"]),
                 "crash_lines": parsed["crash_lines"]}
     ms = [r["ms"] for r in inside]
@@ -181,9 +206,12 @@ def window(parsed: dict, after: float = 60.0, length: float = 240.0) -> dict:
     # The submit thread's wait for the card: the line's "<ms> on the GPU".
     # 0 means the card had already finished when the frame was handed over.
     gpu = [r["gpu"] for r in inside if r.get("gpu") is not None]
+    # The span the logs actually cover, not the length that was asked for: a
+    # short run must not read as a full 240 s window.
+    span = round(max(r["t"] for r in inside) - start, 1)
     return {
         "reached_world": True,
-        "window_s": length,
+        "window_s": span,
         "samples": len(inside),
         "world_t": world["t"],
         "fps_median": round(median([r["fps"] for r in inside]), 2),
@@ -203,6 +231,48 @@ def window(parsed: dict, after: float = 60.0, length: float = 240.0) -> dict:
         "device_removed": bool(parsed["device_removed"]),
         "crash_lines": parsed["crash_lines"],
     }
+
+
+def phase_window(parsed: dict, after: float = 60.0, length: float = 240.0) -> dict:
+    """The medians of the preparing line's parts, over the same window.
+
+    A part is a wall-clock stretch of the submitting thread's prepare, except
+    where the line says otherwise (the refreshes and the copies are counted
+    inside the lists' steps). The window is the frame reader's: `after`
+    seconds of world for `length` seconds.
+    """
+
+    world = parsed["world"]
+    if world is None or world["t"] is None:
+        return {"reached_world": False, "samples": 0}
+    start = world["t"] + after
+    end = start + length
+    inside = [p for p in parsed.get("phases", [])
+              if p["t"] is not None and start <= p["t"] < end]
+    if not inside:
+        return {"reached_world": True, "samples": 0}
+    return {"reached_world": True, "samples": len(inside),
+            **{name: round(median([p[name] for p in inside]), 2) for name in SPLIT_FIELDS}}
+
+
+def phases_table(rows: list[tuple[str, dict]]) -> str:
+    """The preparing line's parts as markdown rows, one run each."""
+
+    head = ("| run | ask | put | lists' steps | of them refreshes | snapshots | card copies | "
+            "sending | flights | heaps | share of the named phases |\n"
+            "|---|---|---|---|---|---|---|---|---|---|---|")
+    out = [head]
+    for name, metrics in rows:
+        if not metrics.get("samples"):
+            out.append(f"| {name} | - | - | - | - | - | - | - | - | - | - |")
+            continue
+        total = sum(metrics[k] for k in ("ask", "put", "lists", "snapshots", "card_copies", "send"))
+        share = f"{100 * metrics['snapshots'] / total:.0f} %" if total else "-"
+        out.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+            name, metrics["ask"], metrics["put"], metrics["lists"], metrics["refreshes"],
+            metrics["snapshots"], metrics["card_copies"], metrics["send"], metrics["flights"],
+            metrics["heaps"], share))
+    return "\n".join(out)
 
 
 def read(path: str, after: float, length: float) -> dict:
@@ -299,6 +369,12 @@ LABELS = {
     "v1440-2": "VIctory-RDNA, 1440p in and out",
     "lp-warm": "Leonida, warm-up (not measured)",
     "vp-warm": "VIctory-RDNA, warm-up (not measured)",
+    "cb-base-1": "VIctory-RDNA + 0148, 4K at 0.67, 512 MB cap (today)",
+    "cb-base-2": "VIctory-RDNA + 0148, 4K at 0.67, 512 MB cap (today)",
+    "cb-live-1": "VIctory-RDNA + 0148, 4K at 0.67, live-budget cap",
+    "cb-live-2": "VIctory-RDNA + 0148, 4K at 0.67, live-budget cap",
+    "cb-live-3": "VIctory-RDNA + 0148, 4K at 0.67, live-budget cap (180 s)",
+    "cb-live-4": "VIctory-RDNA + 0148, 4K at 0.67, live-budget cap (play tree)",
 }
 
 
@@ -352,6 +428,10 @@ def main(argv: list[str] | None = None) -> int:
     tab = sub.add_parser("table", help="the markdown rows of the runs `run` wrote")
     tab.add_argument("--results", default=str(LOGS / "h2h-results"))
     tab.add_argument("--with-warm-ups", action="store_true")
+    phase = sub.add_parser("phases", help="the preparing line's parts, medians over the window")
+    phase.add_argument("paths", nargs="+")
+    phase.add_argument("--window-after", type=float, default=60.0)
+    phase.add_argument("--window", type=float, default=240.0)
     args = parser.parse_args(argv)
 
     if args.command == "run":
@@ -370,6 +450,13 @@ def main(argv: list[str] | None = None) -> int:
                  for p in sorted(folder.glob("*.json"))}
         ranked = [found.pop(name) for name in order if name in found]
         print(table(ranked + list(found.values()), measured=not args.with_warm_ups))
+        return 0
+    if args.command == "phases":
+        rows = []
+        for path in args.paths:
+            name = Path(path).stem.removeprefix("h2h-")
+            rows.append((name, phase_window(parse(path), args.window_after, args.window)))
+        print(phases_table(rows))
         return 0
     for path in args.paths:
         print(json.dumps(read(path, args.window_after, args.window), indent=2))

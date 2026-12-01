@@ -440,21 +440,28 @@ class LaunchTests(TempCase):
             self.assertNotIn("VICTORY_PIPELINE_WORKERS", env, name)
             self.assertNotIn("VICTORY_VIEW_THREADS", env, name)
 
-    def test_8gb_presets_cap_textures_but_not_card_buffers(self) -> None:
+    def test_8gb_presets_cap_textures_and_pin_unmeasured_card_buffers(self) -> None:
         from kalaga import presets
-        # rx7600-rdna-quality keeps its 4,608 MB cap: rdna 0148 (the live-budget
-        # policy, crossducking/RAZDA4A-XEN #1) is on main and was measured at the
-        # boat in a diagnostics build, but the play build does not carry it.
-        # Removing the cap then hands the numbers to the boot-budget tier,
-        # unmeasured on this PC. Drop the cap and this exception together, with
-        # an in-game check.
+        # rdna 0148's live-budget cap is measured only on rx7600-rdna-quality
+        # (docs/leonida-cpu.md, 4K at the boat); that preset leaves the cap to
+        # the policy. Every other 8 GB preset pins the old 512 MB until it has
+        # its own A/B, and the fork keeps its measured 1,024 MB.
         for name, preset in presets.PRESETS.items():
             env = presets.environment(preset)
             if preset.checkout in ("rdna", "belobug"):
-                # The family already defaults card buffers to 512 MiB on 8 GB.
-                self.assertNotIn("VICTORY_CARD_BUFFERS_MB", env, name)
                 want = "4608" if preset.console == "series-x" else "5120"
                 self.assertEqual(env.get("VICTORY_TEXTURE_BUDGET_MB"), want, name)
+                if name == "rx7600-rdna-quality":
+                    self.assertNotIn("VICTORY_CARD_BUFFERS_MB", env, name)
+                else:
+                    self.assertEqual(env.get("VICTORY_CARD_BUFFERS_MB"), "512", name)
+            elif name == "rx7600-fork":
+                self.assertEqual(env.get("VICTORY_CARD_BUFFERS_MB"), "1024", name)
+        quality_safe = presets.environment(presets.get("rx7600-rdna-quality+safe"))
+        self.assertNotIn("VICTORY_CARD_BUFFERS_MB", quality_safe, "rx7600-rdna-quality+safe")
+        balanced_safe = presets.environment(presets.get("rx7600-rdna-balanced+safe"))
+        self.assertEqual(balanced_safe.get("VICTORY_CARD_BUFFERS_MB"), "512",
+                         "rx7600-rdna-balanced+safe")
 
     def test_rdna_preset_carries_its_fast_set(self) -> None:
         cfg, scan, assessment = self._setup()

@@ -36,6 +36,20 @@ def vram(second: float, budget: int, used: int) -> str:
     )
 
 
+def split(second: float, snapshots: float = 48.9, ask: float = 13.0) -> str:
+    return ANSI.format(stamp(second), "victory_gpu::host") + (
+        f" preparing per frame, the submitting thread: {ask} ms asking the write watch "
+        f"(1.4 of them finding what to ask), 2.2 putting the title's bytes under flights' writes, "
+        f"34.6 in the lists' steps (refreshes 22.9 in 22 flushes of 4563, 4256 of them known to "
+        f"copy nothing, 4559 on several threads, 0.2 one at a time in 64 before shader writes; "
+        f"copies and fills 1.1, the refreshes before copies among them), {snapshots} snapshots, "
+        f"1.8 for copies in the card's memory, 1.7 sending the lists (VICTORY_LIGHT_REFRESH is on); "
+        f"ahead of these 0.0 waiting for the submission lock, 0.2 planning steps done on the card, "
+        f"2.3 waiting for flights, 4.2 the heaps' records and what is swept; at the end 1.9 waiting "
+        f"for the heaps' records; asked early by a thread of its own 0 pieces of 2 MiB, 0.0 ms"
+    )
+
+
 def log_with(*lines: str) -> Path:
     handle = tempfile.NamedTemporaryFile("w", suffix=".log", delete=False, encoding="utf-8")
     handle.write("\n".join(lines) + "\n")
@@ -92,6 +106,41 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(metrics["device_removed"])
 
 
+class PhaseTests(unittest.TestCase):
+    def test_the_preparing_line_is_read_into_its_parts(self):
+        parsed = h2h.parse(log_with(report(1, 120.0, 3900), split(1)))
+        self.assertEqual(len(parsed["phases"]), 1)
+        phase = parsed["phases"][0]
+        self.assertEqual(phase["snapshots"], 48.9)
+        self.assertEqual(phase["ask"], 13.0)
+        self.assertEqual(phase["lists"], 34.6)
+        self.assertEqual(phase["refreshes"], 22.9)
+        self.assertEqual(phase["flushes"], 22.0)
+        self.assertEqual(phase["flights"], 2.3)
+
+    def test_the_parts_use_the_same_window_as_the_frame_line(self):
+        lines = [report(100, 120.0, 3900), split(100, 99.0), split(165, 40.0), split(300, 30.0),
+                 split(400, 50.0)]
+        metrics = h2h.phase_window(h2h.parse(log_with(*lines)))
+        # [160, 400): two lines, 40 and 30; the world's own line and 400 are out.
+        self.assertEqual(metrics["samples"], 2)
+        self.assertEqual(metrics["snapshots"], 30.0)
+
+    def test_the_phase_table_names_the_snapshot_share(self):
+        text = h2h.phases_table([("vp-quality-1", {"samples": 2, "ask": 13.0, "put": 2.2,
+                                                    "lists": 34.6, "refreshes": 22.9,
+                                                    "snapshots": 48.9, "card_copies": 1.8,
+                                                    "send": 1.7, "lock": 0.0, "plan": 0.2,
+                                                    "flights": 2.3, "heaps": 4.2, "end": 1.9})])
+        self.assertIn("| vp-quality-1 | 13.0 | 2.2 | 34.6 | 22.9 | 48.9 |", text)
+        self.assertIn("| 48 % |", text)
+
+    def test_a_log_without_the_preparing_line_says_zero_samples(self):
+        metrics = h2h.phase_window(h2h.parse(log_with(report(1, 120.0, 3900))))
+        self.assertTrue(metrics["reached_world"])
+        self.assertEqual(metrics["samples"], 0)
+
+
 class WindowTests(unittest.TestCase):
     def test_the_window_starts_sixty_seconds_after_the_world_and_lasts_240(self):
         # Reports every 5 s from 100 s to 500 s; the world starts at 100 s.
@@ -103,6 +152,13 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(metrics["samples"], 48)
         self.assertEqual(metrics["ms_median"], 100.0 + 35)
         self.assertEqual(metrics["ms_p99"], 100.0 + 59)
+
+    def test_a_window_that_ends_early_reports_the_span_it_has(self):
+        lines = [report(100, 120.0, 3900), report(165, 120.0, 3900),
+                 report(175, 120.0, 3900), report(178, 120.0, 3900)]
+        metrics = h2h.window(h2h.parse(log_with(*lines)))
+        self.assertEqual(metrics["samples"], 3)
+        self.assertEqual(metrics["window_s"], 18.0)
 
     def test_the_frames_a_second_are_the_runtimes_own(self):
         lines = [report(0, 200.0, 3900), report(60, 200.0, 3900), report(65, 200.0, 3900)]

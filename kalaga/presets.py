@@ -116,16 +116,23 @@ _SERIES_X_4K = {
 # and VIctory-7900XTX, both this code family); every 8 GB setting on the
 # board caps textures at 4-5 GB. The cap replaces the 90 % room test and does
 # not reserve anything: below it, textures load as before.
-# VICTORY_CARD_BUFFERS_MB is left alone on purpose: on budgets <= 12 GiB this
-# family already defaults it to 512 MiB, and the board's 1024 would double it.
+# rdna 0148's live-budget card-buffer cap (512-768 MB) was measured only on
+# rx7600-rdna-quality, at 4K (docs/leonida-cpu.md: 6.4 against 5.0/4.9 fps at
+# the boat, 0.5 GB more VRAM). Every other 8 GB preset keeps the old 512 MB
+# until it is measured itself; rx7600-rdna-quality is the one that leaves the
+# cap to the policy.
 _EIGHT_GB_SERIES_S = {
     "VICTORY_TEXTURE_BUDGET_MB": "5120",
     # foxhound pre.5: the Series S 3 GB targets reserve left ~1.7 GB idle on
     # 8 GB cards while textures stayed black; 1.5 GB is enough for targets.
     "VICTORY_CARD_ROOM_FOR_TARGETS_MB": "1536",
+    "VICTORY_CARD_BUFFERS_MB": "512",
 }
 # Series X's bigger render targets need more of the card.
 _EIGHT_GB_SERIES_X = {"VICTORY_TEXTURE_BUDGET_MB": "4608"}
+# Series X's bigger targets without 0148's card-buffer share: the presets not
+# measured with the live-budget cap keep the old 512 MB.
+_EIGHT_GB_SERIES_X_PINNED = {**_EIGHT_GB_SERIES_X, "VICTORY_CARD_BUFFERS_MB": "512"}
 # The host's copies of title memory outside buffers ("windows") are what
 # the game's own memory does not explain: at the boat 1,132 of them held
 # 4,065 MB while only 2,354 MB of their pages had ever been copied, because
@@ -338,15 +345,14 @@ PRESETS: dict[str, Preset] = {
             summary="VIctory-RDNA, Series X at its 4K output drawn at 2/3: sharpest picture, HUD at its size",
             checkout="rdna",
             console="series-x",
-            # The 4,608 MB texture cap stays until the play build carries rdna
-            # 0148, the live-budget policy (crossducking/RAZDA4A-XEN #1): 65 % of
-            # the card's *live* budget, 1,024-2,048 MB kept for targets, card
-            # buffers at an eighth. Without 0148 in the binary, removing the cap
-            # hands the job to the boot-budget tier, which no run on this PC has
-            # measured; 0148 was measured at the boat in a diagnostics build but is
-            # not in the play build (docs/performance.md, "The card's live
-            # budget"). Drop _EIGHT_GB_SERIES_X deliberately, with an in-game
-            # check, when the play build includes 0148.
+            # The 4,608 MB texture cap stays: the play build's 0148 (the live
+            # budget policy, crossducking/RAZDA4A-XEN #1) was A/B'd here for its
+            # card-buffer half (512 -> 756 MB, docs/leonida-cpu.md), not for the
+            # texture share. Dropping _EIGHT_GB_SERIES_X hands textures to 0148's
+            # 65 % of the live budget; the 4K booking measured that under contention
+            # across different scenes, not proven.
+            # The card-buffer cap is deliberately not pinned in this preset: it
+            # is the measured one, so the live policy sizes it.
             # _SIX_CORES: 7.6 vs 6.8 fps median in the same boat scene on the
             # 5600X; VICTORY_ASK_GAP_KB=1024 on top: 8.6 (2026-11-28).
             # _WINDOW_SHAPE: the memory the crash report points at (4 GB of
@@ -366,14 +372,14 @@ PRESETS: dict[str, Preset] = {
             summary="VIctory-RDNA, Series X assets at 1080p drawn at 0.8 scale: near-native sharpness, less GPU",
             checkout="rdna",
             console="series-x",
-            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_1080P_BALANCED, **_EIGHT_GB_SERIES_X},
+            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_1080P_BALANCED, **_EIGHT_GB_SERIES_X_PINNED},
         ),
         Preset(
             name="rx7600-rdna-framegen-6core",
             summary="VIctory-RDNA quality at 4K, plus AMD FSR 3.1 frame generation (opt-in: one generated frame for each real one)",
             checkout="rdna",
             console="series-x",
-            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K_FSR, **_EIGHT_GB_SERIES_X, **_SIX_CORES,
+            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K_FSR, **_EIGHT_GB_SERIES_X_PINNED, **_SIX_CORES,
                  **_SMALL_CULL, **_WINDOW_SHAPE, "VICTORY_ASK_GAP_KB": "1024",
                  "VICTORY_PC_KEYCAPS": "1", "VICTORY_RESIDENCY_PRIORITY": "0",
                  **_FRAMEGEN},
@@ -383,7 +389,7 @@ PRESETS: dict[str, Preset] = {
             summary="VIctory-RDNA, Series X textures and effects drawn at Series S's pixel count (1080p at 0.67)",
             checkout="rdna",
             console="series-x",
-            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_1080P_LITE, **_EIGHT_GB_SERIES_X},
+            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_1080P_LITE, **_EIGHT_GB_SERIES_X_PINNED},
         ),
         Preset(
             name="rx7600-rdna-6core",
@@ -425,7 +431,7 @@ PRESETS: dict[str, Preset] = {
             summary="Series X profile drawn at native 1080p: sharpest picture; needs the most VRAM",
             checkout="belobug",
             console="series-x",
-            env={**_BELOBUG_COMMON, **_BELOBUG_FAST_WAYS, **_SERIES_X_1080P, **_EIGHT_GB_SERIES_X},
+            env={**_BELOBUG_COMMON, **_BELOBUG_FAST_WAYS, **_SERIES_X_1080P, **_EIGHT_GB_SERIES_X_PINNED},
         ),
         Preset(
             name="rx7600-belobug-6core",

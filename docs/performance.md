@@ -2140,18 +2140,7 @@ side. `rx7600-rdna-balanced` is left as it was.
 
 ### The preset
 
-`rx7600-rdna-quality` keeps `VICTORY_TEXTURE_BUDGET_MB` at 4,608 for now. The
-measured arms above are rdna 0148 in the binary (the policy line prints the
-live budget it used), and they say the picture holds and the card is 453-863
-MB less over its budget at 60-77 % busy instead of 90 % - but the *play* build
-this launcher starts does not carry 0148 yet, so dropping the cap would hand
-the job to the boot-budget tier, whose 90 % share no run on this PC has
-measured against a 4K frame. Drop the cap (and the test's exception) together
-with 0148 in the play build and an in-game check. `rx7600-rdna-balanced`,
-measured in its own booking above, keeps its cap on the numbers: today 8.78
-fps against the live arm's 7.83 (not proven either way), both fitting or
-within 207 MB of it. The rest
-of the presets that carry the cap (xlite, framegen, belobug) were not measured.
+`rx7600-rdna-quality` keeps `VICTORY_TEXTURE_BUDGET_MB` at 4,608 for now. The measured arms above are rdna 0148 in the binary (the policy line prints the live budget it used), and they say the picture holds and the card is 453-863 MB less over its budget at 60-77 % busy instead of 90 %. The *play* build now carries 0148 too: `kalaga-prs` fast-forwarded to 4c770909 on 2026-12-01 and its diag binary was rebuilt, so in `rx7600-rdna-quality` the card-buffer cap follows the live budget (768 MB at the boot budget, 756 MB in play) and the base arm is one env line away (`VICTORY_CARD_BUFFERS_MB=512`). The 4K card-buffer A/B that decided it is in `docs/leonida-cpu.md`: same binary, same save, the boat, 6.4/7.1 fps against 5.0/4.9 (two full live arms, both above both base arms; a shorter repeat agrees on the mechanism), snapshots 1.5-3.2 ms against 52-58, preparing 31.6-32.3 against 104-112, at 8.17-8.37 GB in use against 7.87-7.89 (no device removal). **`VICTORY_TEXTURE_BUDGET_MB` stays at 4,608**: that is the half of the split this A/B did not test, and dropping it hands textures to 0148's 65 % of the live budget; the 4K booking measured that share under contention across different scenes, not proven clean. `rx7600-rdna-balanced`, measured in its own booking above, keeps its cap on the numbers: today 8.78 fps against the live arm's 7.83 (not proven either way), both fitting or within 207 MB of it. The rest of the 8 GB presets (and their +safe retries) pin their old 512 MB cap in `kalaga/presets.py`; none of them was measured with the policy, and `rx7600-rdna-quality`'s +safe keeps the policy.
 
 ## Learn from Leonida: why ProjectLeonida/mandy's runtime is faster, and what we took
 
