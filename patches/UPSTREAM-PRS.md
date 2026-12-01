@@ -1819,9 +1819,10 @@ DWM and the title's first world frame lower it - so the 8 GB profile written
 against the boot number (78 % of it for textures, 1,024 MB kept for render
 targets, card-buffer copies up to 1,024 MB) left the process 0.5-1.3 GB over
 the live one and stalling in 200 ms copy-backs: 3.67 fps native. Its three
-numbers - 65 %, 2,048 MB, 768 MB - reached 12.7 fps native, a 6,169 MB peak
-under a 5,934-5,981 MB live budget, 0 out-of-memory, 0 emergency reclaim and 0
-device removals; the old 1,536/1,536 overrides gave 6.8 fps.
+numbers - 65 %, 2,048 MB, 768 MB - reached 12.7 fps native and a 6,169 MB
+peak against a 5,934-5,981 MB live budget (188-235 MB over it, against the
+0.5-1.3 GB before), 0 out-of-memory, 0 emergency reclaim and 0 device
+removals; the old 1,536/1,536 overrides gave 6.8 fps.
 
 Ported by hand as rdna 0148 (`crates/victory-gpu/src/vram.rs`). This tree has
 no `compute_vram_policy`, so the policy has its own module and the three
@@ -1852,10 +1853,18 @@ policy followed the budget in play - 6,174 and 5,757 MB in two runs, against
 768 / 718 MB from it. The card stayed 1,272-1,682 MB over a 5,726-6,160 MB
 budget (today: 2,135 MB over 5,573 MB), ran 60-77 % busy instead of 90 %, and
 prepared 14-18 ms instead of 25. fps: 4.53 and 5.28 against 3.41 (one run);
-the runs shared the PC with 7-10 other chats' builds and the scene drifted, so
-the runner calls the difference not proven. The same frames at world+1050 show
-the same textures (no missing, late or blurred texture at 65 %), and the
-`rx7600-rdna-quality` preset now leaves its fixed 4,608 MB cap out and takes
-these numbers. At 4K the overrun is the non-texture floor, so 65 % halves it
-rather than removing it; the 1080p Series S profile #1 measured is where its
-numbers fit as measured.
+the runs shared the PC with 7-10 other chats' builds and the scene drifted
+(the tape is frame-indexed, and at 2-5 fps the same frames land at different
+points of the chapter, so world+450 is a different cutscene in each arm), so
+the runner calls the difference not proven. The one moment both arms reach
+(world+1050, back at the boat) shows the same textures - no missing, late or
+blurred one at 65 %. At 4K the overrun is the non-texture floor (~5.3 GB of a
+6.2 GB budget before any texture block), so 65 % halves it rather than removing
+it; the 1080p Series S profile #1 measured is where its numbers fit as
+measured. At 1080p (`rx7600-rdna-balanced`, a second booking with the window at
+1,800 frames) today's fixed cap fits or straddles the budget - 298 MB under to
+207 MB over as the budget itself moved 6,272-6,478 MB between runs - and runs
+8.78 fps (spread 0.04) against the live arm's 7.83 (499-662 MB under): at that
+budget the extra textures cost nothing and the 65 % share only loses frames, so
+the balanced preset keeps its cap. The play build does not carry 0148 yet, so
+`rx7600-rdna-quality` keeps its 4,608 MB cap until it does.

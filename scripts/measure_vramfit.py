@@ -5,14 +5,20 @@ Why not `scripts/bench.py`'s booking on this PC today: it refuses to start a
 launch while any cargo.exe or rustc.exe runs, and on this shared machine other
 agents build all evening (three attempts at the tape recording were refused
 that way).  This runner instead holds the game slot once, interleaves the arms
-the way `bench.py` does (A B B A A B), measures the same window with the same
-runtime switches (`VICTORY_BENCH`, `VICTORY_INPUT_REPLAY`), and *reports* what
-else used the PC during each launch, so a contended run is marked rather than
-silently trusted.
+the way `bench.py` does (`--runs` 2 is A B, 4 is A B B A), measures the same
+window with the same runtime switches (`VICTORY_BENCH`, `VICTORY_INPUT_REPLAY`,
+one warm-up run first), hands the title absolute paths (its working directory
+is the game's, not this tree's), gives every run its own capture folder (the
+runtime names shots by frame number alone, so one folder keeps only the last
+run's), and *reports* what else used the PC during each launch, so a contended
+run is marked rather than silently trusted.
 
-    python logs/measure-vramfit.py --preset rx7600-rdna-quality \\
-        --a logs/rdna-config.vramfit.toml --b logs/rdna-config.vramfit-fit.toml \\
-        --tape logs/vramfit-input.txt --runs 3 --record
+    python scripts/measure_vramfit.py --preset rx7600-rdna-quality \\
+        --a logs/rdna-config.vramfit.toml --b logs/rdna-config.vramfit-live.toml \\
+        --tape D:/ZZ-box/logs/bench-input.txt --runs 4 --capture logs/caps-quality
+
+With `--record` instead of `--tape` it records one first (the game then takes
+live input: someone must drive it).
 
 Per run it prints: the bench line's fps / ms / preparing / card busy / draws,
 the last residency line (budget, in use, over/under), the policy line (texture

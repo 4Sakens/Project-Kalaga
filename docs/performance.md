@@ -2011,9 +2011,10 @@ policy written against the boot number is written against ~1.5 GB that are
 gone. At 78 % of the boot budget, 1,024 MB kept for render targets and
 card-buffer copies up to 1,024 MB, that process stood 0.5-1.3 GB over the live
 budget and stalled in 200 ms copy-backs (3.67 fps native). Its three numbers -
-65 %, 2,048 MB, 768 MB - gave 12.7 fps native, a 6,169 MB peak under a
-5,934-5,981 MB live budget, 0 out-of-memory and 0 device removals; a control
-run with the old 1,536/1,536 overrides gave 6.8 fps.
+65 %, 2,048 MB, 768 MB - gave 12.7 fps native and a 6,169 MB peak against a
+5,934-5,981 MB live budget (188-235 MB over it, against the 0.5-1.3 GB before),
+0 out-of-memory and 0 device removals; a control run with the old 1,536/1,536
+overrides gave 6.8 fps.
 
 ### What our runtime was doing
 
@@ -2065,7 +2066,7 @@ At the Series X preset, at the boat (one booking, 5 runs, `logs/bench-input.txt`
 
 | run | settings | fps | card busy | preparing | draws/frame | budget / in use | over |
 |---|---|---:|---:|---:|---:|---|---|
-| a1 | today | - | - | - | - | - | the title crashed (0xc0000005 at `victory-image+0x23cf683`, a write at 0x0) before the window; no device removal |
+| a1 | today | - | - | - | - | - | the title faulted (0xc0000005 at `victory-image+0x23cf683`, a write at 0x0) before the window, at 4,076 MB of a 7,366 MB budget - 3,290 MB under, no device removal: not memory pressure, and unexplained |
 | b2 | live | 5.28 | 60 % | 14.2 ms | 1,001 | 5,726 / 7,408 MB | 1,682 MB |
 | b3 | live | 4.53 | 77 % | 17.8 ms | 2,460 | 6,160 / 7,433 MB | 1,272 MB |
 | a4 | today | 3.41 | 90 % | 25.0 ms | 3,264 | 5,573 / 7,708 MB | 2,135 MB |
@@ -2078,12 +2079,15 @@ budget in play: `textures at 65 % of it, 2048 MB kept for render targets, card
 buffer copies from 16384 KB to 768 MB (8 GB tier, live budget 6174 MB)` at
 6,160 MB and `... 1916 MB ... 718 MB (... live budget 5757 MB)` at 5,726 MB.
 
-Three things keep this from being a proof, and they are why the preset change
-below rests on the picture as well: all three measured runs shared the PC with
-7-10 cargo/rustc builds from other chats (the runner marks them CONTENDED);
-the scene was not identical between runs (1,001-3,264 draws - the input tape is
-frame-indexed, and at 2-5 fps the same frames land at different places in the
-world); and today's first run crashed in the title's own code before its
+Three things keep this from being a proof, and they are why nothing below
+rests on the fps alone: all three measured runs shared the PC with 7-10
+cargo/rustc builds from other chats (the runner marks them CONTENDED); **the
+runs are not in the same scene** - the input tape is frame-indexed, and at
+2-5 fps the same frames land at different points of the chapter, which the
+captures show directly (world+450 is a two-shot of the crew on the boat in
+today's run and an iguana on the beach in the live one), so the 600-frame
+windows compare different content, and the draw counts (1,001-3,264) differ
+with it; and today's first run faulted in the title's own image before its
 window. The runner's own test says the difference is **not proven** (+30.5 %,
 gap 1.50 fps against a 0.38 fps allowance).
 
@@ -2091,35 +2095,60 @@ gap 1.50 fps against a 0.38 fps allowance).
 
 `logs/caps-quality-live/frame-2792.png` is today at world+1050 and
 `frame-2739.png` is live at world+1050 (both 3,840x2,160, which `capture`
-halves to 1,920x1,080): the same boat, the same bridge, the same shoreline.
-Zoomed to native pixels, the engine covers' "320" decals, the seats, the hull
-and the far trees carry the same detail in both, and the live arm has no
-missing, late or blurred texture. At 65 % the picture holds.
+halves to 1,920x1,080): both runs are back at the boat, the same bridge and
+the same shoreline, and at native pixels the engine covers' "320" decals, the
+seats, the hull and the far trees carry the same detail in both - no missing,
+late or blurred texture in the live arm. That is one moment, not a scene: the
+earlier pair (world+450, `frame-2192` against `frame-2139`) is the two
+cutscenes described above, so what this shows is that 65 % does not soften the
+picture where the two runs can be compared at all.
 
 ### What 65 % does not do at 4K
 
 The live arm still ran 1,272-1,682 MB over a 5,726-6,160 MB budget. At that
-budget the non-texture floor is what is over - blocks, 1,916-2,048 MB of
-targets, 718-768 MB of card buffer copies, windows and the rest - so no
-texture share can bring the card under: raising the share makes it worse, and
-lowering it only starves the picture. #1's numbers fit the 1080p Series S
-profile it measured; at Series X's 4K they halve the overrun, not remove it.
-The `rx7600-rdna-balanced` arm could not be measured with this tape: at 18 fps
-the tape's recorded presses land inside the measured window and the title sits
-in a 59-draw screen, so its booking is owed.
+budget the floor without texture blocks is most of it - in b3, 3,014 MB of
+host copies (title memory the host keeps, 1,916-2,048 MB of targets among
+them), 760 MB of card buffer copies, 80 MB of windows, 80 MB of BVH and
+~1,387 MB of the rest, against 6,160 MB - which leaves ~840 MB of the budget
+for texture blocks, a share of about 14 %. So the card could only be brought
+under by a texture share far below 65 %, which starves the picture: the share
+is not a knob that buys both. #1's numbers fit the 1080p Series S profile it
+measured; at Series X's 4K they halve the overrun, not remove it.
+
+### The balanced preset (1080p)
+
+`rx7600-rdna-balanced` was measured in a second booking, with the window moved
+to 1,800 frames after the world: the first attempt's 450-frame window at 18 fps
+landed inside the tape's recorded presses and measured a 59-draw screen
+(`logs/victory-20261130-190444.log`).
+
+| run | settings | fps | card busy | preparing | draws/frame | budget / in use | over |
+|---|---|---:|---:|---:|---:|---|---|
+| a1 | today | 8.80 | 62 % | 27.8 ms | 3,654 | 6,478 / 6,180 MB | under 298 MB |
+| b2 | live | 7.16 | 52 % | 20.2 ms | 3,704 | 6,141 / 5,642 MB | under 499 MB |
+| b3 | live | 8.51 | 61 % | 18.4 ms | 3,403 | 6,200 / 5,539 MB | under 662 MB |
+| a4 | today | 8.76 | 64 % | 25.6 ms | 3,750 | 6,272 / 6,479 MB | over 207 MB |
+
+Today 8.78 fps (spread 0.04) against live 7.83 (spread 1.35): today is 0.95 fps
+faster, and both fit or nearly do - today's two runs straddle the budget (298
+MB under to 207 MB over, as the budget itself moved 6,272-6,478 MB between
+runs) and the live arm leaves 0.5-0.7 GB free. So at 1080p the fixed 4,608 MB
+cap is not what costs frames: it keeps ~1.5 GB more textures and runs faster,
+207 MB over or not, which is the same thing the 4K arm shows from the other
+side. `rx7600-rdna-balanced` is left as it was.
 
 ### The preset
 
-`rx7600-rdna-quality` keeps `VICTORY_TEXTURE_BUDGET_MB` at 4,608 for now. With
-rdna 0148 in the binary the runtime's 8 GB tier sizes the three numbers from
-the live budget instead, and the measured arms say the picture holds and the
-card is 453-863 MB less over its budget at 60-77 % busy instead of 90 % - but
-0148 has never run in game and the play build does not carry it, so dropping
-the cap would hand the numbers to the boot-budget tier, which no run on this PC
-has measured. Drop the cap (and the test's exception) together with 0148 and an
-in-game check. The other presets that carry the cap (balanced, xlite, framegen,
-belobug) are unchanged: their arms were not measured, and `balanced` in
-particular could not be, because at 18 fps the tape's recorded presses land
-inside the measured window and the title sits in a 59-draw screen.
+`rx7600-rdna-quality` keeps `VICTORY_TEXTURE_BUDGET_MB` at 4,608 for now. The
+measured arms above are rdna 0148 in the binary (the policy line prints the
+live budget it used), and they say the picture holds and the card is 453-863
+MB less over its budget at 60-77 % busy instead of 90 % - but the *play* build
+this launcher starts does not carry 0148 yet, so dropping the cap would hand
+the job to the boot-budget tier, whose 90 % share no run on this PC has
+measured against a 4K frame. Drop the cap (and the test's exception) together
+with 0148 in the play build and an in-game check. `rx7600-rdna-balanced`,
+measured in its own booking above, keeps its cap on the numbers: today 8.78
+fps against the live arm's 7.83, both fitting or within 207 MB of it. The rest
+of the presets that carry the cap (xlite, framegen, belobug) were not measured.
 
 
