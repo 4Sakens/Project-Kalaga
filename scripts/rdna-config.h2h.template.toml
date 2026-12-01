@@ -1,7 +1,7 @@
 # VIctory-RDNA side of the Leonida head-to-head: a copy of logs\rdna-config.toml
 # (the user's play config is never edited) with the diagnostics build, its own
 # copy of the save, scripted keys and the runtime's own frame captures.
-# The runner (logs\measure-leonida.sh) rewrites @CAPTURE@ and @DATA@.
+# The runner (scripts\measure-leonida.sh) rewrites @CAPTURE@ and @DATA@.
 [game]
 dir = ""
 root = "D:\\GTA 6"

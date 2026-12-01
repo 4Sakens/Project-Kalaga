@@ -22,9 +22,11 @@ every number read the same way from each runtime's own log.
   number to learn from (below).
 - **The picture is not one-sided.** At the boat Leonida draws the water's surface, the wake and the
   phone's map; ours draws flat water and an empty phone card. In the intro's beach montage ours
-  white-washes the frame for 15-28 s in every run (Leonida draws that shot). The marsh's black wedge
-  appears in both runtimes' captures of that stretch, so it is not counted against either.
-- **So: not a switch.** `rx7600-rdna-quality` stays the default — it is 2.5 to 5 times faster in
+  white-washes the frame for stretches of 4-24 s inside the measured window, in every run (Leonida
+  draws that shot).
+  The marsh's black wedge appears in both runtimes' captures of that stretch, so it is not counted
+  against either.
+- **So: not a switch.** `rx7600-rdna-quality` stays the default — it is 2.5 to 4.8 times faster in
   every like-for-like pair. Leonida goes in beside it as `rx7600-leonida`, which runs its one
   playable configuration (dynamic 1080-1440p, ~11 fps), for whoever wants that picture. Its cheap
   frame preparation and its live-budget memory policy are what to port here.
@@ -93,10 +95,11 @@ the world to 1920x1080 for a slow frame.
 - **Captures at the same moments**: each runtime's own capture (the same code in both trees)
   writes the presented frame at half size at the world's frame +2, +6, +30, +80, and at +140 and
   +260, plus every power-of-two frame. `logs/h2h/caps-*/`.
-- **Brightness over a run**: `python scripts/h2h_brightness.py [run]` reads those captures back and
-  prints the stretches whose mean is above 0.80 (white-out) or below 0.04 (black), in seconds
-  after the world. It is where the white-wash numbers below come from, and it runs on either
-  runtime's log: `python scripts/h2h_brightness.py vp-quality-1`.
+- **Brightness over a run**: `python scripts/h2h_brightness.py [run]` reads **every** capture a run
+  wrote inside that same window (+60 to +300 s) at full resolution and prints the runs of frames
+  whose mean is above 0.80 (white-out) or below 0.04 (black): first and last capture, how many
+  there are, the span they cover and the brightest of them. It runs on either runtime's log:
+  `python scripts/h2h_brightness.py vp-quality-1`.
 - **Not measured**: input latency, sound, story progress, sessions longer than the window, and any
   second card (there is only the RX 7600).
 
@@ -121,7 +124,7 @@ for the card; VRAM is the highest the card's own counter saw against the budget 
 
 What the table says:
 
-1. **Every like-for-like pair goes to ours, by 2.5 to 5.5 times.** 1440p both sides: 5.8/6.6
+1. **Every like-for-like pair goes to ours, by 2.5 to 4.8 times.** 1440p both sides: 5.8/6.6
    against 1.2/2.1 (pair medians 6.2 against 1.7). 4K at 2/3 both sides: 4.9/5.5 against 1.4/2.2
    (5.2 against 1.8). The draw counts are close within each pair (3,421-3,693 against 2,632-3,754),
    and the two runtimes' VRAM overruns are the same size, so this is not one side carrying a
@@ -172,14 +175,15 @@ matched at +131 s of run 2:
 ![Ours on the marsh](../logs/h2h/picks/final/whiteout-ours.jpg)
 ![Leonida matched on the marsh](../logs/h2h/picks/final/beach-leonida-4k.jpg)
 
-- **Ours is white-washed here, and it is not one frame.** Over the window the picture averages
-  above 0.80 brightness for **27 s in run 1** (world+124 to +150), **16 s in run 2** (+136 to
-  +152), and in the 1440p pair **28 s** (+119 to +147) and **15 s** (+129 to +144) — at the same
-  story beats, four runs out of four. Several of those frames are a white field with ghosted
-  figures. At the same second Leonida draws the shot (second picture): the bridge on the horizon,
-  the water, the lily pads, the man's shirt, all readable. `python scripts/h2h_brightness.py` is
-  the measurement; Leonida's 4K runs stay at or below 0.55 over their whole window (its 1440p runs
-  reach 0.78 and 0.85 at their own bright shots, not at this one).
+- **Ours is white-washed here, and it is not one frame.** Inside the window, eight captures
+  spanning **24 s in run 1** (world+120 to +144 s) come out above 0.80 mean brightness, three
+  spanning **4 s in run 2** (+132 to +136), and in the 1440p pair five spanning **12 s** (+119 to
+  +131) and seven spanning **12 s** (+129 to +140) — four runs out of four, at the same story beats;
+  those frames are a white field with ghosted figures. At the same second Leonida draws the shot
+  (second picture): the bridge on the horizon, the water, the lily pads, the man's shirt, all
+  readable. `python scripts/h2h_brightness.py` is the measurement, on every capture in the window:
+  Leonida has at most **one** frame above 0.80 in a run (0.83 at +124 s, 0.84 at +121, 0.83 at
+  +127), and its default runs stay at or below 0.62 throughout.
 - **The marsh's black wedge is in both arms.** Leonida's 1440p default at its +120 s shows a black
   slab where the near water should be (`beach-leonida.jpg`), and ours has one too at +160 s
   (`beach-ours.jpg`). So it is not evidence against either runtime's tree: it is the game's own
@@ -214,7 +218,7 @@ price of its frame rate.
 
 ### VIctory-RDNA (ours)
 
-- **It wins every like-for-like pair on this card** (2.5-5.5x), and it stays playable 1.4-1.9 GB
+- **It wins every like-for-like pair on this card** (2.5-4.8x), and it stays playable 1.4-1.9 GB
   over the 8 GB budget by shedding texture detail instead of stalling on the card.
 - **Its hitches are less than half as long** (p99 1.7 s against 3.8-3.9 s) and it never went over
   2 s.
@@ -226,7 +230,7 @@ price of its frame rate.
 - **A repeatable benchmark** (`scripts/bench.py`, patch 0140): a window counted in frames with the
   input replayed by frame.
 - **What it does worse here**: the boat's water detail and the phone's map (above), and the
-  15-28 s white-washed stretch of the intro's marsh shot in all four of its runs. Its 4K picture
+  4-24 s white-washed stretch of the intro's marsh shot in all four of its runs. Its 4K picture
   is the price it pays for staying inside the frame rate.
 
 ## What Leonida lacks of this project's AMD work
@@ -268,7 +272,7 @@ this driver.
 one runtime and one preset; nothing that plays now changes.
 
 1. **`rx7600-rdna-quality` stays the default.** It is 2.5-3.5x faster at this project's 4K output
-   and 2.9-5.5x faster at equal 1440p pixels, its hitches are less than half as long, and it is
+   and 3.1-4.8x faster at equal 1440p pixels, its hitches are less than half as long, and it is
    the one that keeps a playable frame when both runtimes are 1.5 GB over the card's budget.
 2. **`rx7600-leonida` is new** — `python -m kalaga launch --preset rx7600-leonida`. It runs
    mandy's own runtime through its own launcher: the Series X profile with the title's dynamic

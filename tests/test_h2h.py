@@ -120,6 +120,16 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(metrics["vram_over_mb"], 1400)
 
 
+class CaptureTests(unittest.TestCase):
+    def test_a_capture_line_gives_its_time_and_frame(self):
+        line = ("2026-12-01T00:00:03.000000Z  INFO victory_gpu::capture: frame saved "
+                "path=D:/ZZ-box/logs/h2h/caps-v-quality-1\\frame-1950.png")
+        got = h2h.captures(log_with(line, report(4, 120.0, 3900)))
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][1], 1950)
+        self.assertTrue(got[0][2].endswith("frame-1950.png"))
+
+
 class TableTests(unittest.TestCase):
     def test_a_row_carries_every_column_the_report_shows(self):
         metrics = {"name": "v1440-1", "fps_median": 5.8, "ms_median": 169.1, "ms_p99": 1251.5,

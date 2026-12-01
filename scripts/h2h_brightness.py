@@ -1,105 +1,107 @@
-"""How bright each captured frame is over a run's window: how long a runtime
-spends white-washed or black.
+"""How bright each captured frame is over the window the reports are read from:
+how long a runtime spends white-washed or black.
 
-    python scripts/h2h_brightness.py                  # every logs/h2h-*.log with a world
-    python scripts/h2h_brightness.py vp-quality-1     # one run, by name
+    python scripts/h2h_brightness.py               # every logs/h2h-*.log with a world
+    python scripts/h2h_brightness.py vp-quality-1  # one run, by name
 
-Both runtimes' captures are the same code (`frame saved path=...` lines in the
-runtime's log), so one reader works for both. Each stored frame is turned into
-a 160x90 grey image and its mean brightness read from that; the stretches are
-printed in seconds after the first report with 1000 or more draws a frame --
-the same world anchor ``h2h.py`` uses, with the same window (world+60 to +300).
+Both runtimes write the same capture line, so `h2h.captures` reads them and
+`h2h.parse` gives the world anchor; this reads **every** capture in the same
+window the table uses (60 s to 300 s after the world), at full resolution, and
+prints the runs of frames whose mean is above 0.80 (white-washed) or below 0.04
+(black). A run of frames is reported by its first and last capture, how many
+captures it holds, the span they cover in seconds and the brightest of them --
+a count of captures, not a count of seconds, because the captures are not evenly
+spaced.
 
-This is the measurement behind docs/leonida-h2h.md's "white-washed for 16-27 s"
-claim: vp-quality-1 at world+124-150 and vp-quality-2 at +136-152 came out
-above 0.80, Leonida's 4K runs never above 0.55.
+This is the measurement behind docs/leonida-h2h.md's white-out numbers: ours
+stays above 0.80 for 24 s of the window in vp-quality-1, 4 s in vp-quality-2,
+12 s in each 1440p run; Leonida has at most one such frame in a run.
 """
 
 from __future__ import annotations
 
-import re
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageStat
 
-import h2h
+try:  # imported as scripts.h2h_brightness (the tests), or run as a script below
+    from . import h2h
+except ImportError:
+    import h2h
 
-ANSI = re.compile(r"\x1b\[[0-9;]*m")
-SAVED = re.compile(r"frame saved path=(.+?frame-\d+\.png)")
-STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)")
 WHITE = 0.80
 BLACK = 0.04
-# One frame in four: the captures come every power-of-two frame and a 160x90
-# read is a millisecond, but a run can store thousands of frames.
-STEP = 4
-
-
-def frames(log: Path) -> list[tuple[float, str]]:
-    """(epoch seconds, png path) for every capture the runtime logged."""
-
-    out: list[tuple[float, str]] = []
-    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = ANSI.sub("", line)
-        saved = SAVED.search(line)
-        stamp = STAMP.match(line)
-        if saved and stamp:
-            t = datetime.strptime(stamp.group(1), "%Y-%m-%dT%H:%M:%S.%fZ")
-            out.append((t.replace(tzinfo=timezone.utc).timestamp(), saved.group(1)))
-    return out
+AFTER, LENGTH = 60.0, 240.0
 
 
 def brightness(path: str) -> float:
-    grey = Image.open(path).convert("L").resize((160, 90))
-    # getdata() is deprecated in Pillow 14; tobytes() is the stable one.
-    data = grey.tobytes()
-    return sum(data) / len(data) / 255
+    """The mean of the frame, 0 to 1, over every pixel of it."""
+
+    return ImageStat.Stat(Image.open(path).convert("L")).mean[0] / 255
 
 
-def stretches(times: list[float], flags: list[bool]) -> list[tuple[float, float]]:
-    """Runs of consecutive frames where `flags` is true, as (start, end)."""
+def runs(flags: list[bool]) -> list[tuple[int, int]]:
+    """(first, last) index of each run of True, in capture order."""
 
     out, start = [], None
-    for t, flag in zip(times, flags):
+    for index, flag in enumerate(flags):
         if flag and start is None:
-            start = t
+            start = index
         elif not flag and start is not None:
-            out.append((start, t))
+            out.append((start, index - 1))
             start = None
     if start is not None:
-        out.append((start, times[-1]))
+        out.append((start, len(flags) - 1))
     return out
 
 
-def report(name: str) -> None:
+def describe(frame: list[tuple[float, float]], first: int, last: int) -> str:
+    """One run of frames, as the report quotes it."""
+
+    peak = max(value for _, value in frame[first:last + 1])
+    if first == last:
+        return f"1 capture at +{frame[first][0]:.0f} s, {peak:.2f}"
+    span = frame[last][0] - frame[first][0]
+    return (f"{last - first + 1} captures, +{frame[first][0]:.0f} to "
+            f"+{frame[last][0]:.0f} s ({span:.0f} s), peak {peak:.2f}")
+
+
+def report(name: str) -> bool:
+    """Print one run's window; False when there is no such log."""
+
     log = Path("logs") / f"h2h-{name}.log"
-    world = h2h.parse(log)["world"]
-    if not world or not world["t"]:
+    if not log.is_file():
+        print(f"{name}: no log (looked for {log})")
+        return False
+    parsed = h2h.parse(log)
+    world = parsed["world"]["t"] if parsed.get("world") else None
+    if world is None:
         print(f"{name}: never reached the world")
-        return
-    saved = frames(log)
-    after = [(t, p) for t, p in saved if t >= world["t"]][::STEP]
-    if not after:
-        print(f"{name}: no captures after the world")
-        return
-    values = [brightness(p) for _, p in after]
-    times = [t - world["t"] for t, _ in after]
-    white = stretches(times, [v > WHITE for v in values])
-    black = stretches(times, [v < BLACK for v in values])
-    fmt = lambda xs: ", ".join(f"+{a:.0f}-{b:.0f}s ({b - a:.0f} s)" for a, b in xs) or "none"
-    print(f"{name}: {len(values)} frames, mean brightness {min(values):.2f}-{max(values):.2f}")
-    print(f"    white (>{WHITE:.2f}): {fmt(white)}")
-    print(f"    black (<{BLACK:.2f}): {fmt(black)}")
+        return True
+    frame = [(t - world, path) for t, _, path in h2h.captures(log)
+             if AFTER <= t - world <= AFTER + LENGTH]
+    if not frame:
+        print(f"{name}: no captures in the window")
+        return True
+    frame.sort()
+    values = [(t, brightness(path)) for t, path in frame]
+    print(f"{name}: {len(values)} captures, +{AFTER:.0f} to +{AFTER + LENGTH:.0f} s, "
+          f"mean {min(v for _, v in values):.2f}-{max(v for _, v in values):.2f}")
+    for label, bound, test in (("white", WHITE, lambda v: v > WHITE),
+                               ("black", BLACK, lambda v: v < BLACK)):
+        found = runs([test(v) for _, v in values])
+        text = "; ".join(describe(values, first, last) for first, last in found) or "none"
+        print(f"    {label} ({'>' if label == 'white' else '<'}{bound:.2f}): {text}")
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
     names = list(argv if argv is not None else sys.argv[1:])
     if not names:
         names = sorted(p.stem[len("h2h-"):] for p in Path("logs").glob("h2h-*.log"))
-    for name in names:
-        report(name)
-    return 0
+    missing = [name for name in names if not report(name)]
+    return 1 if missing else 0
 
 
 if __name__ == "__main__":

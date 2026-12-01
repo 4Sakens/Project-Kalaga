@@ -53,6 +53,8 @@ BUSY = re.compile(r"the card about (\d+)% busy by this count")
 VRAM = re.compile(r"the card's own: budget (\d+) MB, in use (\d+) MB")
 # "budget 6318 MB, in use 7223 MB (over by 905 MB / 0 MB free)"
 RESIDENCY = re.compile(r"budget (\d+) MB, in use (\d+) MB \((over|under) by")
+# "frame saved path=D:\ZZ-box\logs\h2h\caps-v-quality-1\frame-1950.png"
+CAPTURE = re.compile(r"frame saved path=(.+?frame-(\d+)\.png)")
 REMOVED = re.compile(r"device removed|device lost|DEVICE_REMOVED|0x887A0005", re.I)
 CRASH = re.compile(r"panicked at|abort\(|the title stopped|unhandled exception", re.I)
 WORLD_DRAWS = 1000
@@ -63,6 +65,22 @@ def _stamp(stamp: str) -> float:
 
     return datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
         tzinfo=timezone.utc).timestamp()
+
+
+def captures(path: str | os.PathLike) -> list[tuple[float, int, str]]:
+    """(when it was written, frame number, PNG path) for every capture a run saved.
+
+    Both runtimes write the same line when their own capture stores a frame, so
+    the pictures are read the same way for both as the reports are.
+    """
+
+    out: list[tuple[float, int, str]] = []
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        line = ANSI.sub("", line)
+        saved, stamp = CAPTURE.search(line), STAMP.match(line)
+        if saved and stamp:
+            out.append((_stamp(stamp.group(1)), int(saved.group(2)), saved.group(1)))
+    return out
 
 
 def parse(path: str | os.PathLike) -> dict:
