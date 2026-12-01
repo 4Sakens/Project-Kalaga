@@ -1870,3 +1870,34 @@ runner calls the 0.95 fps gap not proven - 0.70 fps allowance): at that budget
 the extra textures cost nothing and the 65 % share only loses frames, so the
 balanced preset keeps its cap. The play build does not carry 0148 yet, so
 `rx7600-rdna-quality` keeps its 4,608 MB cap until it does.
+
+## Alias copies straight from the texture and scoped copy forgetting: ProjectLeonida/mandy (rdna 0150/0151, 2026-11-30)
+
+[ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) (GPL-3.0, a continuation of
+NotRexed's Leonida; runtime `d3d12/`) is the closest sibling to this tree and measured 16-18 fps on
+an RTX 4060 Ti and 14-16 fps on an RX 6800 at 2560x1440 with the title's dynamic resolution and
+upscaler. Its commits and `docs/` record each change's measured gain; `docs/leonida-compare.md`
+here ranks them against what we already run, and `docs/performance.md` has the full write-up.
+
+Two were ported by hand, both off by default, both behind a switch and with tests:
+
+- **`LEONIDA_ALIAS_DIRECT` -> `VICTORY_ALIAS_DIRECT` (0150)**: their `texture.rs` copies an R32
+  view's words texture-to-texture when the view is a placed R9G9B9E5 of an R32_UINT/SINT texture
+  (one 32-bit word a texel), instead of through a buffer of the texture's size: one
+  `CopyTextureRegion`, one barrier pair, no buffer. -2.6 ms a frame (+-0.9) on their RTX 4060 Ti;
+  the card's copy 1.9-2.0 ms instead of 3.6.
+- **`LEONIDA_COPY_SCOPED` -> `VICTORY_COPY_SCOPED` (0151)**: their `host.rs` forgets only the
+  ahead-refreshed copies a title write can change (its spans, or a 64 KiB page the title shows
+  elsewhere), instead of every ahead copy; an unasked step still forgets all. 2-3.4 ms of the
+  submitting thread on their RX 6800, 0.76-0.86 on their 4060 Ti.
+
+What we did not take and why is the table in `docs/leonida-compare.md`: their headline
+(`LEONIDA_MERGE_CARD_COPIES`, 53 ms) is already our relay; `LEONIDA_PLACED_TITLE` (20-48 ms) is
+real but changes when a copy is taken for the title's own and needs a picture tour;
+`LEONIDA_SCRATCH_CARD` needs `D3D12_HEAP_TYPE_GPU_UPLOAD`, which this PC's card does not report;
+the rest are small, blocked, or measured slower here.
+
+Measured here: not yet. The first settings A/B and switch run were voided before their windows
+(a relative tape path; a data copy left at the account picker), and the re-queued bookings were
+behind other chats' slots. Both switches are off by default and no frame gain is claimed; the
+unit/WARP tests and the 128-patch series check are what this turn proves.

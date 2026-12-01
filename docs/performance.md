@@ -2153,4 +2153,61 @@ fps against the live arm's 7.83 (not proven either way), both fitting or
 within 207 MB of it. The rest
 of the presets that carry the cap (xlite, framegen, belobug) were not measured.
 
+## Learn from Leonida: why ProjectLeonida/mandy's runtime is faster, and what we took
 
+[ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) (GPL-3.0, a continuation of
+NotRexed's Leonida; its runtime is `d3d12/`, "grown from VIctory and its forks") measures 16-18
+fps on an RTX 4060 Ti and 14-16 fps walking downtown on an RX 6800, at 2560x1440 output with the
+title's own dynamic resolution (1080-1440 lines) and upscaler, about 10,500 draws a frame. This PC
+runs 7-8.5 fps at the boat, 3840x2160 output at 0.67 scale. The ranked table of their measured
+changes, what each maps to here, and what we already had is `docs/leonida-compare.md`.
+
+**The setting is not the 2x.** Their 2.07-2.49 Mpx with the title's upscaler against our 3.72 Mpx
+is a real difference, but ours draws only about 3.9k commands a frame against their ~10.5k, and
+our own 1080p arm cost the same as 4K: at this point the frame is not output-bound. The
+4K-at-0.67 against 2560x1440-at-1.0 A/B is queued; no number is claimed before it runs.
+
+**What we already had.** Their headline (settling copies in the card's memory, 53 ms a frame) is
+our relay: `VICTORY_RELAY=2`, `VICTORY_RELAY_COPY=1`, `VICTORY_CARD_STEPS=2` (the handoff's relay
+landings are 55-57 ms; this turn did not re-measure the 53 ms here). `LEONIDA_LIST_FRONTS`/`LEONIDA_FRONTS_LEAN` are our `scan_fronts`/`join_fronts`
+(`VICTORY_JOIN_PARTS=8`); the small-buffer pool is half our read-back pool (0147); the prompt
+movie is 0145.
+
+**Two ports, each behind a switch and off by default** (next free numbers after main's 0149):
+
+- **0150 `VICTORY_ALIAS_DIRECT`**: a placed R9G9B9E5 view of an R32_UINT/SINT texture the host
+  writes is copied texture-to-texture instead of through a buffer (one `CopyTextureRegion` instead
+  of two, no buffer, no second barrier pair). Mandy's `LEONIDA_ALIAS_DIRECT`, `2.6 ms` a frame
+  (-0.9) on their RTX 4060 Ti, the card's copy 1.9-2.0 ms instead of 3.6. The cached copy is keyed
+  by the path as well as the view, so `VICTORY_AB` measures it by turns. WARP test
+  `alias_direct_copies_texture_to_texture` passed, with and without `VICTORY_D3D12_DEBUG=1`
+  (`VICTORY_D3D12_WARP=1`), plus the pair-table test.
+- **0151 `VICTORY_COPY_SCOPED`**: a title buffer copy or a copy at its place in a list forgets only
+  the ahead copies it can change (spans touching the write, or a 64 KiB page the title shows
+  elsewhere of it), instead of every ahead copy; a step that runs our code still forgets all, and
+  the switch needs `VICTORY_ASK_ONCE` (default on). Mandy's `LEONIDA_COPY_SCOPED`, 2-3.4 ms of the
+  submitting thread on their RX 6800, 0.76-0.86 on their 4060 Ti. More than `MANY_VIEWS` views of
+  a page, or more than 256 places, falls back to forgetting every copy. Tests:
+  `a_title_write_forgets_only_the_copies_it_may_change`,
+  `a_write_reports_every_other_place_its_pages_are_shown_or_none`, plus the counter line.
+
+**Measured here.** Not yet. The first settings A/B was voided before its measured window (the
+tape was passed relative and the game looked for it under its own folder), and the first switch
+run was voided by the data copy left at the account picker; both are re-queued, and the queue was
+still held by other chats' bookings when this was written. The two switches are therefore **off by
+default and unproven in game**; what is proven is the unit and WARP coverage below and the 128-patch
+series.
+
+**What this says about the 2x.** Neither port is a 2x switch, and no 2x is claimed here: the A/B
+that would price the setting is still queued, and the parallel head-to-head booking (another
+chat) was still measuring when this was written. The ranked table's point is that the biggest
+measured items are already here or blocked/risky, so the remaining direction is the runtime's
+per-command and memory costs, not one missing switch.
+
+**Not ported, and why.** `LEONIDA_PLACED_TITLE`/`PLACED_UNDECLARED` (20-48 ms of the submitting
+thread) is the biggest remaining item we do not have; it changes when a copy is taken for the
+title's own and needs its own picture tour, so it is left for a dedicated turn rather than claimed
+here. `LEONIDA_SCRATCH_CARD` is blocked because this PC's card reports no
+`D3D12_HEAP_TYPE_GPU_UPLOAD`. The texture-hash backoff risks the picture. The rest are 0.3-1.7 ms
+each or measured slower here (barrier narrowing, wave32, the upstream VIctory-RDNA batch;
+`docs/leonida-compare.md` has the full table).

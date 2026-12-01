@@ -1,0 +1,147 @@
+# Why ProjectLeonida/mandy's runtime is faster, and what we took (2026-11-30)
+
+Sources: [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) (GPL-3.0,
+a continuation of NotRexed's Leonida; its runtime is `d3d12/`, `leonida.exe`),
+read at commit `d4fabd3fe` (2026-12-01) with the findings of its last two
+weeks (`d3d12/docs/findings.md`, `d3d12/docs/switches.md`) and its README.
+Our side: `VIctory-RDNA` branch `kalaga-prs` + `patches/rdna` through 0149
+(this turn's ports are 0150/0151), worktree `D:\VIctory-RDNA-leonida` (branch
+`leonida`), RX 7600 8 GB / Ryzen 5 5600X / 32 GB, Chapter I's boat.
+
+Mandy's own numbers, unless said otherwise, are an RTX 4060 Ti (16-18 fps,
+Series X, 2560x1440 output, the title's dynamic resolution 1080-1440 lines,
+its own upscaler, ~10,500 draws a frame) or an RX 6800 with six cores
+(14-16 fps walking downtown). The frame figures below are theirs.
+
+## The setting is not the 2x
+
+| | Ours (`rx7600-rdna-quality`) | Mandy's default |
+|---|---|---|
+| Output | 3840x2160 | 2560x1440 |
+| Internal | 2574x1447 (0.67 scale, fixed) | 1920x1080 to 2560x1440 (dynamic, 1080-1440 lines) |
+| Internal pixels | 3.72 Mpx | 2.07-3.69 Mpx |
+| Output pixels | 8.29 Mpx | 3.69 Mpx |
+| Draws a frame | ~3,900 | ~10,500 |
+| Frame at the boat | ~120 ms (7-8.5 fps) | ~56 ms at 1080 lines, ~92 % card busy (18 fps) |
+
+At the launcher's default their dynamic resolution **sat at 1080 lines** in
+the measured run (`d3d12/docs/findings.md`, 2026-11-29): 2.07 Mpx, 1.8x fewer
+pixels than our 3.72 Mpx. Their output is also 2.25x smaller. That is part of
+the gap, but not the runtime's 2x. Their own A/B of 1080 against 1440 lines
+(`findings.md`, 2026-11-28: 85.7 ms at 10,200 draws with the card 81 % busy,
+against 95-104 ms at 99 %) puts the setting at 10-15 %, not a factor of two:
+at 1440 lines both their card and their processor are at their limit, and the
+frame is 57 ms plus 2.0 us a draw (44.5 plus 2.2 at 1080), so what is left is
+per draw and per command. This PC's own 1080p arm (1920x1080 output,
+`VICTORY_RENDER_SCALE=1.0`, 2.07 Mpx drawn) had already cost the same frame as
+4K (`kalaga/presets.py`, `_SERIES_X_4K`: 6-8 fps against ~6, the CPU the wall),
+and our card is ~95 % busy at ~113 ms at the boat whatever the pixels. Their
+card does **more draws** in 56 ms. The difference is the runtime's cost per
+command and per copy, not the resolution.
+
+This turn's A/B against the Leonida-like arm (2560x1440 output, the title's own
+upscaler at 1.0) is in [the measurement](#measured-here-what-we-took) below;
+the A/B's captures will answer "does the game's own upscaler keep the HUD at
+1440p" (the handoff's 4K-HUD fact); they are still queued.
+
+## Ranked: their measured changes, and whether we have them
+
+Gains are theirs, on their hardware, as their findings state them. "Have"
+means our tree already contains an equivalent (the switch/files say where);
+"ported" means this turn's patch. We did not re-port what we have, and we did
+not port what our own `docs/performance.md` measured slower here (barrier
+narrowing, wave32, the upstream VIctory-RDNA batch).
+
+| # | What (mandy switch / finding) | Measured gain (theirs) | Ours | Files it maps to |
+|---|---|---|---|---|
+| 1 | Copies in the card's memory settled instead of merged under flights (`LEONIDA_MERGE_CARD_COPIES`, b1ef6eac3) | **-52.8 ms a frame** (their headline) | **Have**: `VICTORY_RELAY=2`, `VICTORY_RELAY_COPY=1`, `VICTORY_CARD_STEPS=2` in `rx7600-rdna-quality` (the relay merges title bytes under flights' writes and copies in the card's memory) | `crates/victory-gpu/src/host.rs` (relay, `Step::Placed`), `host/card_steps.rs` |
+| 2 | A copy at its place in a list is the title's own when no flight declares its destination (`LEONIDA_PLACED_TITLE` + `LEONIDA_PLACED_UNDECLARED`) | -44-48 ms of the submitting thread at the save; 73.9 vs 88.5 ms in the phase comparison | **Not ported.** Our `VICTORY_FILL_TITLE` is the fill-side analogue (off; measured 88.8 vs 100.5 ms standing here), not the placed-copy side. Candidate, needs its own A/B | `host.rs` `fill_is_titles`/`late_blocked`, `host/place.rs` |
+| 3 | Small upload/shared buffers in pooled 64 MiB blocks (`LEONIDA_SMALL_BUFFER_POOL`) | -1.5 ms walking, -0.66 standing; list threads' buffer making 238 -> 14.5 ms/s | **Partial**: rdna 0147's read-back pool serves 98.7 % of 40,112 asks; its upload pool serves 0 of 7,567 (shared buffers are not pooled). Candidate for the shared path | `crates/victory-gpu/src/churn.rs`, `host.rs` `shared_buffer`/`upload_buffer` |
+| 4 | Heap buffer spans kept indexed (`LEONIDA_INDEX_HEAP_SPANS`) | -1.6 ms standing; ~-5 ms on the RX 6800 | **Have, stronger**: rdna 0143 `VICTORY_TABLED_ALL` took our heap pass 16.9 -> 2.1 ms | `crates/victory-gpu/src/host.rs` |
+| 5 | Indirect records batched into longer executions (`LEONIDA_INDIRECT_BATCH=4`) | -2.1 ms | **Have**: rdna 0129 `VICTORY_INDIRECT_MERGE=2` (ours: +11-12 % at matching draws, ~1,200 of ~4,250 records windowed) | `crates/victory-gpu/src/host/card_steps.rs`, `host.rs` |
+| 6 | Direct texture-to-texture alias copies (`LEONIDA_ALIAS_DIRECT`) | -2.6 ms a frame; card copy 1.9-2.0 instead of 3.6 ms | **Ported, 0150** (`VICTORY_ALIAS_DIRECT=1`, off) | `crates/victory-gpu/src/texture.rs` |
+| 7 | Copies refreshed ahead forgotten only where a title write may change them (`LEONIDA_COPY_SCOPED`) | -0.76/-0.86 ms RTX 4060 Ti; 2-3.4 ms RX 6800 | **Ported, 0151** (`VICTORY_COPY_SCOPED=1`, off) | `crates/victory-gpu/src/host.rs` |
+| 8 | Store beside the write, not through the copy (`LEONIDA_STORE_BESIDE`) | -1.7 ms walking, -2.36 at 1080 | **Have, off**: `VICTORY_STORE_BESIDE`; not measured here | `crates/victory-gpu/src/titlewrite.rs` |
+| 9 | Remap spans in 16 MiB sections (`LEONIDA_SECTION_MB=16`) | -20 ms before, -1.3 after | **Have in another form**: `VICTORY_WINDOW_KB=256` + tails (rdna 0100), the same -1.3 ms level; our no-op remap skip found 0 of 1.9 M remaps already in place at the boat | `crates/victory-gpu/src/inplace.rs`, `churn.rs` |
+| 10 | Lists closed ahead on a recycle thread / kept by list (`LEONIDA_CLOSED_AHEAD`, `LEONIDA_KEEP_BY_LIST`) | -1.3 ms | **Have in another form**: our lists are reset outside the submission lock (`HostList::reset_recycled`, `VICTORY_LATE_WAIT`); `keep` already takes the resource once | `crates/victory-gpu/src/host.rs`, `list.rs` |
+| 11 | Texture hash backoff: a texture unchanged four turns is hashed 1 in 16 (`LEONIDA_TEXTURE_HASH_BACKOFF`) | -1.67/-0.76 ms | **Not ported**: a texture change may show up to 16 frames late; a picture risk we did not take without a tour | `crates/victory-gpu/src/texture.rs` |
+| 12 | `LEONIDA_ENTRY_ONCE` (a bind identical to the last is skipped) | -0.55-0.7 ms | **Not ported**: our bind path already checks the pipeline's own state; the remaining duplicate-bind win is small | `crates/victory-gpu/src/host/pipeline.rs` |
+| 13 | Batch kept per thread instead of made anew (`LEONIDA_BATCH_KEPT`) | -0.28/-0.35 ms | **Not ported**: small; our `Batch` tables are cleared with their room | `crates/victory-gpu/src/host.rs` |
+| 14 | Alias views read in place through a castable format (`LEONIDA_ALIAS_CAST`) | -1.3 ms card | **Deferred**: needs `CreateCommittedResource3`/`CreatePlacedResource2` and relaxed format casting (`ID3D12Device10`); a larger change than this turn's two ports | `crates/victory-gpu/src/resource.rs`, `texture.rs` |
+| 15 | Their dynamic-resolution launcher (1080-1440 lines, fc48622c2) | not a runtime switch; the setting behind their 2.07-3.69 Mpx | **Not ported**: it is a title-memory launcher mod, not the runtime; our `VICTORY_OUTPUT`/`VICTORY_RENDER_SCALE` are the levers here | `crates/victory-loader/src/resolution.rs`, `kalaga/presets.py` |
+
+More submitting-thread ports in the same findings, smaller and taken or not on their own merits:
+
+| What (mandy switch / finding) | Measured gain (theirs) | Ours | Files it maps to |
+|---|---|---|---|
+| A list's fronts found once at its close (`LEONIDA_LIST_FRONTS`) | -0.81 ms of the submitting thread | **Have**: `scan_fronts`/`list_front`, joined with `VICTORY_JOIN_PARTS=8` | `crates/victory-gpu/src/host.rs` |
+| Fronts joined without a table of their copies (`LEONIDA_FRONTS_LEAN`) | -0.68 ms | **Have**: `join_fronts`/`join_keys` join the keys without a map | `crates/victory-gpu/src/host.rs` |
+| A submission's bytes copied beside the recording of their list (`LEONIDA_SEND_TAKE_BESIDE`) | -0.54 ms | **Not ported**: our send takes the copies under the list's lock; the remaining overlap is small | `crates/victory-gpu/src/host/send.rs` |
+| List scratch in the card's own memory (`LEONIDA_SCRATCH_CARD`) | -1.70 ms moving, -0.92 standing | **Blocked here**: this PC's card reports no `D3D12_HEAP_TYPE_GPU_UPLOAD` (the PCIe chat's measured fact), so the BAR path already falls back; not portable to this machine | `crates/victory-gpu/src/host.rs` `scratch` |
+| The 32-bit heap's GPU read-only parts left out of declared shader writes (`LEONIDA_GPU_READ_ONLY_NO_BACK`) | -0.76 ms; 1,340 MB a frame were declared there | **Not ported**: our `Shadow::gpu_writes` declares a whole heap range; the five-part class split is title-specific and would need its own picture check | `crates/victory-gpu/src/shadow.rs` |
+
+Measured slower or no gain, so skipped (their finding / ours):
+barrier narrowing and barrier merges (theirs: no gain; ours: 7.00 -> 6.40 fps
+when narrowed, so not taken), wave32 (ours: 7.70 -> 6.20 fps with it on),
+wide-half forms (theirs: slower), copy-back elision (`LEONIDA_COPYBACK_ELIDE`:
+446 vs 21.7 ms in their run), card windows (`LEONIDA_CARD_WINDOWS_MB`: 57.0 ->
+66.2 ms), bake-ahead (no frame change), batch descriptors (no frame change),
+and the upstream VIctory-RDNA batch (measured slower here).
+
+## What we ported, and why these two
+
+Both are narrow, behind an off switch, and testable on WARP without the game:
+
+- **0150 `VICTORY_ALIAS_DIRECT`** (`texture.rs`): when a placed view's texture
+  is R32_UINT/R32_SINT (42/43) and the view reads it as R9G9B9E5 (67), the
+  copy is one `CopyTextureRegion` from texture to texture instead of two
+  copies through a buffer of the texture's size, with two barrier pairs and
+  the buffer's memory. Same texels, one 32-bit word each. Their card's copy
+  went 3.6 -> 1.9-2.0 ms; the frame -2.6 ms. Our test compares the read-back
+  bytes with the buffer path's, on WARP, and counts the direct copies.
+- **0151 `VICTORY_COPY_SCOPED`** (`host.rs`): a title buffer copy or a placed
+  copy writes a known range; only the copies brought up to date ahead whose
+  spans that range (or a 64 KiB page shown elsewhere of it) touches are
+  forgotten. Every other copy stays refreshed. Their RX 6800: 2-3.4 ms of the
+  submitting thread; RTX 4060 Ti: 0.76-0.86 ms. Ours requires
+  `VICTORY_ASK_ONCE` (the default), whose one asking and write notes are what
+  make the kept copies valid; a step that runs our code still forgets all.
+
+Neither is in `rx7600-rdna-quality` until the A/B below proves it.
+
+## Measured here: what we took
+
+**Not measured in game.** The first booking (`scripts/bench.py ab`, 4K at
+0.67 against 2560x1440 at 1.0) was voided before its measured window: the
+tape path was passed relative, and the game looked for it under its own
+folder. The first `VICTORY_AB` switch run was voided by the data copy left at
+the account picker (13 draws a frame). Both were re-queued with the absolute
+tape and a `pc-data-leonida` restored from the untouched `logs/pc-data`, but
+they were still behind other chats' slots when this was written. No fps,
+card-busy, prepare, VRAM or HUD number is claimed; the captures in
+`logs/leonida-ab` are the picker, not the boat. The switches stay off by
+default.
+
+## What this says about the 2x
+
+The A/B that would price the setting is still queued; no number is claimed
+here. The ranked table's point is that the largest measured items are already
+here (the 53 ms relay, list fronts, index spans, indirect batch) or
+blocked/risky (placed title, scratch card, hash backoff), and the two ports
+are ms-scale. If the 2x is real on this PC, it is not one switch: it is the
+runtime's per-command and memory cost, which the parallel head-to-head's own
+VRAM-stalled matched arm also points at (another chat's `docs/leonida-h2h.md`,
+not part of this commit).
+
+## What we did not port, and why not
+
+The ranked table's "not ported" rows are the answer in detail. In short: the
+biggest single item they measured (settling copies in the card's memory, 53
+ms) is the relay we already run; the next (placed copies treated as the
+title's, 20-48 ms of the submitting thread) is real and still open, but it
+changes when a copy is taken for the title's own and needs its own picture
+tour; the small-buffer pool is half-covered by our read-back pool and needs
+the shared-buffer path; the rest are 0.3-1.7 ms each, blocked on this PC, or
+measured slower here (barriers, wave32). None of them is a 2x switch; whether
+the setting is one is what the queued A/B is for, and no number is claimed
+before it runs.

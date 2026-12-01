@@ -1,0 +1,347 @@
+From 52efa40070267e0264877c6c6b33a0332d455a2a Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Mon, 30 Nov 2026 21:04:50 -0500
+Subject: [PATCH] copies refreshed ahead: forget only what a title write can
+ change
+
+Every title buffer copy and every copy at its place in a list forgot every
+copy the submission had refreshed ahead (Batch::title_written), which flushes
+and refreshes them again for bytes the write cannot have changed.
+VICTORY_COPY_SCOPED=1 forgets only those whose spans touch the write's range
+or a 64 KiB page the title shows elsewhere of it; a step that runs our code
+still forgets all. Only with VICTORY_ASK_ONCE (the default), whose one asking
+and write notes keep the kept copies valid. Off by default.
+
+The places are exactly the write and its pages' other views: if a page is
+shown in more than MANY_VIEWS views, or there are more than 256 places,
+written_places says None and every copy is forgotten, rather than keeping one
+whose other view the list did not find.
+
+Ported from ProjectLeonida/mandy (`host.rs`, `copy_scoped`/`written_places`
+and `LEONIDA_COPY_SCOPED`, GPL-3.0): 2-3.4 ms of the submitting thread on
+their RX 6800, 0.76-0.86 on their RTX 4060 Ti.
+
+Tests: the touch/retain unit test, the exact-places-or-None test, and the
+counter line beside the frame line.
+
+A long view that covers the write is found even when a shorter view
+starting later ends before it: the search starts from the latest view
+that still covers the write, not merely the latest one that starts before
+it.
+
+The view-range walk is one helper for both callers, and a page shown in
+more than MANY_VIEWS views is tested to give None rather than a guess.
+---
+ crates/victory-gpu/src/descriptor.rs |   1 +
+ crates/victory-gpu/src/host.rs       | 107 ++++++++++++++++++++++++++-
+ crates/victory-gpu/src/inplace.rs    | 107 ++++++++++++++++++++++++---
+ 3 files changed, 204 insertions(+), 11 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index 4479ca11..c37fa81b 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -766,6 +766,7 @@ pub(crate) fn sync_line(frames: f64) {
+     crate::draw::in_place_indirect_line(frames);
+     crate::draw::merge_line(frames);
+     crate::texture::alias_line(frames);
++    crate::host::copy_scoped_line(frames);
+     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+     if twins > 0 {
+         tracing::info!(
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index a75bfd6b..46481083 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -8193,7 +8193,7 @@ impl HostList {
+                     if !batch.due.is_empty() {
+                         batch.refresh_textures();
+                     }
+-                    batch.title_written();
++                    batch.title_written_at(dst, len);
+                     crate::port::copied(dst, src, len);
+                     // Renderer port #7: into a heap's records, the rounds
+                     // asked earlier did not see it.
+@@ -8239,7 +8239,7 @@ impl HostList {
+                         if !batch.due.is_empty() {
+                             batch.refresh_textures();
+                         }
+-                        batch.title_written();
++                        batch.title_written_at(p.dst, p.len);
+                     }
+                     if let Some(bytes) = p.prepare(free) {
+                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
+@@ -8395,6 +8395,10 @@ static FRONT_WORK: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
+ // Bytes in the original envelopes, bytes scheduled, copies split, and bytes copied.
+ static FRONT_RANGES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+ 
++/// With [`copy_scoped`]: title writes at a known place, copies forgotten by
++/// them, and copies forgotten because the place was shown at too many others.
++static SCOPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
++
+ pub(crate) fn submit_profile() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| crate::switch::on("VICTORY_SUBMIT_PROFILE"))
+@@ -8606,6 +8610,66 @@ fn ahead_of_writes() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_AHEAD").is_none_or(|v| v != "0") && wide_refresh() && crate::watch::light())
+ }
+ 
++/// Whether a step that writes title memory at a known place
++/// ([`Batch::title_written_at`]) forgets only the copies brought up to date
++/// ahead of it whose range that write may change (`VICTORY_COPY_SCOPED=1`;
++/// off by default). The rest stay refreshed: their bytes are the title's
++/// still.
++///
++/// Ported from ProjectLeonida/mandy (`host.rs`, `copy_scoped` and
++/// `written_places`, `LEONIDA_COPY_SCOPED`, GPL-3.0). Their RX 6800 measured
++/// 2 to 3.4 ms a frame off the submitting thread; their RTX 4060 Ti, -0.76
++/// and -0.86 ms. Here the title's own buffer copies and the copies at their
++/// place are the steps that know their range; a step that runs code of ours
++/// still forgets every copy.
++fn copy_scoped() -> bool {
++    // `VICTORY_AB=<s>,VICTORY_COPY_SCOPED` turns it on and off by turns.
++    #[cfg(feature = "diagnostics")]
++    {
++        static BIT: OnceLock<Option<u32>> = OnceLock::new();
++        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_COPY_SCOPED")) {
++            return crate::ab::on(bit) && crate::watch::once();
++        }
++    }
++    static ON: OnceLock<bool> = OnceLock::new();
++    // Only with the submission's one asking (`crate::watch::once`): what a
++    // later refresh would find otherwise is what that asking and the write's
++    // own note say, and for the copies left alone they say nothing new.
++    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_SCOPED").is_some_and(|v| v == "1"))
++        && crate::watch::once()
++}
++
++/// The title memory a write of `[at, at + len)` may change, in order and
++/// joined: those bytes, and every 64 KiB page at another address at which
++/// the title shows the same physical page; `None` when that is more than a
++/// few hundred pages (then any copy may be affected).
++fn written_places(at: usize, len: usize) -> Option<Vec<(usize, usize)>> {
++    const MOST: usize = 256;
++    let end = at.checked_add(len)?;
++    let others = crate::inplace::shown_anywhere_else(at, end, MOST)?;
++    let mut places = Vec::with_capacity(1 + others.len());
++    places.push((at, end));
++    places.extend(others.into_iter().map(|page| (page, page.saturating_add(64 << 10))));
++    join_ranges(&mut places, std::iter::empty());
++    Some(places)
++}
++
++/// Whether a copy's front ranges ([`Batch::refresh_front`]) are changed by a
++/// write at `places` (in order and joined).
++fn front_touched(places: &[(usize, usize)], ranges: &RefreshRanges) -> bool {
++    ranges.spans().iter().any(|&(from, to)| touches(places, from, to))
++}
++
++/// With the frame line: what [`copy_scoped`] forgot, per frame.
++pub(crate) fn copy_scoped_line(frames: f64) {
++    let [steps, forgotten, all] = SCOPED.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
++    if steps > 0.0 {
++        tracing::info!(
++            "copies forgotten by a title write per frame (VICTORY_COPY_SCOPED=1): {steps:.0} writes that may change a copy, {forgotten:.0} copies forgotten, {all:.0} of them because their place was shown at too many others"
++        );
++    }
++}
++
+ /// Whether everything a submission refreshes is brought up to date in one go,
+ /// on several threads, ahead of its steps (`VICTORY_REFRESH_FRONT=1`, and with
+ /// `VICTORY_JOIN_PARTS`, which needs it; else in groups where the steps ask
+@@ -9269,6 +9333,31 @@ impl Batch {
+         self.textures.clear();
+     }
+ 
++    /// Before a step that writes title memory `[at, at + len)` and nothing
++    /// else (the title's own buffer copy, a copy at its place): as
++    /// [`Batch::title_written`], but with [`copy_scoped`] only the copies
++    /// brought up to date ahead that the write may change are forgotten.
++    fn title_written_at(&mut self, at: usize, len: usize) {
++        if !copy_scoped() || self.ahead.is_empty() {
++            self.title_written();
++            return;
++        }
++        self.flush();
++        self.textures.clear();
++        let before = self.ahead.len();
++        let places = written_places(at, len);
++        match &places {
++            Some(places) => self.ahead.retain(|_, ranges| !front_touched(places, ranges)),
++            None => self.ahead.clear(),
++        }
++        self.last_ahead = (0, 0, 0);
++        SCOPED[0].fetch_add(1, Ordering::Relaxed);
++        SCOPED[1].fetch_add((before - self.ahead.len()) as u64, Ordering::Relaxed);
++        if places.is_none() {
++            SCOPED[2].fetch_add(before as u64, Ordering::Relaxed);
++        }
++    }
++
+     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
+     /// submission beginning at each of `parts`.
+     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize], steps: usize, fronts: Option<Vec<ListFront>>) {
+@@ -12554,6 +12643,20 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at
+     use super::{Batch, RamBand, ram_band};
+     use std::sync::Arc;
+ 
++    /// A title write at a known place forgets only the copies brought up to
++    /// date ahead that it may change (`VICTORY_COPY_SCOPED`).
++    #[test]
++    fn a_title_write_forgets_only_the_copies_it_may_change() {
++        use super::{RefreshRanges, front_touched, written_places};
++        let mut near = RefreshRanges::default();
++        near.add(0x1000, 0x2000, 0);
++        let mut far = RefreshRanges::default();
++        far.add(0x1_0000, 0x1_1000, 0);
++        let places = written_places(0x1800, 0x100).expect("a write inside one page");
++        assert!(front_touched(&places, &near), "the write is inside the refreshed range");
++        assert!(!front_touched(&places, &far), "another copy's bytes did not change");
++    }
++
+     /// High residency priority for what the card writes in its own memory;
+     /// normal (none given) for what it only reads and for the PC's memory.
+     #[test]
+diff --git a/crates/victory-gpu/src/inplace.rs b/crates/victory-gpu/src/inplace.rs
+index 4bb00c4b..d39fcda4 100644
+--- a/crates/victory-gpu/src/inplace.rs
++++ b/crates/victory-gpu/src/inplace.rs
+@@ -385,30 +385,71 @@ pub(crate) fn views_gone(at: usize, len: usize) {
+     }
+ }
+ 
+-/// The 64 KiB pages of `[start, end)` that the title shows at other
+-/// addresses too, in address order, each with those; not the ones it shows
+-/// in very many views (`crate::watch::MANY_VIEWS`).
+-pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
++/// Every 64 KiB page of `[start, end)` the views know, in address order,
++/// with the addresses it is shown at; `visit` returns false to stop early
++/// (the caller has more than it can take).
++fn each_shown_page(start: usize, end: usize, mut visit: impl FnMut(usize, &[usize]) -> bool) -> bool {
+     let v = views();
+-    let mut out = Vec::new();
+     if start >= end || v.pages_twice == 0 {
+-        return out;
++        return true;
+     }
+-    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
++    // The latest view that starts at or before `start` and still covers it.
++    // The last one may end before `start` (a short view inside a long one),
++    // and then the long one, which the range would start after, is the one
++    // that shows the pages.
++    let first = v
++        .views
++        .range(..=start)
++        .rev()
++        .find(|(base, view)| *base + view.0 > start)
++        .map(|(base, _)| *base);
+     for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+         let from = start.max(base) & !(K64 - 1);
+         for page in (from..end.min(base + bytes)).step_by(K64) {
+             let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                 continue;
+             };
+-            if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
+-                out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
++            if !visit(page, shown) {
++                return false;
+             }
+         }
+     }
++    true
++}
++
++/// The 64 KiB pages of `[start, end)` that the title shows at other
++/// addresses too, in address order, each with those; not the ones it shows
++/// in very many views (`crate::watch::MANY_VIEWS`).
++pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
++    let mut out = Vec::new();
++    each_shown_page(start, end, |page, shown| {
++        if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
++            out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
++        }
++        true
++    });
+     out
+ }
+ 
++/// The address of every 64 KiB page at another address that shows the same
++/// physical page as `[start, end)`, up to `most`; `None` if there are more
++/// than `most`, or if any page is shown in more than
++/// [`crate::watch::MANY_VIEWS`] views (then a caller that must be exact has to
++/// take the whole range).
++pub(crate) fn shown_anywhere_else(start: usize, end: usize, most: usize) -> Option<Vec<usize>> {
++    let mut out = Vec::new();
++    let exact = each_shown_page(start, end, |page, shown| {
++        if shown.len() > crate::watch::MANY_VIEWS || out.len() + shown.len() > most {
++            return false;
++        }
++        if shown.len() >= 2 {
++            out.extend(shown.iter().copied().filter(|&at| at != page));
++        }
++        true
++    });
++    exact.then_some(out)
++}
++
+ /// The address of the 64 KiB page shown at `page` in every title view that
+ /// shows it, `page`'s own address included; empty if `page` is not a view.
+ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
+@@ -1344,6 +1385,54 @@ pub(crate) mod tests {
+         assert_eq!(shown(0, 8 * K64), None);
+     }
+ 
++    /// A page shown at another address is reported, and a caller that can
++    /// take only a few places is told `None` rather than a short list.
++    #[test]
++    fn a_write_reports_every_other_place_its_pages_are_shown_or_none() {
++        let a = 0x7_6000_0000usize;
++        let b = 0x7_7000_0000usize;
++        title_memory_view(a, 2 * K64, 88, 0);
++        title_memory_view(b, 2 * K64, 88, 0);
++        assert_eq!(shown_anywhere_else(a, a + K64, 8), Some(vec![b]));
++        assert_eq!(shown_anywhere_else(a, a + K64, 1), None, "one other place is all the caller allows");
++        views_gone(a, 2 * K64);
++        views_gone(b, 2 * K64);
++    }
++
++    /// A short view inside a long one, starting after the long one's base and
++    /// ending before the write, must not hide the long view that covers it.
++    #[test]
++    fn a_short_view_before_the_write_does_not_hide_the_long_one_over_it() {
++        let a = 0x7_8000_0000usize;
++        let b = 0x7_9000_0000usize;
++        title_memory_view(a, 5 * K64, 88, 0);
++        title_memory_view(a + 2 * K64, K64, 99, 0);
++        title_memory_view(b, 5 * K64, 88, 0);
++        assert_eq!(
++            shown_anywhere_else(a + 3 * K64, a + 4 * K64, 8),
++            Some(vec![b + 3 * K64]),
++            "the long view that covers the write is found past the short one"
++        );
++        views_gone(a, 5 * K64);
++        views_gone(a + 2 * K64, K64);
++        views_gone(b, 5 * K64);
++    }
++
++    /// A page the title shows in more views than the walk keeps is not
++    /// guessed at: an exact caller is told `None` and forgets every copy.
++    #[test]
++    fn a_page_in_too_many_views_is_not_guessed_at() {
++        let at = 0x7_a000_0000usize;
++        let n = crate::watch::MANY_VIEWS + 1;
++        for k in 0..n {
++            title_memory_view(at + k * K64, K64, 77, 0);
++        }
++        assert_eq!(shown_anywhere_else(at, at + K64, 1 << 20), None);
++        for k in 0..n {
++            views_gone(at + k * K64, K64);
++        }
++    }
++
+     #[test]
+     fn views_say_what_one_placed_buffer_could_show() {
+         let mut views = BTreeMap::new();
+-- 
+2.56.0.windows.2
+
