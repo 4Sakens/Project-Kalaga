@@ -2024,7 +2024,7 @@ texture cap, the 3,072 MB kept for render targets and the 512 MB cap on card
 buffer copies were each written against the boot budget, and the residency line
 put the card 1,335 MB over its 6,432 MB budget at the boat.
 
-### rdna 0147: the three numbers follow the live budget
+### rdna 0148: the three numbers follow the live budget
 
 `crates/victory-gpu/src/vram.rs` re-reads `DXGI_QUERY_VIDEO_MEMORY_INFO`'s
 local budget while the title plays - at most once a second, on the first
@@ -2112,7 +2112,7 @@ in a 59-draw screen, so its booking is owed.
 
 `rx7600-rdna-quality` no longer sets `VICTORY_TEXTURE_BUDGET_MB` (it was
 4,608): the runtime's 8 GB tier sizes the three numbers from the live budget
-for it (rdna 0147). The change rests on the same frames - the picture holds -
+for it (rdna 0148). The change rests on the same frames - the picture holds -
 and on the memory the two arms' own residency lines report, 453-863 MB less
 over the budget with the card 60-77 % busy instead of 90 %; the fps is what a
 quiet booking should confirm. The other presets that carry the cap (balanced,

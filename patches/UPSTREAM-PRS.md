@@ -1810,7 +1810,7 @@ worse direction, p99 within +/-12 ms, fps within 0.1. So the switches stay out
 of `rx7600-rdna-quality`; the patch is the instrument and the pooling that
 ran, for whoever wants them where the recording threads are the limit.
 
-## The 8 GB card's memory in play: RAZDA4A-XEN #1 (rdna 0147, 2026-11-30)
+## The 8 GB card's memory in play: RAZDA4A-XEN #1 (rdna 0148, 2026-11-30)
 
 crossducking/RAZDA4A-XEN #1 by nathanbzrr, "fit 8GB safe profile to live VRAM
 budget" (merged 2026-11-28), measured on an RX 7600 8 GB that the DXGI local
@@ -1823,7 +1823,7 @@ numbers - 65 %, 2,048 MB, 768 MB - reached 12.7 fps native, a 6,169 MB peak
 under a 5,934-5,981 MB live budget, 0 out-of-memory, 0 emergency reclaim and 0
 device removals; the old 1,536/1,536 overrides gave 6.8 fps.
 
-Ported by hand as rdna 0147 (`crates/victory-gpu/src/vram.rs`). This tree has
+Ported by hand as rdna 0148 (`crates/victory-gpu/src/vram.rs`). This tree has
 no `compute_vram_policy`, so the policy has its own module and the three
 consumers ask it (`resource::room`'s share, `resource::targets_room_kept`,
 `shadow::card_limits`). One thing #1 does not do is taken as well: the numbers
