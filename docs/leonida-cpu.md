@@ -174,7 +174,11 @@ an escape hatch (`VICTORY_CARD_BUFFERS_MB=512`), not a hard-coded 768.
   binary was still the 2026-11-29 build; it was rebuilt from 4c770909 at 11:35
   (`target\x86_64-pc-windows-gnu\release\victory.exe`, 59,397,369 bytes), and both
   live-policy log strings are in it, so the play shortcut launches the policy build too and
-  not just the benchmark binary. The A/B binary was this commit's build in the worktree; the play binary is
+  not just the benchmark binary. A 50 s release run on the playcheck save copy
+  (2026-12-01 11:48, `logs/victory-20261201-114815.log`) logged `card_buffers_max_mb=768`
+  at `live_budget_mb=7365` and the fixed 4,608 MB texture cap; it timed out at 50 s
+  as intended, with no device removal, so the shortcut's profile runs the policy,
+  not just the diag. The A/B binary was this commit's build in the worktree; the play binary is
   the same source. The shipped diag binary was then launched on 2026-12-01 08:38-08:42
   (`logs/h2h-playcheck.log`, 254 s): it ran to the boat (4,239 draws a frame at the end), no device
   removal, with the policy line's 768 MB clamp at the 6,363 MB live budget and 762 MB of title
