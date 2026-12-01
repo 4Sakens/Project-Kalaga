@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import filecmp
 import shutil
 import subprocess
 import threading
@@ -64,7 +65,11 @@ def stage_dependencies(assessment: Assessment, cfg: Config) -> list[Path]:
         if not candidate.is_file():
             continue
         destination = assessment.executable.parent / name
-        if destination.is_file() and destination.stat().st_size == candidate.stat().st_size:
+        if (
+            destination.is_file()
+            and destination.stat().st_size == candidate.stat().st_size
+            and filecmp.cmp(candidate, destination, shallow=False)
+        ):
             continue
         shutil.copy2(candidate, destination)
         staged.append(destination)

@@ -234,12 +234,12 @@ def cmd_build(args) -> int:
     # One place decides a runtime's build line (kalaga/plan.py), so this and
     # `kalaga plan` cannot drift apart.
     argv = plan.build_argv(env, package, cfg.runtime.target, cfg.runtime.toolchain, profile)
-    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
     log_path = cfg.logs_dir / f"build-{runtime}.log"
     print(f"$ {' '.join(argv)}  (cwd {source})")
     print(f"log: {log_path}")
     if args.dry_run:
         return EXIT_OK
+    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
     build_env = dict(os.environ)
     if cfg.runtime.target_cpu:
         flags = build_env.get("RUSTFLAGS", "")

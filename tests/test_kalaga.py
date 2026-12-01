@@ -552,6 +552,20 @@ class LaunchTests(TempCase):
         self.assertTrue((assessment.executable.parent / "dxcompiler.dll").is_file())
         self.assertEqual(launch.stage_dependencies(assessment, cfg), [])
 
+    def test_stage_dependencies_replaces_a_same_size_wrong_dxc(self) -> None:
+        cfg, scan, assessment = self._setup()
+        dxc = self.root / "dxc"
+        dxc.mkdir()
+        (dxc / "dxcompiler.dll").write_bytes(b"x" * 16)
+        (dxc / "dxil.dll").write_bytes(b"y" * 8)
+        cfg.runtime.dxc_dir = str(dxc)
+        launch.stage_dependencies(assessment, cfg)
+        destination = assessment.executable.parent / "dxcompiler.dll"
+        destination.write_bytes(b"z" * 16)
+        staged = launch.stage_dependencies(assessment, cfg)
+        self.assertIn(destination, staged)
+        self.assertEqual(destination.read_bytes(), b"x" * 16)
+
     def test_runs_from_source_checkout_with_explicit_config(self) -> None:
         cfg, scan, assessment = self._setup()
         runtime_toml = Path(cfg.runtime.victory_dir) / "victory.toml"
@@ -710,16 +724,12 @@ class CliTests(TempCase):
     def test_launch_dry_run_stages_nothing(self) -> None:
         from unittest import mock
         path, scan, cfg, assessment = self._dry_run_setup()
-        launch_plan = launch.compose(assessment, scan, cfg, stage=False, create_logs=False)
         with mock.patch.object(cli.doctor, "detect", return_value=make_environment()), \
                 mock.patch.object(cli.plan, "assess", return_value=assessment), \
-                mock.patch.object(cli.launch, "compose", return_value=launch_plan) as compose, \
                 mock.patch.object(cli.launch, "stage_dependencies") as staged:
             code, out = self._run(["launch", "--config", str(path), "--dry-run"])
         self.assertEqual(code, cli.EXIT_OK, out)
         staged.assert_not_called()
-        self.assertFalse(compose.call_args.kwargs["stage"])
-        self.assertFalse(compose.call_args.kwargs["create_logs"])
         self.assertFalse((self.root / "logs").exists())
 
     def test_prepare_dry_run_stages_nothing(self) -> None:
@@ -733,6 +743,14 @@ class CliTests(TempCase):
             )
         self.assertEqual(code, cli.EXIT_OK, out)
         staged.assert_not_called()
+        self.assertFalse((self.root / "logs").exists())
+
+    def test_build_dry_run_stages_nothing(self) -> None:
+        from unittest import mock
+        path, _scan, _cfg, _assessment = self._dry_run_setup()
+        with mock.patch.object(cli.doctor, "detect", return_value=make_environment()):
+            code, out = self._run(["build", "--config", str(path), "--dry-run"])
+        self.assertEqual(code, cli.EXIT_OK, out)
         self.assertFalse((self.root / "logs").exists())
 
 
