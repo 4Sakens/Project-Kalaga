@@ -177,7 +177,7 @@ an escape hatch (`VICTORY_CARD_BUFFERS_MB=512`), not a hard-coded 768.
   not just the benchmark binary.
 
   A 50 s release run on the playcheck save copy (2026-12-01 11:48,
-  `logs/victory-20261201-114815.log`) stayed at the account picker and logged
+  `logs/victory-20261201-114815.log`, via `logs/rdna-config.releasecheck.toml`) stayed at the account picker and logged
   `card_buffers_max_mb=768` at `live_budget_mb=7365` and the fixed 4,608 MB texture
   cap; it timed out at 50 s as intended, with no device removal. The release
   initializes the policy, not just the diag; the in-world proof is the diag's
