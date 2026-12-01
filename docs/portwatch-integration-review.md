@@ -183,7 +183,7 @@ The *method* was integrated as a new Kalaga command,
 No Rust source was copied.  The module's docstring and this document credit
 the upstream project.
 
-| XBOX-Inspector | `kalaga/buildinfo.py` |
+| XBOX-Inspector | `kalaga/buildinfo/` |
 |---|---|
 | Recursive inventory; symlinks/reparse points never followed, recorded as skipped | `inventory()` + `_is_link()`; `SKIPPED_LINK` entries |
 | Prefix classification (RPF9, RDS5/ETPF, PE, XVD, regf, mrm_pri2, PNG, XML, Bink, empty) | `classify_prefix()` and `quick_pe_kind()`; same observable prefixes |
@@ -266,7 +266,7 @@ several cases, already measured on this PC.
 
 - **Kalaga tooling:** GPL-2.0-or-later.
 - **XBOX-Inspector:** MIT.  Its method was reimplemented independently in
-  Python; the attribution is in `kalaga/buildinfo.py`'s docstring and in this
+  Python; the attribution is in `kalaga/buildinfo/__init__.py`'s docstring and in this
   file.  MIT permits more than that, but no Rust code was copied, so there is
   nothing new to relicense.
 - **`victory-low-end` and `DexNom/VIctory`:** GPL-3.0(-or-later).  No code was
@@ -340,7 +340,7 @@ unchanged.  To remove the port entirely, revert patch 0152 (or drop
 `SPARE_CLAMP`, `clamp_*` and the reset branches); no preset or config refers to
 it.
 
-To revert the integration, delete `kalaga/buildinfo.py` and
+To revert the integration, delete `kalaga/buildinfo/` and
 `tests/test_buildinfo.py`, drop the `buildinfo` import, `cmd_inspect` and the
 `inspect` subparser from `kalaga/cli.py`, and remove the README/doc entries.
 Nothing else imports it, and no runtime or preset refers to it.
