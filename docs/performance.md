@@ -2110,15 +2110,16 @@ in a 59-draw screen, so its booking is owed.
 
 ### The preset
 
-`rx7600-rdna-quality` no longer sets `VICTORY_TEXTURE_BUDGET_MB` (it was
-4,608): the runtime's 8 GB tier sizes the three numbers from the live budget
-for it (rdna 0148). The change rests on the same frames - the picture holds -
-and on the memory the two arms' own residency lines report, 453-863 MB less
-over the budget with the card 60-77 % busy instead of 90 %; the fps is what a
-quiet booking should confirm. The other presets that carry the cap (balanced,
-xlite, framegen, belobug) are unchanged: their arms were not measured, and
-`balanced` in particular could not be, because at 18 fps the tape's recorded
-presses land inside the measured window and the title sits in a 59-draw
-screen.
+`rx7600-rdna-quality` keeps `VICTORY_TEXTURE_BUDGET_MB` at 4,608 for now. With
+rdna 0148 in the binary the runtime's 8 GB tier sizes the three numbers from
+the live budget instead, and the measured arms say the picture holds and the
+card is 453-863 MB less over its budget at 60-77 % busy instead of 90 % - but
+0148 has never run in game and the play build does not carry it, so dropping
+the cap would hand the numbers to the boot-budget tier, which no run on this PC
+has measured. Drop the cap (and the test's exception) together with 0148 and an
+in-game check. The other presets that carry the cap (balanced, xlite, framegen,
+belobug) are unchanged: their arms were not measured, and `balanced` in
+particular could not be, because at 18 fps the tape's recorded presses land
+inside the measured window and the title sits in a 59-draw screen.
 
 
