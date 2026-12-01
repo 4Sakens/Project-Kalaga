@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -227,16 +228,11 @@ def cmd_build(args) -> int:
         print(f"no Cargo.toml in {source}", file=sys.stderr)
         return EXIT_NOT_READY
 
-    profile = ["--profile", "diag"] if args.diag else ["--release"]
+    profile = "diag" if args.diag else "release"
     package = {"victory": "victory", "leonida": "leonida"}.get(runtime, "xcl")
-    argv = [cargo.path]
-    if cfg.runtime.toolchain:
-        argv.append(f"+{cfg.runtime.toolchain}")
-    argv += ["build", *profile, "-p", package]
-    if args.diag:
-        argv += ["--features", "diagnostics,mimalloc" if package == "leonida" else "diagnostics"]
-    if cfg.runtime.target:
-        argv += ["--target", cfg.runtime.target]
+    # One place decides a runtime's build line (kalaga/plan.py), so this and
+    # `kalaga plan` cannot drift apart.
+    argv = plan.build_argv(env, package, cfg.runtime.target, cfg.runtime.toolchain, profile)
     cfg.logs_dir.mkdir(parents=True, exist_ok=True)
     log_path = cfg.logs_dir / f"build-{runtime}.log"
     print(f"$ {' '.join(argv)}  (cwd {source})")
@@ -258,6 +254,16 @@ def cmd_build(args) -> int:
     if rc != 0:
         print(f"build failed with exit code {rc}; full log at {log_path}", file=sys.stderr)
         return EXIT_RUNTIME_FAILED
+    if runtime == "leonida" and cfg.runtime.target:
+        # mandy's launcher starts target\<profile>\leonida.exe and rebuilds it
+        # when missing; a --target build writes target\<triple>\<profile>\, so
+        # put the binary where that launcher looks.
+        produced = source / "target" / cfg.runtime.target / profile / "leonida.exe"
+        wanted = source / "target" / profile / "leonida.exe"
+        if produced.is_file():
+            wanted.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(produced, wanted)
+            print(f"copied : {produced} -> {wanted} (where its launcher looks)")
     print("build OK")
     return EXIT_OK
 

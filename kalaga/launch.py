@@ -174,6 +174,30 @@ def prepare_note(cfg: Config, exe: Path, preset: str) -> str | None:
             "are used as they are (fixes from patches/ not in the picture yet) and new ones stutter")
 
 
+def _preset_env(env: dict[str, str], prefix: str, preset: presets.Preset | None) -> list[str]:
+    """Apply a preset's switches over an environment, dropping the inherited
+    ones of its prefix (paths kept): a shell that still has, say, the old fork's
+    VICTORY_SKIP_PIPELINES would otherwise leave 43 pipelines out of the picture.
+    Returns the notes for the launch line.
+    """
+
+    if preset is None:
+        return []
+    dropped = sorted(
+        k for k in env
+        if k.upper().startswith(prefix) and k.upper() not in presets.PATH_VARIABLES
+    )
+    for key in dropped:
+        del env[key]
+    notes: list[str] = []
+    if dropped:
+        notes.append("preset: ignored inherited " + ", ".join(dropped)
+                     + " (put them in [launch.extra_env] to keep them)")
+    env.update(presets.environment(preset))
+    notes.append(f"preset {preset.name}: {preset.summary}")
+    return notes
+
+
 def victory_env(cfg: Config, preset: presets.Preset | None) -> tuple[dict[str, str], list[str]]:
     """The environment a victory process gets: inherited, preset, extra_env.
 
@@ -186,19 +210,8 @@ def victory_env(cfg: Config, preset: presets.Preset | None) -> tuple[dict[str, s
     """
 
     env = dict(os.environ)
-    notes: list[str] = []
+    notes = _preset_env(env, "VICTORY_", preset)
     if preset:
-        dropped = sorted(
-            k for k in env
-            if k.upper().startswith("VICTORY_") and k.upper() not in presets.PATH_VARIABLES
-        )
-        for key in dropped:
-            del env[key]
-        if dropped:
-            notes.append("preset: ignored inherited " + ", ".join(dropped)
-                         + " (put them in [launch.extra_env] to keep them)")
-        env.update(presets.environment(preset))
-        notes.append(f"preset {preset.name}: {preset.summary}")
         if preset.checkout in ("rdna", "belobug"):
             env.setdefault("VICTORY_DATA_DIR", shared_saves_dir())
     if cfg.runtime.dxc_dir:
@@ -217,19 +230,7 @@ def leonida_env(cfg: Config, preset: presets.Preset | None) -> tuple[dict[str, s
     """
 
     env = dict(os.environ)
-    notes: list[str] = []
-    if preset:
-        dropped = sorted(
-            k for k in env
-            if k.upper().startswith("LEONIDA_") and k.upper() not in presets.PATH_VARIABLES
-        )
-        for key in dropped:
-            del env[key]
-        if dropped:
-            notes.append("preset: ignored inherited " + ", ".join(dropped)
-                         + " (put them in [launch.extra_env] to keep them)")
-        env.update(presets.environment(preset))
-        notes.append(f"preset {preset.name}: {preset.summary}")
+    notes = _preset_env(env, "LEONIDA_", preset)
     env.update(cfg.launch.extra_env)
     return env, notes
 

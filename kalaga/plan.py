@@ -128,6 +128,10 @@ def _buildable_source(
 # Blockers that concern building only.
 BUILD_ONLY_BLOCKERS = frozenset({"no-cargo", "no-linker"})
 
+# What a diag build carries, per crate. mandy's own build script passes mimalloc
+# beside diagnostics; the VIctory crates do not take it.
+DIAG_FEATURES = {"leonida": "diagnostics,mimalloc"}
+
 
 def _runtime_dir(runtime: str, cfg: Config) -> Path:
     if runtime == "victory":
@@ -159,19 +163,20 @@ def _exe_candidates(source_dir: Path, target: str, profile: str, name: str) -> l
     return candidates
 
 
-def _build_argv(
+def build_argv(
     env: doctor.Environment,
     package: str,
     target: str,
     toolchain: str = "",
     profile: str = "release",
-    features: str = "diagnostics",
+    features: str = "",
 ) -> list[str]:
     argv = [env.tool("cargo").path or "cargo"]
     if toolchain:
         argv.append(f"+{toolchain}")
     if profile == "diag":
-        argv += ["build", "--profile", "diag", "-p", package, "--features", features]
+        argv += ["build", "--profile", "diag", "-p", package,
+                 "--features", features or DIAG_FEATURES.get(package, "diagnostics")]
     else:
         argv += ["build", "--release", "-p", package]
     if target:
@@ -239,7 +244,7 @@ def assess(
                     break
             if result.executable:
                 break
-        result.build_command = _build_argv(
+        result.build_command = build_argv(
             env, "victory", target, cfg.runtime.toolchain, cfg.runtime.profile
         )
         if not env.dxcompiler:
@@ -252,20 +257,26 @@ def assess(
                 )
             )
     elif runtime == "leonida":
-        crate = source
+        # mandy's launcher starts target\<profile>\leonida.exe; a --target build
+        # writes target\<triple>\<profile>\, so look where the launcher looks first.
         for profile in profiles:
-            for candidate in _exe_candidates(crate, target, profile, "leonida.exe"):
+            for candidate in reversed(_exe_candidates(source, target, profile, "leonida.exe")):
                 if candidate.is_file():
                     result.executable = candidate
                     break
             if result.executable:
                 break
+        if result.executable and cfg.runtime.target and result.executable.parent.name != profiles[0]:
+            result.notes.append(
+                f"the binary is the --target build ({result.executable}); its launcher starts "
+                f"target\\{profiles[0]}\\leonida.exe and rebuilds when that is missing, so "
+                "`kalaga build --runtime leonida` copies it there"
+            )
         # The diag profile is the one the launcher starts and the one with the
         # scripted keys and the runtime's own captures; mimalloc is what that
         # project's own build script passes beside it.
-        result.build_command = _build_argv(
-            env, "leonida", target, cfg.runtime.toolchain, cfg.runtime.profile,
-            features="diagnostics,mimalloc",
+        result.build_command = build_argv(
+            env, "leonida", target, cfg.runtime.toolchain, cfg.runtime.profile
         )
         if not leonida_launcher(result.source_dir).is_file():
             result.blockers.append(
@@ -294,7 +305,7 @@ def assess(
             if candidate.is_file():
                 result.executable = candidate
                 break
-        result.build_command = _build_argv(
+        result.build_command = build_argv(
         env, "xcl", target, cfg.runtime.toolchain, cfg.runtime.profile
     )
         if not env.dxcompiler:

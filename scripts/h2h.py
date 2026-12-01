@@ -160,6 +160,9 @@ def window(parsed: dict, after: float = 60.0, length: float = 240.0) -> dict:
         vram = [v for v in parsed["vram"] if v["t"] is not None and v["t"] <= end][-4:]
     draws = [r["draws"] for r in inside]
     preparing = [r["preparing"] for r in inside]
+    # The submit thread's wait for the card: the line's "<ms> on the GPU".
+    # 0 means the card had already finished when the frame was handed over.
+    gpu = [r["gpu"] for r in inside if r.get("gpu") is not None]
     return {
         "reached_world": True,
         "window_s": length,
@@ -172,6 +175,7 @@ def window(parsed: dict, after: float = 60.0, length: float = 240.0) -> dict:
         "ms_spread": round(max(ms) - min(ms), 2),
         "draws_median": int(median(draws)),
         "preparing_median": round(median(preparing), 2),
+        "gpu_median": round(median(gpu), 2) if gpu else None,
         "busy_median": int(median(busy)) if busy else None,
         "busy_samples": len(busy),
         "vram_budget_mb": vram[-1]["budget"] if vram else None,
