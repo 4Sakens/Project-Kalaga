@@ -1862,6 +1862,12 @@ with their `module+0xoffset`, and the row of that table it lands on; `--json`
 gives the same numbers to a script. It was checked on the untraced logs above
 (which it refuses: "no trace lines") and on synthetic traces of each row.
 
+Neither upstream port special-cases the title's first frames (checked
+2026-12-01: SlaktarnVI's `framegen.rs` and ProjectLeonida/mandy's
+`leonida-gpu` have no startup hold or early-present path), so if the log says
+the title stopped presenting by itself, the fix is in the title's startup
+budget, not in what is ported.
+
 Until that log is read, no behaviour has changed: the tracer is off unless
 asked for, and every run that does not ask for it is the code 0144 shipped.
 
