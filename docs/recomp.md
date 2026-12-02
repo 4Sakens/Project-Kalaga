@@ -223,9 +223,9 @@ ignored without them). There the loader turned out to be reading
 `recomp_dll_get_header` and `recomp_dll_get_table` — functions returning
 pointers — as if their code were the structs, so the ABI check refused the DLL
 and the table was never reachable; and the trampoline's rel32 to the bridge
-could never reach `victory.exe`. Both are fixed, and the test now ends with
-`50 of 50 recompiled functions active (0 refused)` after checking every entry's
-`jmp`, every trampoline's bytes and its pointer to the bridge.
+could never reach `victory.exe`. Both are fixed, and the test now checks every
+entry's `jmp`, every trampoline's bytes and its pointer to the bridge; in the
+game the load line reports `51 of 51 recompiled functions active (0 refused)`.
 
 ### Equivalence: the differential harness
 
@@ -267,25 +267,24 @@ branch target is inside the patch.
 
 Of the 32 smallest vector leaves first tested (36-92 bytes; `--top 32` orders
 by size, and a leaf must be 32-4096 bytes), 19 passed and 13 were excluded: 8
-faulted in the title's own code on the generated inputs, and 5 were lifter
-defects. Re-run on the **top 64** with 8 random trials each (2026-12-02), the
-same population gives **50 pass, 13 skips, 1 MXCSR-only difference**: the 13
+faulted in the title's own code on the generated inputs, 2 were the harness's
+stack window and pointer alignment, and 5 were lifter defects. Re-run on the
+**top 64** with 8 random trials each (2026-12-02), the same population gives
+**51 pass and 13 skips**: the 13
 skips are access violations in the title's own code on the generated inputs
 (invalid arguments, not the recompiled code; `+0x562e560`, `+0x3a6f2b0`,
 `+0x4268830`, `+0x9b4370`, `+0x9bba70`, `+0xe2df0`, `+0xc629e0`, `+0x4e23de0`,
-`+0x13750e0`, `+0x374ebe0`, `+0xc80000`, `+0x428ba90`, `+0x4f10930`),
-`+0xbe5660` matches in every register and every changed byte of memory and
-differs only in the sticky MXCSR invalid flag, and there are no timeouts and no
-harness errors. The seven functions the first report called lifter defects:
+`+0x13750e0`, `+0x374ebe0`, `+0xc80000`, `+0x428ba90`, `+0x4f10930`), and
+there are no timeouts and no harness errors. The seven functions the first report called lifter defects:
 
 | RVA | cause | fix |
 |---|---|---|
-| `+0x3ef2b00`, `+0x4dcdfc0` | not the lifter: the harness put the entry 768 KiB up its 1 MiB stack window, so their indexed reads left the allocation and the *native* code faulted; it also passed 16-byte-aligned pointers to a function whose first instruction is a 32-byte aligned load | harness: entry 256 KiB up the window, 32-byte-aligned arguments |
+| `+0x3ef2b00`, `+0x4dcdfc0` | not the lifter: the harness put the entry 768 KiB up its 1 MiB stack window, so their indexed reads left the allocation and the *native* code faulted; it also passed 16-byte-aligned pointers to a function with a 32-byte aligned load early in its body | harness: entry 256 KiB up the window, 32-byte-aligned arguments |
 | `+0x257ff90` | `vpaddq ymm,ymm,m256` loaded only 128 bits of its operand | VEX.256 memory operands load 256 bits |
 | `+0x55d5ac0`, `+0x44820b0`, `+0x4482120` | `vcmpless` (scalar) lifted as a packed compare, changing lanes 1-3 | scalar compares stay scalar |
 | `+0x226f500` | `vpcmpgtq` folded into the FMA arm, so a fused multiply-add emitted a compare | the FMA and integer-compare arms are separate |
 
-Fixing them exposed four more general defects, each with a regression test in
+Fixing them exposed five more general defects, each with a regression test in
 `src/emit.rs`: `vzeroupper` zero-extended the upper half through a cast whose
 upper half GCC may treat as undefined; the VEX.128 merge forms
 (`vmovlhps`/`vmovhlps`, `vmovlps`/`vmovhps`, `vrcpss`/`vsqrtss`) took the
@@ -294,13 +293,16 @@ untouched lanes from the wrong source and left the upper half undefined;
 took the wrong side; and a scalar FMA's upper lanes are the destination's on
 the title's CPU (AMD Zen; Xbox Scarlett is Zen 2), while GCC may encode the
 intrinsic as any of 132/213/231 and take them from whichever register it
-renamed. Two harness defects were hiding results as well: it read its own
+renamed; and the compare flag model's C comparison let GCC choose the
+signaling `vcomiss`, which raises invalid on a quiet NaN where the title's
+`vucomiss` does not (`+0xbe5660` differed by exactly that sticky bit). Two
+harness defects were hiding results as well: it read its own
 stale MXCSR instead of the run's, and it zeroed the return-address slot the
 recompiled call sees while the native call sees its own.
 
-The shipping DLL is the **50 passing leaves** (4,231 bytes of the image's
+The shipping DLL is the **51 passing leaves** (4,336 bytes of the image's
 code); in the game the loader reports
-`recomp native: 50 of 50 recompiled functions active (0 refused)`.
+`recomp native: 51 of 51 recompiled functions active (0 refused)`.
 
 ### The whole leaf population, measured (2026-12-02)
 
@@ -374,10 +376,10 @@ The counter file is rewritten every five seconds, so a run that ends itself
 still leaves the measurement behind. The load line names every active entry:
 
 ```
-recomp native: 50 of 50 recompiled functions active (0 refused): 0x7981d0, ...
+recomp native: 51 of 51 recompiled functions active (0 refused): 0x7981d0, ...
 ```
 
-The 50 functions are small (36-105 bytes). Whether the boat's frame calls any
+The 51 functions are small (36-105 bytes). Whether the boat's frame calls any
 of them is what the run's counter file answers; the measured A/B is the check
 that turning them on costs nothing and changes nothing, and **M1 makes no
 speed claim**.
