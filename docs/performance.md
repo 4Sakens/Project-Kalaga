@@ -2341,7 +2341,9 @@ cannot move the scene — the user's `logs/pc-data` is never touched). 615 s a r
 
 The number is the FACTS' own: the median of the **last 25 frame lines with 1000+ draws**
 (`logs/regress-read.py`). It is the same instrument, not a new one: on the samebuild's four
-logs it returns exactly that chat's 6.4, 4.4, 7.7 and 4.3.
+logs it returns exactly that chat's 6.4, 4.4, 7.7 and 4.3. The `h2h window` column is
+`h2h.py`'s world+60..300 s median, kept for the record: it moves with the last-25 number
+in every arm and is not mixed with it.
 
 | arm | switches | fps (last-25) | window | ms | draws | preparing | h2h window |
 |---|---|---|---|---|---|---|---|
@@ -2369,11 +2371,15 @@ the regression is real and it is **1.79x** on this save, one booking, alternatin
   each (hl0 4.90, sj0 4.80, `logs/measure-bisect.log`) came from a booking with **no base
   arm**; today's base is 4.2-4.3, so those were the same 10 % drift, read as a gain.
 - 0137 (target inventory) is logging every twelfth memory line, 0139 is **test-only** (the
-  fork's watch already had the behaviour; the patch adds the regression test), 0140 (frame
-  time per report) and 0145 (the glyph movie) are startup/report costs, 0141 is `0` in the
-  preset, and 0132/0135/0143/0144/0146/0147 are off by default and measured off
+  fork's watch already had the behaviour; the patch adds the regression test), 0140 (a
+  window counted in frames, the input tape, the per-report time) and 0145 (the glyph movie)
+  are the bench and startup costs, 0141 is `0` in the preset, and the changes of
+  0132/0135/0144/0146/0147 sit behind a `VICTORY_*` default that is off
   (`docs/performance.md` has each). 0132's "line, not a wall" changes nothing on this PC:
-  the card is 1.3 GB over budget, so a window is refused under either rule.
+  the card is 1.3 GB over budget, so a window is refused under either rule. **0143 is the
+  one that is on**: its merged heap runs (the default of `VICTORY_SYNC_BATCH`) are fewer
+  sync calls, and the tip that carries it prepares in **35-53 ms** against the play's 93.5
+  — a CPU saving, not a cost.
 
 So **no default of 0131-0147 is the regression**, and flipping 0142, 0136 or 0138 would buy
 nothing while costing the picture (black shores), a dropped pipeline, or the helper-lane
