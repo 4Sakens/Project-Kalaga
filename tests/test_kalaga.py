@@ -451,9 +451,12 @@ class LaunchTests(TempCase):
 
     def test_only_the_six_core_preset_sizes_pools(self) -> None:
         from kalaga import presets
-        # rx7600-rdna-quality and its retail sibling too: measured faster on
-        # the 6-core 5600X.
-        sized = lambda name: name.endswith("-6core") or name in ("rx7600-rdna-quality", "rx7600-rdna-retail")
+        # rx7600-rdna-quality and its retail and bestlight siblings too:
+        # measured faster on the 6-core 5600X; bestlight is quality's env
+        # plus the ray-tracing switches.
+        sized = lambda name: name.endswith("-6core") or name in (
+            "rx7600-rdna-quality", "rx7600-rdna-retail", "rx7600-rdna-bestlight"
+        )
         for name, preset in presets.PRESETS.items():
             env = presets.environment(preset)
             self.assertEqual("VICTORY_THIN_THREADS" in env, sized(name), name)
@@ -471,7 +474,9 @@ class LaunchTests(TempCase):
             if preset.checkout in ("rdna", "belobug"):
                 want = "4608" if preset.console == "series-x" else "5120"
                 self.assertEqual(env.get("VICTORY_TEXTURE_BUDGET_MB"), want, name)
-                if name in ("rx7600-rdna-quality", "rx7600-rdna-retail"):
+                if name in (
+                    "rx7600-rdna-quality", "rx7600-rdna-retail", "rx7600-rdna-bestlight"
+                ):
                     self.assertNotIn("VICTORY_CARD_BUFFERS_MB", env, name)
                 else:
                     self.assertEqual(env.get("VICTORY_CARD_BUFFERS_MB"), "512", name)

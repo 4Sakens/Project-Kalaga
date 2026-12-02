@@ -1911,3 +1911,22 @@ numbers. The HUD/minimap are correct in both (`logs/leonida-4k/frame-3146.png`,
 default 10.9/11.2 is at 2.07 Mpx. The two switches are **still unmeasured in game** (their
 booking was cancelled to protect the settings slot) and stay off by default; no switch frame
 gain is claimed. The unit/WARP tests and the 128-patch series check are what this turn proves.
+
+## 2026-12-02: the title's ray tracing — ReVIctory's preset, and a builder that waits
+
+The title's own traced light runs in this tree behind switches (the AMD
+`IntersectBvhNode` node test as 0017, the structure builder as
+`VICTORY_BVH_BUILDER=1`, title memory by address in `memory.rs`). Two pieces
+were missing to run it in the world on an 8 GB card, and one upstream change
+pays for it:
+
+| patch | source | what | switch |
+|---|---|---|---|
+| 0154 | this chat | the structure builder's stages held until the run has been up `VICTORY_BVH_BUILDER_AFTER` seconds: with the builder on a frame is seconds long, so the opening's scripted keys and first streaming miss their seconds and the run is void before the world | `VICTORY_BVH_BUILDER_AFTER=<s>` |
+| 0155 | ReTerryDavis/ReVIctory (`crates/victory-loader/src/rt_preset.rs`, MIT; Ghidra field map of `game_scarlett_master.exe` 1.0.2.1) | the Series X GI preset at image `+0x6b4d860` rewritten after comparing all 256 stock bytes: ScreenProbe rays per tile, the GI budget, the RT buffers' resolution, the trace distance. Their field map is kept as the module's documentation | `VICTORY_RT_PRESET=balanced\|performance` |
+
+`docs/ray-tracing.md` has what the pair measures on the RX 7600 (fps, the
+card's memory, the picture) and the rest of ReVIctory's RT work ranked by what
+it would do here — the unified BVH arena pool, the cold-arena `GetWriteWatch`
+skip, the GPU fault sink and the v11 DXIL traversal were read and are not
+ported, each for a stated reason.

@@ -523,6 +523,31 @@ PRESETS: dict[str, Preset] = {
 }
 
 
+# The title's own ray tracing, on: the opt-in "best lighting" preset. The
+# structure builder's stages run (`VICTORY_BVH_BUILDER`) and the console's
+# node test goes through AMD's hardware `IntersectBvhNode` on RDNA 2+ cards
+# (`VICTORY_HW_BVH`), so the irradiance cache, the lamp shadows and the
+# screen probes trace against the title's own structures instead of every
+# ray missing. The builder waits for the world (`VICTORY_BVH_BUILDER_AFTER`):
+# a frame with it on is seconds long, and the opening streams at that speed.
+# It is the quality preset with those switches and nothing else:
+# docs/ray-tracing.md says what it measures on this card and what the picture
+# looks like.
+_BEST_LIGHT = {
+    "VICTORY_BVH_BUILDER": "1",
+    "VICTORY_HW_BVH": "1",
+    "VICTORY_BVH_BUILDER_AFTER": "200",
+}
+
+PRESETS["rx7600-rdna-bestlight"] = Preset(
+    name="rx7600-rdna-bestlight",
+    summary="rx7600-rdna-quality with the title's own ray-traced light and shadows on (opt-in: the card pays for it)",
+    checkout="rdna",
+    console="series-x",
+    env={**PRESETS["rx7600-rdna-quality"].env, **_BEST_LIGHT},
+)
+
+
 # Inherited variables a preset keeps: where files are, not how to run.
 PATH_VARIABLES = frozenset({
     "VICTORY_CONFIG",

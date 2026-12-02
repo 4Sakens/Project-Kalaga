@@ -1,0 +1,70 @@
+From 8948ae2c9396f56ee5b1e79feb9065e0a271532a Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Tue, 1 Dec 2026 21:13:14 -0500
+Subject: [PATCH 154/155] RT: the structure builder waits for the world
+
+A frame with the builder on is seconds long, and the title streams its
+opening at that speed: the picker's scripted keys and the first load miss
+their seconds and the run is void before the world. VICTORY_BVH_BUILDER_AFTER
+holds the builder's stages until the run has been up that many seconds, then
+lets them go once with a line saying so. VICTORY_BVH_BUILDER still asks for
+the builder; the delay only says when (docs/ray-tracing.md).
+---
+ crates/victory-gpu/src/pipeline.rs | 34 ++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index d9b509e1..c7746530 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -333,6 +333,26 @@ pub(crate) fn builder_rests(why: &'static str) {
+     }
+ }
+ 
++/// `VICTORY_BVH_BUILDER_AFTER=<seconds>`: the builder's stages wait until
++/// the run has been up that long (`VICTORY_BVH_BUILDER=1` still asks for
++/// them). A frame with the builder on is seconds long, and the title streams
++/// its opening at that speed too, so the picker's scripted keys and the first
++/// load miss their seconds and the run is void before the world. With the
++/// delay the title loads at its own speed and the structures are built, and
++/// traced, only in the world. Unset or 0: no delay.
++#[cfg(windows)]
++fn builder_after() -> Option<u64> {
++    static AFTER: OnceLock<Option<u64>> = OnceLock::new();
++    *AFTER.get_or_init(|| {
++        std::env::var("VICTORY_BVH_BUILDER_AFTER")
++            .ok()?
++            .trim()
++            .parse::<u64>()
++            .ok()
++            .filter(|s| *s > 0)
++    })
++}
++
+ /// At a dispatch of a builder pipeline: whether the builder runs (see
+ /// [`Builder`]).
+ #[cfg(windows)]
+@@ -341,6 +361,20 @@ pub(crate) fn builder_runs() -> bool {
+     if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+         return false;
+     }
++    if let Some(after) = builder_after() {
++        let up = crate::host::now_ms() / 1000;
++        if up < after {
++            return false;
++        }
++        static SAID: std::sync::Once = std::sync::Once::new();
++        SAID.call_once(|| {
++            tracing::info!(
++                after,
++                up,
++                "the structure builder's delay is over: its stages run from here on (VICTORY_BVH_BUILDER_AFTER)"
++            );
++        });
++    }
+     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+     if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
+         return false;
+-- 
+2.56.0.windows.2
+
