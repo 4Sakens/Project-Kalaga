@@ -2622,7 +2622,7 @@ compute pass is refused again, as the play build refuses it. **The arm is the h1
 #### Stage 12, the tip with 0163 against the play (2026-12-02)
 
 The whole series with the fix, not the prefix: `D:/VIctory-RDNA-amtest` is the tip
-(`0e62d4fb` — 0160 plus 0161/0162) with 0163 on top, built in the booking. One booking
+(`0e62d4fb` — 0160 plus 0161/0162) with 0163 on top, built just before the booking (`logs/build-regress-tipfix.log`, 4m 38s). One booking
 (`logs/measure-regress12.log`, same preset and save per launch):
 
 | arm | fps (h2h median) | ms | draws | preparing | card busy |
