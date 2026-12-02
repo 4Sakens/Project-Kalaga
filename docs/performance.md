@@ -1121,9 +1121,14 @@ land after those runs, not in this pass).
 What is settled without the game:
 
 - the patch compiles (`cargo check -p victory-gpu --features diagnostics`, diag
-  build of `victory.exe`), and the suite is 535 passed, 1 failed -- the failure
-  is `timeline::report::tests::real_waits_are_recorded_with_who_ended_them`,
-  which fails on the bare base too (patch 0113) -- with 39 ignored;
+  build of `victory.exe`), and the suite is 535 passed, 2 failed in one run, 537 passed, 0 failed in
+  another on the same commit `f87fd7aa` (`logs/test-audit7.log`) -- it is
+  flaky, not red -- the failures are
+  `timeline::report::tests::real_waits_are_recorded_with_who_ended_them` and
+  `watch::tests::a_block_just_written_rests`, both from journals that are one
+  per process; the first failed on the bare base too (patch 0113) because it
+  asked for a symbol name DbgHelp cannot read from a GNU build, and 0161 fixes
+  that -- with 39 ignored;
 - `mod hot_tests` pins the five rules the correctness rests on: the rank by
   bytes read x draws (and that a window filled past the ceiling is never
   picked), the budget line (`window_line` = budget + the cap), promotion once
@@ -1376,6 +1381,18 @@ python scripts/bench.py same --config logs/rdna-config.bench.toml \
 python scripts/bench.py ab --a logs/rdna-config.base.toml \
     --b logs/rdna-config.patch.toml --input logs/bench-input.txt --runs 4
 ```
+
+### When there is no tape
+
+`--input` is optional for `same` and `ab`. Without it no replay runs, and the
+window measures what the save shows once it settles. That is the right choice
+for an A/B whose two arms are the same build with a switch flipped: a tape is
+frame-indexed from the launch it was recorded on, so a tape recorded from a
+different save (or a different spawn point) replays its camera route somewhere
+else, the window then sits under 1,000 draws and the run is void — which is
+what happened to the first recomp A/B on 2026-12-02 (`recomp-m1`: 474
+draws/frame, no measured run). Without a tape the same save gives the same
+resting view for both arms, and the 5.6-8.5 fps spread above still applies.
 
 Rules that keep runs comparable: one diag build per booking (the bench line
 and `VICTORY_KEYS` are diagnostics-only); the same data copy
@@ -1877,13 +1894,20 @@ wake, HUD, subtitles, camera turns) unmeasured: there is nothing to measure.
 affected — the FSR 4K runs above are the same build and preset without it.
 
 Until that run reaches gameplay, this is an experimental, opt-in port, not a
-measured frame generator. 0144 applies clean on 0143; with 0156 on top, the
-whole tracked series (130 patches, 0001 through 0156) applies in order on
-`c0d38c34` with plain `git am --keep-cr`, exit 0 (`logs/series-fgfix.out`,
-checked 2026-12-01). The runtime's unit tests: 536 of 537 pass; the one
-failure is `timeline::report::tests::real_waits_are_recorded_with_who_ended_them`,
-the timeline test the handoff already lists as failing on the bare base —
-nothing on the present path.
+measured frame generator. 0144 applies clean on 0143; with 0156 and 0161 on
+top, the whole tracked series (135 patch files, highest 0161) applies in order
+on `c0d38c34` with plain `git am --keep-cr`; the log carries the exit status,
+`am exit=0` for all 135 (`logs/series-fgfix5.out`, checked 2026-12-01 22:37). The
+runtime's unit tests are flaky, not red: the same commit `f87fd7aa` gives 535 of 537 on one
+run (`logs/test-fgfix6.log`) and **537 passed, 0 failed, 39 ignored** on another
+(`logs/test-audit7.log`); the failures are journals that are one per process —
+the recorder, the guard and the landed blocks — and each passes alone
+(`descriptor::host::tests::views_off_their_elements_get_a_copy_of_their_bytes`,
+`watch::tests::a_block_just_written_rests`, the pair changing run to run). 0161
+fixes the one that also failed even alone on this GNU toolchain: it asked for a
+function name DbgHelp can read only from an MSVC PDB, and now asks for the
+function's own name only where symbols exist (`module+0xoffset` otherwise, as
+`Names::of` says). Nothing here is on the present path.
 
 ## Allocation churn: what a frame creates, and the 25 ms a warm pool takes off it (rdna 0147, 2026-11-30)
 
@@ -2522,7 +2546,7 @@ the whole 3 fps. The small memory lines are no help either — every arm, the pl
 is 1.5-1.8 GB over the card's budget (play 8,135 of 6,407 MB, h1a 7,830 of 6,405), so
 paging is a background all the arms share, not the step.
 
-#### Stage 8, 0135 is innocent and 0136 is 3.5 fps (2026-12-02)
+#### Stage 8, swapping 0135 for 0136 costs 3.5 fps (2026-12-02)
 
 One booking (`logs/measure-regress8.log`, `fail=0`, `contended=0`), the same preset and save
 restored per launch; h1c and h1d built inside the booking.
@@ -2533,11 +2557,12 @@ restored per launch; h1c and h1d built inside the booking.
 | h1d | +0132,0136 | **4.9** | 203.1 | 824 | 3,895 | 32.9 | 97 % |
 | play | 0130+0148 | **10.3** | 96.8 | 367 | 3,831 | 33.6 | 95 % |
 
-0136 is the large step: **3.5 fps**, 85 ms, at the same draws (3,895 against 3,932) and
-with the card busy in both. 0135 adds nothing over 0132 alone (stage 7: h1b 7.7, h1c 8.4, one
-step apart at that booking's window's edge), so stage 7's "0135/0136" step is all 0136. It is
-a level, not a window effect: h1d is 4.9 here and 5.2-5.3 in stage 9. The 1.9 fps between
-h1c and the play is 0132's (stage 7 put 0132 at 11 %) and this booking's own spread.
+The two prefix arms differ by one patch: h1c carries 0135 and runs at 8.4, h1d carries 0136
+instead and runs at 4.9 — **3.5 fps, 85 ms, for 0136**, at the same draws (3,895 against
+3,932) and with the card busy in both. It is a level, not a window effect: h1d is 4.9 here
+and 5.2-5.3 in stage 9. h1c is 1.9 fps under the play, which is 0132's and this booking's
+spread (stage 7 measured 0132 at 11 % in its own booking); 0135 sits in the fast arm, 0136
+in the slow one.
 
 #### Stage 9, 0136's JOIN pass is innocent (2026-12-02)
 
@@ -2566,25 +2591,29 @@ The one line on this machine, 48 bytes from 11-28, names the program 0136 was wr
     0743af219ca9056114e8d5aa6f099523 hung for 180 s
 
 `compute`, shader `39f0e9aeb156a61c`, dispatched **1.1 times a frame**. Play and h1c refuse
-it and count it dropped ("dropped 1.1/frame … refused [compute 39f0…]"); h1d makes it 6 s
-into the run and binds it at frame 1707. Keeping the legacy line refuses it again and the
-frame comes back (stage 11).
+it and count it dropped ("dropped 1.1/frame … refused [compute 39f0…]"); in stage 9's h1d
+the host pipeline is made 1.2 s after the run's first frame and first bound at frame 1707.
+h1d and the fixed arm carry the same translations (0136's cache key: the patch touches
+neither `shader_opt` nor `host_settings`), so the refusal is the only difference between
+their 4.9-5.3 and 8.6.
 
 #### Stage 11, the fix against the play in one booking (2026-12-02)
 
-**0161** keeps a line with no fingerprint in it — 32 hex characters, where a fingerprint is
+**0163** keeps a line with no fingerprint in it — 32 hex characters, where a fingerprint is
 16 — so a line written before 0136 stays, as it did before it; a line written since is still
-tried again under another fingerprint, and deleting the file still retries everything. One
-booking (`logs/measure-regress11.log`, same preset and save per launch):
+tried again under another fingerprint, and deleting the line still retries it. One booking
+(`logs/measure-regress11.log`, same preset and save per launch; the play arm ran with
+`cargo` up, `contended=1`, so its number is held down):
 
 | arm | fps (h2h median) | ms | draws | preparing | card busy |
 |---|---|---|---|---|---|
 | play | **8.8** | 113.9 | 3,854 | 31.6 | 94 % |
-| h1d + 0161 | **8.6** | 116.4 | 3,838 | 33.3 | 95 % |
+| h1d + 0163 | **8.6** | 116.4 | 3,838 | 33.3 | 95 % |
 
 with "dropped 1.0/frame without a host pipeline: refused [compute 39f0e9aeb156a61c]". The
 prefix that measured 4.9-5.3 without it measures the play's frame with it; the title's
-compute pass is refused again, as the play build refuses it.
+compute pass is refused again, as the play build refuses it. **The arm is the h1d prefix
+(0130+0148+0132+0136), not the tip**: the full series with 0163 has not been run.
 
 ### The RT-only skip A/B: not taken, -18.1 %
 
@@ -2611,23 +2640,26 @@ booking's **first launch, labelled "warm-up, not the measure" by its own runner*
 64 % card-queued with 95-107 ms preparing, i.e. still translating shaders. The regression is
 therefore real, and every claim here is an inside-one-booking comparison.
 
-### The cause, the fix, and what is left
+### Not the cause, and what is left
 
 **0136 is the step** (stage 8: 8.4 without it, 4.9 with) — and its JOIN pass is not
 (stage 9: 5.2 with the pass off against 5.2 on; 4.7 for a compute-only JOIN on the base,
 which is the base's own number). What costs is the compute program `0743af…` that `warm`
 gave up on after 180 s: 0136's fingerprint change stops reading the pre-0136 line, the
-program is made 6 s into the run, and its 1.1 dispatches a frame are 85 ms of the 4K frame
-(stage 10). **0161** keeps a line written before fingerprints, and the frame returns to the
-play's (stage 11: play 8.8 fps, the fixed arm 8.6). Nothing else in the range
-needs a default flipped: 0142 off costs the picture (black shores), 0138 on is 0.3 fps
-faster and removes a 35 ms card wait, and the rest — 0132 about a frame, 0137-0140 another
-1.5 — has no switch of its own (stage 5's scaling puts the series' remaining excess in
-per-pixel work). What is left is the title's own
-work: on a cache with no legacy line, a fresh install still makes the program and still
-pays for it — the pass the play build silently skipped, not slow code.
+program is made in the run's first seconds, and its 1.1 dispatches a frame are 85 ms of the
+4K frame (stage 10). **0163** keeps a line written before fingerprints, and the h1d prefix
+returns to the play's frame (stage 11: play 8.8 fps, the fixed arm 8.6).
+Nothing else in the range needs a default flipped: 0142 off costs the picture (black
+shores), 0138 on is 0.3 fps faster and removes a 35 ms card wait, and the rest — 0132 about
+a frame, 0137-0140 another 1.5 — has no switch of its own (stage 5's scaling puts the
+series' remaining excess in per-pixel work). What is left is the title's own work, and it is
+conditional: on a cache with no legacy line a fresh install still makes the program and
+still pays for it — the pass the play build silently skipped, not slow code; and the full
+series with 0163 has not been run, only the prefix.
 
-**The series' numbering moved while this was written:** `patches/rdna` holds **137 patches
-through 0160** (0153-0160 landed from other chats today); **0161** is this section's fix,
-so the next free number is **0162**. `D:/rdna-regress-tip` holds 0001-0152 (129 patches, applies clean, never built);
-`D:/VIctory-RDNA-samebuild2` is through 0151 (128) and is what stages 2, 3 and 5 measured.
+**The series' numbering moved while this was written:** `patches/rdna` holds **140
+patches through 0163** (0153-0160 landed from other chats; 0161 is the frame generation
+chat's timeline patch, 0162 the recomp patch `docs/recomp.md` describes, and 0163 is this
+section's fix), so the next free number is **0164**. `D:/rdna-regress-tip` holds 0001-0152 (129
+patches, applies clean, never built); `D:/VIctory-RDNA-samebuild2` is through 0151 (128)
+and is what stages 2, 3 and 5 measured.
