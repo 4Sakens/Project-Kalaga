@@ -1,8 +1,14 @@
 """The picture reader: which captures count as one white or black stretch."""
 
+import importlib.util
 import unittest
 
-from scripts import h2h_brightness
+# The picture reader needs Pillow, which the standard-library-only toolkit
+# (and CI) does not install: skip the module cleanly where it is missing.
+if importlib.util.find_spec("PIL") is None:
+    raise unittest.SkipTest("Pillow (PIL) is not installed")
+
+from scripts import h2h_brightness  # noqa: E402
 
 
 class RunTests(unittest.TestCase):
