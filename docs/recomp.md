@@ -335,11 +335,15 @@ speed claim**.
   MXCSR and every changed byte of memory — 19 of 19. The milestone's
   "equivalence mode on the same inputs for K frames" *in the game* is
   substituted by that; it is a substitution and is named as one.
-- **Where M2 starts, measured offline.** Only ten title functions reference
-  the title's D3D12 imports — eight slots of `d3d12_xs.dll` and
-  `XboxBvhBuilder.dll` (device creation, virtual-memory configuration, root
-  signature serialization, BVH builds) — and all ten are gated on the indirect
-  call table (`recomp closure --imports d3d`). The renderer's cost is not in
-  those ten wrappers but in the writers whose memory those calls consume,
-  which is what M3's counters are for.
+- **Where M2 starts, measured offline.** The leaf gate is what bounds M1: of
+  the image's 299,257 `.pdata` functions, 5,708 (1.9 %, 2.26 MB, 3,517 with
+  vector code) pass the classifier and **282,321 are refused for calling out**
+  — so M2's population is the rest of the title, not a corner of it
+  (`recomp leaves`, census in `target/leaves-census.json`). Only ten title
+  functions reference the title's D3D12 imports — eight slots of
+  `d3d12_xs.dll` and `XboxBvhBuilder.dll` (device creation, virtual-memory
+  configuration, root signature serialization, BVH builds) — and all ten are
+  gated on the indirect call table (`recomp closure --imports d3d`). The
+  renderer's cost is not in those ten wrappers but in the writers whose memory
+  those calls consume, which is what M3's counters are for.
 - Not started: M2's implementation, M3-M6.
