@@ -1784,8 +1784,9 @@ show:
 - It is a **startup** budget: "everything the game's startup waits on, up to
   its first heartbeat, has about 30 s in total, however slow the PC". A round
   that took more than 2 s restarts the count, so a CPU-saturated boot stretches
-  the wall-clock deadline — run 180538 took 96 s to the abort, the others
-  31-33 s.
+  the deadline — and the two abort logs here run 43.0 s and 36.4 s to the
+  abort, the crash landing 36.0 s and 34.4 s after the last present: the
+  watchdog's 30 rounds, plus the few seconds of slow rounds before them.
 - It races **our** work, not FSR's: a shim that spends the title's startup
   threads' time is enough to fire it.
 
@@ -1839,19 +1840,19 @@ The run is queued in the game slot as `fgfix` (12 min,
 `python scripts/gameslot.py run --name fgfix --minutes 12 -- python -m kalaga
 launch --config logs/rdna-config.fgfix.toml`), on a config copy
 (`logs/rdna-config.fgfix.toml`: worktree `D:\VIctory-RDNA-fgfix`, branch
-`fgfix`, save copy `logs/pc-data-fgfix`, diag build 2026-12-01 21:20) with
+`fgfix`, save copy `logs/pc-data-fgfix`, diag build 2026-12-01 21:45, checked last) with
 `VICTORY_FRAMEGEN_TRACE=1`. The game slot had a holder and two bookings ahead
 of it, so its log is not in this entry; what it will say, and the fix each
 answer points to:
 
-| the trace | what it means | the fix |
-|---|---|---|
-| `proxy call in` (frame 8) and `has not returned` lines, `rip` in `amd_fidelityfx_framegeneration_dx12.dll` | the proxy's `Present` blocks with the GPU idle or waiting | the present protocol: what the proxy is asked for at `Present` (sync interval, the UI/hudless resources, the configure it was never given) |
-| the same, `rip` in `dxgi.dll` | the proxy's own real swap chain is waiting for a buffer | ours: the swap chain description we hand it (buffer count, flags, scaling) |
-| `present begins` but no `Present in` for the same frame | the block is in our path before the proxy | the copy list, the HUD-less copy or `prepare` |
-| `our present path` lines with the thread in `victory-image+0x…` or in a wait below it | the block is in our own present, named by its address | whatever that address is: the copy wait, the capture, the queue |
-| `proxy call out` with a non-zero `hr` | a call returns an error the title treats as fatal | the call's arguments, from the same line |
-| `proxy call out` for one frame and then no line at all — no `present begins`, no stuck call | the title stopped presenting by itself: its own thread is elsewhere | the title's frame loop between presents (its pipeline creation eats the 30 s startup budget); the tracer has nothing to add, and the fix is to give startup less to do |
+| # | the trace | what it means | the fix |
+|---|---|---|---|
+| 1 | `proxy call in` (frame 8) and `has not returned` lines, `rip` in `amd_fidelityfx_framegeneration_dx12.dll` | the proxy's `Present` blocks with the GPU idle or waiting | the present protocol: what the proxy is asked for at `Present` (sync interval, the UI/hudless resources, the configure it was never given) |
+| 2 | the same, `rip` in `dxgi.dll` | the proxy's own real swap chain is waiting for a buffer | ours: the swap chain description we hand it (buffer count, flags, scaling) |
+| 3 | `present begins` but no `Present in` for the same frame — and the log ends there inside 1.5 s | the block is in our path before the proxy | the copy list, the HUD-less copy or `prepare` |
+| 4 | `call = "our present path"` with the thread's `rip` and stack | the block is in our own present, named by its address and stack | whatever that address is: the copy wait, the capture, the queue |
+| 5 | `proxy call out` with a non-zero `hr` | a call returns an error the title treats as fatal | the call's arguments, from the same line |
+| 6 | `proxy call out` for one frame and then no line at all — no `present begins`, no stuck call | the title stopped presenting by itself: its own thread is elsewhere | the title's frame loop between presents (its pipeline creation eats the 30 s startup budget); the tracer has nothing to add, and the fix is to give startup less to do |
 
 One command reads it: `python scripts/framegen_trace.py logs/victory-<run>.log`
 (no argument: the newest log that carries a trace) prints every present with
