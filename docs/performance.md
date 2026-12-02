@@ -1824,7 +1824,7 @@ nothing to a measured run. With it on:
   the presenting thread, reads its instruction pointer and the top of its
   stack, and logs them as `module+0xoffset` once a second (40 lines at most):
   `amd_fidelityfx_framegeneration_dx12.dll+0x…` is a block in AMD's code,
-  `dxgi.dll+0x…` is a wait on the real swap chain, and   `ntdll.dll+0x…` with the
+  `dxgi.dll+0x…` is a wait on the real swap chain, and `ntdll.dll+0x…` with the
   caller above it is a wait our own code put the proxy in. Naming the
   addresses happens after the thread is resumed, so the loader's lock is never
   taken while it is suspended.

@@ -103,7 +103,8 @@ preset:
 > FSR error. Four runs (plain, tearing off, fence-wait pacing, D3D12 debug
 > layer) died at the same offset. `kalaga launch --framegen-trace`
 > (`VICTORY_FRAMEGEN_TRACE=1`) now logs every call into the proxy with its
-> HRESULT and time and reports where a call that does not return is stuck — see
+> HRESULT and time and reports where a call that does not return is stuck, and
+> `scripts/framegen_trace.py` reads that log into the decision table's row — see
 > [docs/performance.md](docs/performance.md) ("Frame generation") for the
 > runs, the instrument and the fix it points to. Nothing off this path is
 > affected.
