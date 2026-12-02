@@ -93,15 +93,20 @@ dispatch is where the depth, motion vectors and camera come from. The
 launcher's preset does both, and its `--framegen` switch turns it on for any
 preset:
 
-> **Status, 2026-11-30: no generated frame yet.** The port builds, its unit
+> **Status, 2026-12-01: no generated frame yet.** The port builds, its unit
 > tests pass, and `VICTORY_FSR_4K` alone runs; with `VICTORY_FRAMEGEN=1` on
 > top the title presents three frames through FSR's proxy swap chain and then
-> aborts 30.7 s later inside its own abort path, before its first upscale.
-> Four runs — the plain config, tearing off, fence-wait pacing and the D3D12
-> debug layer — abort at the same offset, so tearing and pacing are ruled
-> out. Nothing off this path is affected — see
+> dies before its first upscale. The offset it dies at
+> (`victory-image+0x2215c35`) is now identified: it is the title's **startup
+> hang watchdog** (`fivestar/docs/loader.md`), which crashes the process when
+> its main loop has not beaten for 30 rounds — a 30 s startup budget, not an
+> FSR error. Four runs (plain, tearing off, fence-wait pacing, D3D12 debug
+> layer) died at the same offset. `kalaga launch --framegen-trace`
+> (`VICTORY_FRAMEGEN_TRACE=1`) now logs every call into the proxy with its
+> HRESULT and time and reports where a call that does not return is stuck — see
 > [docs/performance.md](docs/performance.md) ("Frame generation") for the
-> runs, the offset and the next step.
+> runs, the instrument and the fix it points to. Nothing off this path is
+> affected.
 
 ```powershell
 python -m kalaga launch --preset rx7600-rdna-framegen-6core

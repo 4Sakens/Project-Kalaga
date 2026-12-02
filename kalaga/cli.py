@@ -281,6 +281,11 @@ def cmd_launch(args) -> int:
         cfg.launch.extra_env["VICTORY_FRAMEGEN"] = "1"
         cfg.launch.extra_env.setdefault("VICTORY_FSR_4K", "quality")
         cfg.launch.console = "series-x"
+    if getattr(args, "framegen_trace", False):
+        # One instrumented run, not a measured one: every call into the proxy
+        # swap chain with its HRESULT and time, and where a call that does not
+        # return is stuck (the thread's instruction pointer and stack).
+        cfg.launch.extra_env["VICTORY_FRAMEGEN_TRACE"] = "1"
     directory = _ensure_game_dir(cfg)
     scan = gamefs.scan(
         directory,
@@ -1226,6 +1231,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--framegen", action="store_true",
                    help="AMD FSR 3.1 frame generation: VICTORY_FRAMEGEN=1 with "
                         "VICTORY_FSR_4K=quality, Series X (stages the FidelityFX SDK)")
+    p.add_argument("--framegen-trace", action="store_true",
+                   help="log every call into the frame generation proxy swap chain and "
+                        "where one that does not return is stuck (VICTORY_FRAMEGEN_TRACE=1)")
     p.add_argument("--slot", metavar="NAME",
                    help="hold the shared game slot while the title runs "
                         "(the queue of scripts/gameslot.py)")

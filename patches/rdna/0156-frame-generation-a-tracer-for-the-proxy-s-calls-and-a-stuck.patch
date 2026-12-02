@@ -1,0 +1,290 @@
+From ee1ed16806efc6d0f9f0eb187de1723a5acf6355 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Tue, 1 Dec 2026 21:22:35 -0500
+Subject: [PATCH] Frame generation: a tracer for the proxy's calls, and where a
+ stuck one is
+
+The port stops after three presents through FidelityFX's proxy swap chain and
+the title then dies at its own startup hang watchdog (victory-image+0x2215c35,
+fivestar/docs/loader.md): 30 watchdog rounds without the main loop's heartbeat.
+So the next question is whether the fourth Present blocks inside AMD's code,
+waits on the real swap chain, or is never made at all.
+
+VICTORY_FRAMEGEN_TRACE=1 (off by default) logs every call into the proxy with
+its HRESULT and the time it took, with the title's frame and the wait since the
+previous present; marks our own present path around it ("present begins",
+"present list sent") so a stall before the proxy is told from one inside it;
+and, when a call has been in flight for 1.5 s, reports the presenting thread's
+instruction pointer and the top of its stack as module+0xoffset once a second.
+The thread is resumed before the addresses are named, so the loader's lock is
+never taken while it is suspended.
+
+Nothing changes when the switch is off: the plain path is 0144's.
+---
+ crates/victory-gpu/src/framegen.rs | 202 ++++++++++++++++++++++++++++-
+ crates/victory-gpu/src/host.rs     |   6 +-
+ 2 files changed, 205 insertions(+), 3 deletions(-)
+
+diff --git a/crates/victory-gpu/src/framegen.rs b/crates/victory-gpu/src/framegen.rs
+index 23ce3940..fed2433e 100644
+--- a/crates/victory-gpu/src/framegen.rs
++++ b/crates/victory-gpu/src/framegen.rs
+@@ -565,6 +565,201 @@ fn note_displayed() {
+     *was = shown;
+ }
+ 
++// --- tracing the proxy's calls (VICTORY_FRAMEGEN_TRACE=1) -------------------
++
++/// `VICTORY_FRAMEGEN_TRACE=1`: every call into the proxy swap chain is
++/// logged with its result and the time it took, and a call that does not
++/// return is reported with the presenting thread's instruction pointer and
++/// the top of its stack. That tells a block *inside* the proxy (the thread
++/// spinning or waiting in AMD's own code) from a wait the proxy put our
++/// code in, and the call's own log says whether it is `Present`,
++/// `GetLastPresentCount` or the configure before them. Off by default: a
++/// line per present is for one instrumented run, not a measured one.
++fn tracing() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_TRACE").is_some_and(|v| v == "1"))
++}
++
++/// When the proxy call in flight went in (0: none) and which one it is
++/// (1 `Present`, 2 `GetLastPresentCount`), the title's frame, its thread.
++static INSIDE_AT: AtomicU64 = AtomicU64::new(0);
++static INSIDE_CALL: AtomicU64 = AtomicU64::new(0);
++static INSIDE_FRAME: AtomicU64 = AtomicU64::new(0);
++static INSIDE_THREAD: AtomicU32 = AtomicU32::new(0);
++/// Calls through the proxy so far and the time they took together.
++static CALLS: AtomicU64 = AtomicU64::new(0);
++static TOTAL_US: AtomicU64 = AtomicU64::new(0);
++/// When the last present through the proxy went in: the title's frame wait
++/// is the time between two of them.
++static LAST_PRESENT_AT: AtomicU64 = AtomicU64::new(0);
++
++/// Microseconds since the first look (never 0).
++fn now_us() -> u64 {
++    static START: OnceLock<std::time::Instant> = OnceLock::new();
++    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
++}
++
++/// Before a call into the proxy: logs it, and leaves behind what the
++/// monitor needs to say where the thread is if it does not return. `at` is
++/// 0 when this call is not traced.
++pub(crate) fn trace_enter(call: &'static str, frame: u64) -> u64 {
++    if !tracing() {
++        return 0;
++    }
++    trace_monitor();
++    let at = now_us();
++    // SAFETY: a plain query of this thread's id.
++    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
++    INSIDE_THREAD.store(thread, Ordering::Relaxed);
++    INSIDE_FRAME.store(frame, Ordering::Relaxed);
++    INSIDE_CALL.store(u64::from(call == "Present") + 1, Ordering::Relaxed);
++    let since = LAST_PRESENT_AT.swap(at, Ordering::Relaxed);
++    INSIDE_AT.store(at, Ordering::Release);
++    tracing::info!(
++        frame,
++        call,
++        thread,
++        generated_so_far = SHOWN.load(Ordering::Relaxed),
++        since_last_present_ms = if since == 0 { 0.0 } else { (at - since) as f64 / 1e3 },
++        "FidelityFX frame generation: proxy call in"
++    );
++    at
++}
++
++/// A mark on the present path around the proxy (`VICTORY_FRAMEGEN_TRACE`):
++/// on every sixth present, so a frame that never reaches the proxy is told
++/// from one that is inside it without a line per frame.
++pub(crate) fn trace_note(what: &'static str, frame: u64) {
++    if !tracing() || !(frame <= 24 || frame.is_multiple_of(60)) {
++        return;
++    }
++    tracing::info!(frame, what, "FidelityFX frame generation: present path");
++}
++
++/// After it: its HRESULT and how long it took.
++pub(crate) fn trace_leave(at: u64, code: i32) {
++    if at == 0 {
++        return;
++    }
++    let now = now_us().max(at);
++    INSIDE_AT.store(0, Ordering::Release);
++    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
++    let total = TOTAL_US.fetch_add(now - at, Ordering::Relaxed) + (now - at);
++    tracing::info!(
++        hr = format!("0x{:08x}", code as u32),
++        ms = (now - at) as f64 / 1e3,
++        calls,
++        mean_ms = total as f64 / 1e3 / calls as f64,
++        "FidelityFX frame generation: proxy call out"
++    );
++}
++
++/// The thread that says, once a second, where a proxy call that has not
++/// returned is stuck. Started on the first traced call.
++fn trace_monitor() {
++    static STARTED: OnceLock<()> = OnceLock::new();
++    STARTED.get_or_init(|| {
++        let _ = std::thread::Builder::new().name("framegen trace".into()).spawn(|| {
++            let mut said = 0u64;
++            loop {
++                std::thread::sleep(std::time::Duration::from_millis(250));
++                let at = INSIDE_AT.load(Ordering::Acquire);
++                if at == 0 {
++                    said = 0;
++                    continue;
++                }
++                let ms = now_us().saturating_sub(at) / 1_000;
++                // At 1.5 s, then once a second; forty lines say 30 s without
++                // flooding a log that also carries every present.
++                if said >= 40 || ms < 1_500 + said * 1_000 {
++                    continue;
++                }
++                said += 1;
++                let thread = INSIDE_THREAD.load(Ordering::Relaxed);
++                let (rip, stack) = sample(thread);
++                tracing::warn!(
++                    call = if INSIDE_CALL.load(Ordering::Relaxed) == 1 { "Present" } else { "GetLastPresentCount" },
++                    frame = INSIDE_FRAME.load(Ordering::Relaxed),
++                    ms,
++                    thread,
++                    rip,
++                    stack = ?stack,
++                    calls = CALLS.load(Ordering::Relaxed),
++                    shown = SHOWN.load(Ordering::Relaxed),
++                    "FidelityFX frame generation: proxy call has not returned"
++                );
++            }
++        });
++    });
++}
++
++/// The instruction pointer and the top of the stack of `thread`, suspended
++/// for the look; the addresses are named after it is running again (naming
++/// one takes the loader's lock).
++fn sample(thread: u32) -> (String, Vec<String>) {
++    use windows_sys::Win32::Foundation::CloseHandle;
++    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext, ReadProcessMemory};
++    /// `CONTEXT_AMD64 | CONTEXT_CONTROL` and `... | CONTEXT_INTEGER`.
++    const CONTROL: u32 = 0x00100001;
++    const INTEGER: u32 = 0x00100002;
++    use windows_sys::Win32::System::Threading::{
++        GetCurrentProcess, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
++        THREAD_SUSPEND_RESUME,
++    };
++    #[repr(align(16))]
++    struct Aligned(CONTEXT);
++    let handle = unsafe { OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME, 0, thread) };
++    if handle.is_null() {
++        return (String::from("no thread handle"), Vec::new());
++    }
++    let mut context = Aligned(unsafe { std::mem::zeroed() });
++    let mut words = [0u64; 12];
++    let mut read = 0usize;
++    let (mut rip, mut rsp) = (0u64, 0u64);
++    unsafe {
++        if SuspendThread(handle) != u32::MAX {
++            context.0.ContextFlags = CONTROL | INTEGER;
++            if GetThreadContext(handle, &mut context.0) != 0 {
++                rip = context.0.Rip;
++                rsp = context.0.Rsp;
++                let size = std::mem::size_of_val(&words);
++                let _ = ReadProcessMemory(GetCurrentProcess(), rsp as *const c_void, words.as_mut_ptr().cast(), size, &mut read);
++            }
++            ResumeThread(handle);
++        }
++        CloseHandle(handle);
++    }
++    let rip = place(rip);
++    let stack = words.iter().copied().filter(|w| *w > 0x10000).take(8).map(place).collect();
++    (rip, stack)
++}
++
++/// `module+0xoffset` for an address in this process, or the number.
++fn place(address: u64) -> String {
++    if address < 0x10000 {
++        return format!("0x{address:x}");
++    }
++    use windows_sys::Win32::System::LibraryLoader::{
++        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
++    };
++    let mut module = std::ptr::null_mut();
++    let found = unsafe {
++        GetModuleHandleExW(
++            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++            address as usize as *const u16,
++            &mut module,
++        )
++    };
++    if found == 0 || module.is_null() {
++        return format!("0x{address:x}");
++    }
++    let mut buffer = [0u16; 260];
++    let len = unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
++    let path = String::from_utf16_lossy(&buffer[..len.min(buffer.len())]);
++    let file = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_owned();
++    format!("{file}+0x{:x}", address - module as usize as u64)
++}
++
+ /// A copy of ours of a texture of the title's, made each frame: the texture,
+ /// its size, whether it was ever copied into (else it is still in the
+ /// copy-destination state it was made in), and the copies in lists that no
+@@ -1469,9 +1664,12 @@ impl Presentation {
+     /// After any present through the proxy: what it showed since the last
+     /// one (its present count, which has the generated frames) goes to
+     /// [`SHOWN`].
+-    pub(crate) fn count_shown(&mut self, chain: &IDXGISwapChain3) {
++    pub(crate) fn count_shown(&mut self, chain: &IDXGISwapChain3, frame: u64) {
++        let traced = trace_enter("GetLastPresentCount", frame);
+         // SAFETY: a live proxy swap chain; the presenter serializes us.
+-        let count = unsafe { chain.GetLastPresentCount() }.unwrap_or(self.shown_count);
++        let got = unsafe { chain.GetLastPresentCount() };
++        trace_leave(traced, if got.is_ok() { 0 } else { -1 });
++        let count = got.unwrap_or(self.shown_count);
+         let new = if count >= self.shown_count { count - self.shown_count } else { count };
+         SHOWN.fetch_add(u64::from(new), Ordering::Relaxed);
+         self.shown_count = count;
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 7337bb3d..0bcbfbe2 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -10423,6 +10423,7 @@ impl Host {
+         overlay: Option<(&ID3D12Resource, u32)>,
+         frame: u64,
+     ) -> Option<bool> {
++        crate::framegen::trace_note("present begins", frame);
+         // SAFETY: a live resource.
+         let desc = unsafe { texture.GetDesc() };
+         let planes = overlay.and_then(|(over, over_state)| {
+@@ -10695,6 +10696,7 @@ impl Host {
+                     0
+                 }
+             };
++            crate::framegen::trace_note("present list sent", frame);
+             #[cfg(feature = "diagnostics")]
+             if let Some(taken) = watched {
+                 crate::popwatch::sent(taken, flown, frame);
+@@ -10711,6 +10713,7 @@ impl Host {
+             // A first start's frames that lack the pipelines being made: the
+             // last whole picture stays (`crate::pipeline::hold_present`).
+             let held = crate::pipeline::hold_present();
++            let traced = crate::framegen::trace_enter("Present", frame);
+             let mut status = if held {
+                 windows::Win32::Foundation::S_OK
+             } else if generated {
+@@ -10723,8 +10726,9 @@ impl Host {
+             } else {
+                 p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
+             };
++            crate::framegen::trace_leave(traced, status.0);
+             if let Some(fg) = &mut p.framegen {
+-                fg.count_shown(&p.swap_chain);
++                fg.count_shown(&p.swap_chain, frame);
+                 if generated {
+                     if status.is_ok() {
+                         fg.presented(&p.swap_chain, frame);
+-- 
+2.56.0.windows.2
+

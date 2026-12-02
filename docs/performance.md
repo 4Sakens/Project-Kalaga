@@ -1758,23 +1758,91 @@ queue:
 | run | switches | result |
 |---|---|---|
 | FSR 4K alone, 150 s | `VICTORY_FSR_4K=quality` | the title ran; 13 presents, boot-time shader translation, the run ended at its timeout, no crash |
-| FSR 4K + frame generation, 75 s (twice) | `+VICTORY_FRAMEGEN=1` | the title aborted at `victory-image+0x2215c35` (its own abort path: `mov dword ptr [0], 0; int3`) **30.7-33.4 s after the third present (about 31 s)** |
+| FSR 4K + frame generation, 75 s (twice) | `+VICTORY_FRAMEGEN=1` | the title aborted at `victory-image+0x2215c35` — its startup **hang watchdog** writing to address 0, see below — **30.7-33.4 s after the third present** |
 | the same, plain flip swap chain (`VICTORY_TEARING=0`) | `+VICTORY_FRAMEGEN=1` | the same abort, same offset |
 | the same, fence-wait pacing | `+VICTORY_FRAMEGEN=1`, `VICTORY_FRAMEGEN_FENCE_WAIT=1` | the same abort, same offset |
 | the same, D3D12 debug layer | `+VICTORY_FRAMEGEN=1`, `VICTORY_D3D12_DEBUG=1` | the same abort, same offset (the debug layer is not installed on this machine: the host warns and continues) |
 
 So tearing, pacing and the debug layer are ruled out; the proxy's presence
 alone is enough. Every run presented three frames through the proxy
-(1, 2, 4), then the title went 30.7-33.4 s without a present and its watchdog
-aborted: the fourth present is where it stops, either blocked in the proxy's
-own presentation or returning something the title treats as fatal. The abort
-is before the title's first upscale dispatch (the upscaler context exists;
-no dispatch came), so no generator context was created and no `frames shown
-in` line was written; no frame was generated.
-The cheapest next step is one instrumented run: log each of the first
-presents through the proxy and its result, so a block (the present never
-returning) is told from an error (a failed HRESULT). That line decides
-whether to fix the present call or the window/pacing around it.
+(1, 2, 4), then the title went 30.7-33.4 s without a present and aborted. The
+abort is before the title's first upscale dispatch (the upscaler context
+exists; no dispatch came), so no generator context was created and no `frames
+shown in` line was written; no frame was generated.
+
+### 0x2215c35 is the title's startup hang watchdog (checked 2026-12-01)
+
+The offset is not an FSR error return and not a failed call: it is the title's
+**hang watchdog**, already decoded in `fivestar/docs/loader.md` ("The game's
+hang watchdog"). A thread the title starts early (function RVA 0x2215a60)
+sleeps 1000 ms a round and reads `QueryPerformanceCounter`; a heartbeat the
+title's main loops set must change at least once in 30 rounds, and when it has
+not, the thread calls an optional crash callback and writes to address 0 — the
+access violation at RVA 0x2215c35. Two consequences the runs above already
+show:
+
+- It is a **startup** budget: "everything the game's startup waits on, up to
+  its first heartbeat, has about 30 s in total, however slow the PC". A round
+  that took more than 2 s restarts the count, so a CPU-saturated boot stretches
+  the wall-clock deadline — run 180538 took 96 s to the abort, the others
+  31-33 s.
+- It races **our** work, not FSR's: a shim that spends the title's startup
+  threads' time is enough to fire it.
+
+So the question is not "did FSR fail" but "what did the title's presenting
+thread stop doing, and where was it": inside the proxy's `Present` (a block —
+the call never returns) or in our own present path (a present never made). The
+logs narrow it without answering it. The same build, preset and save
+**without** the proxy presents frames 1, 2, 4, 8, 16, 32 … 4,096 over 140 s
+(`victory-20261130-180938.log`, the opening at its 30 fps); **with** it, frame
+4 is the run's last present. The 33 s between that present and the abort hold
+2,088 log lines and every one is shader translation or a pipeline made
+(`pipeline`, `pipeline::host`) — no frame line, no title line — so the thread
+that presents was either blocked in a call or busy in a pipeline creation, and
+the log cannot tell those apart.
+
+### The instrument: every proxy call, and where a stuck one is
+
+`VICTORY_FRAMEGEN_TRACE=1` (`kalaga launch --framegen-trace`) is the one
+instrumented run the section above asks for. It is off by default and adds
+nothing to a measured run. With it on:
+
+- **Every call into the proxy is logged twice**, in and out: `proxy call in`
+  carries the title's frame, the call (`Present` or `GetLastPresentCount`), the
+  thread, the frames shown so far and the time since the previous present (the
+  title's own frame wait); `proxy call out` carries the HRESULT, the time it
+  took, the calls so far and their mean.
+- **Our own path around it is marked**: `present begins` when the host starts a
+  present and `present list sent` once the frame's copy list has gone to the
+  queue, so a stall in the copy, the HUD-less copy or `prepare` is told from
+  one inside the proxy.
+- **A call that does not return is reported with its thread's position.** A
+  monitor thread waits 1.5 s; if a proxy call is still in flight it suspends
+  the presenting thread, reads its instruction pointer and the top of its
+  stack, and logs them as `module+0xoffset` once a second (40 lines at most):
+  `amd_fidelityfx_framegeneration_dx12.dll+0x…` is a block in AMD's code,
+  `dxgi.dll+0x…` is a wait on the real swap chain, and `ntdll.dll+0x…` with the
+  caller above it is a wait our own code put the proxy in. Naming the
+  addresses happens after the thread is resumed, so the loader's lock is never
+  taken while it is suspended.
+
+The run is queued in the game slot as `fgfix` (12 min,
+`python scripts/gameslot.py run --name fgfix --minutes 12 -- python -m kalaga
+launch --config logs/rdna-config.fgfix.toml`), on a config copy
+(`logs/rdna-config.fgfix.toml`: worktree `D:\VIctory-RDNA-fgfix`, branch
+`fgfix`, save copy `logs/pc-data-fgfix`, diag build 2026-12-01 21:20) with
+`VICTORY_FRAMEGEN_TRACE=1`. Three bookings were ahead of it, so its log is not
+in this entry; what it will say, and the fix each answer points to:
+
+| the trace | what it means | the fix |
+|---|---|---|
+| `proxy call in` (frame 8) and `has not returned` lines, `rip` in `amd_fidelityfx_framegeneration_dx12.dll` | the proxy's `Present` blocks with the GPU idle or waiting | the present protocol: what the proxy is asked for at `Present` (sync interval, the UI/hudless resources, the configure it was never given) |
+| the same, `rip` in `dxgi.dll` | the proxy's own real swap chain is waiting for a buffer | ours: the swap chain description we hand it (buffer count, flags, scaling) |
+| `present begins` but no `Present in` for the same frame | the block is in our path before the proxy | the copy list, the HUD-less copy or `prepare` |
+| `proxy call out` with a non-zero `hr` | a call returns an error the title treats as fatal | the call's arguments, from the same line |
+
+Until that log is read, no behaviour has changed: the tracer is off unless
+asked for, and every run that does not ask for it is the code 0144 shipped.
 
 That leaves displayed fps, frame-time p50/p99 and the motion captures (boat
 wake, HUD, subtitles, camera turns) unmeasured: there is nothing to measure.

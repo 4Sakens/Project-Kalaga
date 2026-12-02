@@ -126,6 +126,16 @@ class SwitchesTest(unittest.TestCase):
         self.assertNotIn("VICTORY_FSR_4K", safe.env)
         self.assertEqual(safe.console, "series-x")
 
+    def test_the_tracer_is_a_launch_switch_of_its_own(self):
+        from kalaga import cli
+
+        args = cli.build_parser().parse_args(["launch", "--framegen", "--framegen-trace"])
+        self.assertTrue(args.framegen)
+        self.assertTrue(args.framegen_trace)
+        # Off unless asked for: a measured run is the same run it was.
+        self.assertFalse(cli.build_parser().parse_args(["launch"]).framegen_trace)
+        self.assertFalse(cli.build_parser().parse_args(["launch", "--framegen"]).framegen_trace)
+
     def test_staging_is_only_for_runs_that_ask(self):
         class Assessment:
             executable = None
