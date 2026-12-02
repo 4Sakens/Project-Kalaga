@@ -2506,9 +2506,12 @@ arm is a lower bound. Same save restored per launch, 640 s a run.
   tail is not stable.
 - **What is left:** name the pixel-side difference. It is not behind a switch: 0132, 0135
   and 0141 are off by default in the tip, 0142 off at 4K already measured 4.00 a frame in
-  stage 1, and 0138 is cleared. Naming it needs a build — 0130+0148 with 0136's relay
-  joins, then with 0137/0140/0145/0146/0147's unconditional code, at 4K — or a GPU counter
-  comparison (render-target bytes, texture reads per frame) first, which needs no build.
+  stage 1, and 0138 is cleared. **Stage 6, queued behind `play-retail`, is the first split:** it builds the prefix
+  (0130+0148 plus 0132,0135,0136,0137,0138,0139,0140 — `D:/VIctory-RDNA-h1`, which applies
+  7/7) and measures play / H1 / the 0147 base at 4K in one booking
+  (`logs/measure-regress6.sh`, results in `logs/measure-regress6.log`). A slow H1 puts the
+  cost in 0132-0140; a fast one puts it in 0141-0147. A GPU counter comparison (render-target
+  bytes, texture reads per frame) is the no-build alternative.
 
 ### The RT-only skip A/B: not taken, -18.1 %
 
@@ -2542,9 +2545,9 @@ dropped pipeline (0136), or 0138's GPU-reset protection — and 0138, the one me
 switch, is 0.3 fps faster and removes a 35 ms card wait, so it stays on. Stage 5 puts the
 rest in the pixel path: the tip scales 2.78x with 2.8x fewer pixels where the play scales
 1.55-1.76x, so the 4K excess is work per pixel, not per draw. The remaining GPU-side code in
-the range is unconditional (0132/0135/0141 are off by default; 0142 off is already slower),
-so the next step is a build — 0136's relay joins first — or a GPU counter comparison
-(render-target bytes, texture reads) to aim it.
+the range is unconditional (0132/0135/0141 are off by default; 0142 off is already slower), so
+stage 6's prefix build is the next step; a GPU counter comparison (render-target bytes,
+texture reads) is the no-build alternative.
 
 **The series' numbering moved while this was written:** `patches/rdna` holds **137 patches
 through 0160** (0153-0160 landed from other chats today), so the next free number is
