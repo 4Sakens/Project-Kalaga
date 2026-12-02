@@ -293,23 +293,27 @@ speed claim**.
 ### Where this stands (2026-12-02, measured)
 
 - **In the game.** The diag build with the switch on booted to the boat with
-  **19 of 19 recompiled functions active (0 refused)** — the load line lists
-  their RVAs — and ran a measured 400-frame window at 3,893 draws/frame without
-  a crash.
+  **19 of 19 recompiled functions active (0 refused)** in every launch — the
+  load line lists their RVAs — and ran measured 400-frame windows without a
+  crash: four launches, 3,710–3,893 draws/frame.
 - **The counters say which are called.** `logs/recomp-full-counts.txt`, written
-  as that run exited, has nineteen rows and five nonzero: `+0x4e95290`
-  310,206; `+0x596110` 75,910; `+0x4219e40` 4,466; `+0x7981d0` 3,186;
-  `+0x124c260` 70 — 393,838 calls together. The other fourteen are installed
-  and verified but not reached in this scene; they are elsewhere in the title
-  (shutdown, menus, other missions) and the classifier cannot tell that from
-  the bytes.
+  as each run exited, has nineteen rows and the same five nonzero every time:
+  `+0x4e95290` 428,478; `+0x596110` 111,668; `+0x4219e40` 4,066; `+0x7981d0`
+  3,250; `+0x124c260` 69 — 547,531 calls in the last run, 393,838 in the
+  first. The totals differ because the counter runs from install to exit, not
+  over the measured window; the ranking does not move. The other fourteen are
+  installed and verified but not reached in this scene; they are elsewhere in
+  the title (shutdown, menus, other missions) and the classifier cannot tell
+  that from the bytes.
 - **No effect on fps is detectable at this power.** Same build, same save, one
-  booking (`bench.py ab`, 1,200 warm + 400 measured frames, a then b, no input
-  tape): off 4.70 fps at 98 % card busy, 12.3 ms preparing, 3,842 draws/frame;
-  recomp 4.91 fps at 97 %, 13.6 ms, 3,893 draws (1.3 % apart: the same scene,
-  not the same frames). With one launch per arm the bench's allowance is zero
-  by construction, so its verdict is **not proven**; the honest reading is "no
-  effect detectable at this power", not "identical".
+  booking, four launches in a-b-b-a order (`bench.py ab --runs 4`, 1,200 warm +
+  400 measured frames, no input tape): off 4.45 and 4.95 fps (mean 4.70, spread
+  0.50, 7.5 % cv), recomp 4.99 and 4.80 (mean 4.89, spread 0.19, 2.7 % cv),
+  both at 97–99 % card busy. The +4.0 % gap in the means is 0.19 fps against
+  the bench's 0.35 fps allowance (Welch t 0.7), and the off arm's own spread —
+  4.45 to 4.95 — brackets the recomp mean, so the verdict stays **not proven**.
+  The honest reading is "no effect detectable at this power", not "identical":
+  at two launches per arm this scene cannot resolve a few percent.
 - **Why there was no tape.** The recorded tape is frame-indexed from its own
   launch: replayed on a different save it sends the camera elsewhere, and the
   first attempt measured 474 draws/frame and was void. `bench.py --input` is

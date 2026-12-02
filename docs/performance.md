@@ -2549,7 +2549,9 @@ the range is unconditional (0132/0135/0141 are off by default; 0142 off is alrea
 stage 6's prefix build is the next step; a GPU counter comparison (render-target bytes,
 texture reads) is the no-build alternative.
 
-**The series' numbering moved while this was written:** `patches/rdna` holds **137 patches
-through 0160** (0153-0160 landed from other chats today), so the next free number is
-**0161**. `D:/rdna-regress-tip` holds 0001-0152 (129 patches, applies clean, never built);
-`D:/VIctory-RDNA-samebuild2` is through 0151 (128) and is what stages 2, 3 and 5 measured.
+**The series' numbering moved while this was written:** `patches/rdna` holds **139
+patches through 0162** (0153-0160 landed from other chats today; 0161 is the frame
+generation chat's timeline patch, and the recomp patch that `docs/recomp.md` describes is
+0162), so the next free number is **0163**. `D:/rdna-regress-tip` holds 0001-0152 (129
+patches, applies clean, never built); `D:/VIctory-RDNA-samebuild2` is through 0151 (128)
+and is what stages 2, 3 and 5 measured.
