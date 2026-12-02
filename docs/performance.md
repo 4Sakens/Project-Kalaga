@@ -1121,9 +1121,11 @@ land after those runs, not in this pass).
 What is settled without the game:
 
 - the patch compiles (`cargo check -p victory-gpu --features diagnostics`, diag
-  build of `victory.exe`), and the suite is 535 passed, 1 failed -- the failure
+  build of `victory.exe`), and the suite is 535 passed, 1 failed in one run (537 passed, 0 failed in
+  another: `logs/test-audit7.log`; it is flaky, not red) -- the failure
   is `timeline::report::tests::real_waits_are_recorded_with_who_ended_them`,
-  which fails on the bare base too (patch 0113) -- with 39 ignored;
+  which failed on the bare base too (patch 0113) because it asked for a symbol
+  name DbgHelp cannot read from a GNU build; 0161 fixes that -- with 39 ignored;
 - `mod hot_tests` pins the five rules the correctness rests on: the rank by
   bytes read x draws (and that a window filled past the ceiling is never
   picked), the budget line (`window_line` = budget + the cap), promotion once
@@ -1877,16 +1879,17 @@ wake, HUD, subtitles, camera turns) unmeasured: there is nothing to measure.
 affected — the FSR 4K runs above are the same build and preset without it.
 
 Until that run reaches gameplay, this is an experimental, opt-in port, not a
-measured frame generator. 0144 applies clean on 0143; with 0156 and 0160 on
-top, the whole tracked series (134 patches, 0001 through 0160, with 0153-0155 from
-other chats excluded) applies in order on `c0d38c34` with plain `git am
---keep-cr`, exit 0 (`logs/series-fgfix4.out`, checked 2026-12-01 23:35). The
-runtime's unit tests: the parallel suite is 535 of 537, 39 ignored
-(`logs/test-fgfix6.log`); both failures are journals that are one per process —
+measured frame generator. 0144 applies clean on 0143; with 0156 and 0161 on
+top, the whole tracked series (135 patch files, highest 0161) applies in order
+on `c0d38c34` with plain `git am --keep-cr`; the log carries the exit status,
+`am exit=0` for all 135 (`logs/series-fgfix5.out`, checked 2026-12-01 22:37). The
+runtime's unit tests are flaky, not red: the same tree gives 535 of 537 on one
+run (`logs/test-fgfix6.log`) and **537 passed, 0 failed, 39 ignored** on another
+(`logs/test-audit7.log`); the failures are journals that are one per process —
 the recorder, the guard and the landed blocks — and each passes alone
 (`descriptor::host::tests::views_off_their_elements_get_a_copy_of_their_bytes`,
-`watch::tests::a_block_just_written_rests`, the pair changing run to run). 0160
-fixes the one that also failed alone on this GNU toolchain: it asked for a
+`watch::tests::a_block_just_written_rests`, the pair changing run to run). 0161
+fixes the one that also failed even alone on this GNU toolchain: it asked for a
 function name DbgHelp can read only from an MSVC PDB, and now asks for the
 function's own name only where symbols exist (`module+0xoffset` otherwise, as
 `Names::of` says). Nothing here is on the present path.
