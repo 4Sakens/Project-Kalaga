@@ -1,4 +1,4 @@
-From 2419e8f5ebf1c7349546a864f99220c5e0df6c20 Mon Sep 17 00:00:00 2001
+From b232f7c8020c0ce77bb8d48492879244bad378ec Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Wed, 2 Dec 2026 11:44:43 -0500
 Subject: [PATCH] pipelines: a bad line from before fingerprints still keeps
@@ -17,24 +17,27 @@ The one line on this machine is 48 bytes from 11-28:
 
     0743af219ca9056114e8d5aa6f099523 hung for 180 s
 
-the compute program 0136 was written for (shader 39f0e9aeb156a61c, a loop
-header with 222 predecessors).  The title dispatches it 1.1 times a frame.
-Play (0130+0148) and the prefix through 0135 refuse it and count it dropped;
-with 0136 the host pipeline is made in the run's first seconds and first bound
-at frame 1707, and the 4K frame goes from 8.4 fps (118.4 ms) to 4.9-5.3
-(188-203 ms).
+It names a compute program (shader 39f0e9aeb156a61c, a loop header with 222
+predecessors) that the title dispatches 1.1 times a frame.  The line is
+stale: `warm-done.txt` holds the same key under fingerprint 5ced183ab1e0b493,
+and the program finished in about two minutes even with the JOIN pass off.
+0136 is right that it can be made; a run need not make it.  At 1.1
+dispatches a frame it is 70-85 ms of the 4K frame, and the play build
+(0130+0148) and the prefix that carries 0132 and 0135 but not 0136 refuse it
+and count it dropped.  With 0136 the host pipeline is made in the run's first
+seconds and first bound at frame 1707, and the 4K frame goes from 8.4 fps
+(118.4 ms) to 4.9-5.3 (188-203 ms).
 
-The JOIN pass is not what costs.  On 0130+0148+0132+0136, VICTORY_SPLIT_JOINS=0
-is 5.2 fps against 5.2 at the default width 4 (same translations, so the pass
-alone), and keeping JOIN to compute stages on the whole range's base is 4.7
-(210.4 ms) — the base's own number.  It is the program: 70-85 ms of the 4K
-frame.
+The JOIN pass is not what costs.  On 0130+0148+0132+0136,
+VICTORY_SPLIT_JOINS=0 is 5.2 fps against 5.2 at the default width 4 (same
+translations, so the pass alone), and keeping JOIN to compute stages on the
+whole range's base is 4.7 (210.4 ms) — the base's own number.
 
 A line with no fingerprint in it cannot be pinned on another translator or
-driver — 32 hex characters, where a fingerprint is 16 — so it stays, as it
-did before 0136; a line written since is still tried again under another
-fingerprint, and deleting the line from the file still retries it.  A cache with no such line is as 0136 left it: the
-program is made and the frame pays for it.
+driver (32 hex characters, where a fingerprint is 16), so it stays, as it did
+before 0136; a line written since is still tried again under another
+fingerprint, and deleting the line still retries it.  A cache with no such
+line is as 0136 left it: the program is made, and the frame pays for it.
 
 Tested: cargo test -p victory-gpu --lib a_bad_line_says_whose_it_is; a 4K run
 of the same prefix with this against the play in one booking
@@ -42,17 +45,22 @@ of the same prefix with this against the play in one booking
 (113.9), the fixed arm uncontended, with "dropped 1.0/frame without a host
 pipeline: refused [compute 39f0e9aeb156a61c]".
 ---
- apps/victory/src/warm.rs                 |  6 ++---
- crates/victory-gpu/src/pipeline/known.rs | 33 ++++++++++++++++++++++++
- crates/victory-gpu/src/pipeline/make.rs  |  5 +---
- 3 files changed, 36 insertions(+), 8 deletions(-)
+ apps/victory/src/warm.rs                 |  9 +++---
+ crates/victory-gpu/src/pipeline/known.rs | 38 +++++++++++++++++++++++-
+ crates/victory-gpu/src/pipeline/make.rs  | 10 +++----
+ 3 files changed, 45 insertions(+), 12 deletions(-)
 
 diff --git a/apps/victory/src/warm.rs b/apps/victory/src/warm.rs
-index c2a03138..fbbf27ec 100644
+index c2a03138..67b5e182 100644
 --- a/apps/victory/src/warm.rs
 +++ b/apps/victory/src/warm.rs
-@@ -54,10 +54,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
-     // translator or another driver is tried again.)
+@@ -51,13 +51,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+     }
+     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
+     // (`{fingerprint} {key} ...`: one the compiler died on under another
+-    // translator or another driver is tried again.)
++    // translator or another driver is tried again; a line from before
++    // fingerprints has none and stays -- `known::bad_key`.)
      let bad: HashSet<&str> = bad
          .lines()
 -        .filter_map(|l| {
@@ -65,10 +73,28 @@ index c2a03138..fbbf27ec 100644
      let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
      let early: HashSet<&str> = early.lines().collect();
 diff --git a/crates/victory-gpu/src/pipeline/known.rs b/crates/victory-gpu/src/pipeline/known.rs
-index 52642a73..1e2e24a8 100644
+index 52642a73..3b17630a 100644
 --- a/crates/victory-gpu/src/pipeline/known.rs
 +++ b/crates/victory-gpu/src/pipeline/known.rs
-@@ -257,6 +257,24 @@ pub fn fingerprint() -> String {
+@@ -35,6 +35,8 @@ mod writer;
+ 
+ const SHADERS: &str = "known-shaders.bin";
+ const PIPELINES: &str = "known-pipelines.bin";
++/// The bytes of a pipeline key (16, written as 32 hex characters).
++const KEY_BYTES: usize = 16;
+ /// Stages by their number in the files.
+ const STAGES: [&str; 8] =
+     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+@@ -241,7 +243,7 @@ pub fn count(dir: &Path) -> usize {
+ pub fn keys(dir: &Path) -> Vec<String> {
+     let mut all = Vec::new();
+     walk_pipelines(dir, |_, e| {
+-        all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
++        all.push(e.get(..KEY_BYTES).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
+     });
+     all
+ }
+@@ -257,6 +259,25 @@ pub fn fingerprint() -> String {
      h.finalize().to_hex()[..16].to_owned()
  }
  
@@ -78,22 +104,23 @@ index 52642a73..1e2e24a8 100644
 +/// A line written since fingerprints came in is `{fingerprint} {key} …`: one
 +/// from another translator or another driver is tried again (0136). A line
 +/// from before them is `{key} …` and cannot be pinned on another one, so it
-+/// stays: the 180 s `warm` gave it are in the file, and the compute program
-+/// that line names (0743af219ca9056114e8d5aa6f099523) is dispatched 1.1 times
-+/// a frame, which is 65 ms of the 4K frame once it is made.
++/// stays, as it did before 0136 — even one whose program has since been seen
++/// to compile, which a run then dispatches every frame.  On this card that
++/// one is 70-85 ms of the 4K frame, so the play build's frame depends on the
++/// line staying.
 +pub fn bad_key<'a>(line: &'a str, print: &str) -> Option<&'a str> {
 +    let (of, rest) = line.split_once(' ')?;
 +    if of == print {
 +        return rest.split_whitespace().next();
 +    }
-+    // A key is 16 bytes of hex (32 characters), a fingerprint 8 (16).
-+    (of.len() == 32 && of.bytes().all(|b| b.is_ascii_hexdigit())).then_some(of)
++    // A key is 16 bytes of hex, a fingerprint 8.
++    (of.len() == KEY_BYTES * 2 && of.bytes().all(|b| b.is_ascii_hexdigit())).then_some(of)
 +}
 +
  /// The translations of earlier runs are in `dir` (the pipeline library is
  /// not used: what is made here is the driver's to keep).
  pub fn use_translations(dir: PathBuf) {
-@@ -571,4 +589,19 @@ mod tests {
+@@ -571,4 +592,19 @@ mod tests {
          assert_eq!(seen, [(5, 9, 37, 4)]);
          let _ = std::fs::remove_dir_all(&dir);
      }
@@ -114,10 +141,22 @@ index 52642a73..1e2e24a8 100644
 +    }
  }
 diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
-index dd472cbb..247c936f 100644
+index dd472cbb..b66b2f84 100644
 --- a/crates/victory-gpu/src/pipeline/make.rs
 +++ b/crates/victory-gpu/src/pipeline/make.rs
-@@ -140,10 +140,7 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
+@@ -123,8 +123,9 @@ static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
+ /// (`warm-bad.txt` beside the pipeline library, `{fingerprint} {key}` and
+ /// then anything; `#` begins a comment), loaded on first use. The fingerprint
+ /// is the translator's and the driver's: a pipeline the compiler died on
+-/// under another one is tried again. `VICTORY_WARM_BAD=0` leaves the file
+-/// unread.
++/// under another one is tried again. A line from before fingerprints has
++/// none, cannot be pinned on another, and stays (`super::known::bad_key`).
++/// `VICTORY_WARM_BAD=0` leaves the file unread.
+ static BAD_KEYS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+ 
+ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
+@@ -140,10 +141,7 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
          listed
              .lines()
              .filter(|l| !l.trim_start().starts_with('#'))
