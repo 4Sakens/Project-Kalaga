@@ -224,7 +224,7 @@ ignored without them). There the loader turned out to be reading
 pointers — as if their code were the structs, so the ABI check refused the DLL
 and the table was never reachable; and the trampoline's rel32 to the bridge
 could never reach `victory.exe`. Both are fixed, and the test now ends with
-`19 of 19 recompiled functions active (0 refused)` after checking every entry's
+`50 of 50 recompiled functions active (0 refused)` after checking every entry's
 `jmp`, every trampoline's bytes and its pointer to the bridge.
 
 ### Equivalence: the differential harness
@@ -247,7 +247,14 @@ the private tree:
 - legacy (non-VEX) SSE loads zeroed the upper half of the destination instead
   of preserving it.
 
-Fixing them took the pass rate from 14 of 32 to 19 of 32.
+Those two were the first. The larger runs below found five more, all fixed
+in the private tree: the FMA forms were emitted as an integer compare
+(`Vfmadd*` -> `_mm_cmpgt_epi64`); VEX-256 packed memory sources loaded only
+128 bits; VEX scalar compares used the packed compare; VEX scalar max/min and
+scalar FMA did not zero-extend; and the 132 form took its upper lanes from the
+wrong source. The first two took the 32-function pass rate from 14 of 32 to 19
+of 32; the whole population's measurement is in "The whole leaf population,
+measured".
 
 ### What is shipped, and what is refused
 
@@ -258,17 +265,102 @@ Fixing them took the pass rate from 14 of 32 to 19 of 32.
 branches out, 349 for interrupts, 187 too small, 18 with no return and 5 whose
 branch target is inside the patch.
 
-Of the 32 smallest vector leaves tested (36-92 bytes; `--top 32` orders by
-size, and a leaf must be 32-4096 bytes), **19 pass the differential test** and
-are the DLL this milestone runs (38-92 bytes). **7 are excluded** from it and
-are lifter defects, documented here rather than shipped: two faults
-(`+0x3ef2b00`, `+0x4dcdfc0`), one write to a computed address (`+0x257ff90`),
-and four vector-register mismatches (`+0x55d5ac0`, `+0x44820b0`,
-`+0x4482120`, `+0x226f500`) where a YMM lane the native code leaves alone is
-changed by the recompiled one. **6 are skipped** because the title's own
-function faults on the harness's generated inputs (`+0x55cb500`, `+0x562e560`,
-`+0x3a6f2b0`, `+0x4268830`, `+0x9b4370`, `+0x9bba70`), which says nothing about
-the recompiled code.
+Of the 32 smallest vector leaves first tested (36-92 bytes; `--top 32` orders
+by size, and a leaf must be 32-4096 bytes), 19 passed and 13 were excluded: 8
+faulted in the title's own code on the generated inputs, and 5 were lifter
+defects. Re-run on the **top 64** with 8 random trials each (2026-12-02), the
+same population gives **50 pass, 13 skips, 1 MXCSR-only difference**: the 13
+skips are access violations in the title's own code on the generated inputs
+(invalid arguments, not the recompiled code; `+0x562e560`, `+0x3a6f2b0`,
+`+0x4268830`, `+0x9b4370`, `+0x9bba70`, `+0xe2df0`, `+0xc629e0`, `+0x4e23de0`,
+`+0x13750e0`, `+0x374ebe0`, `+0xc80000`, `+0x428ba90`, `+0x4f10930`),
+`+0xbe5660` matches in every register and every changed byte of memory and
+differs only in the sticky MXCSR invalid flag, and there are no timeouts and no
+harness errors. The seven functions the first report called lifter defects:
+
+| RVA | cause | fix |
+|---|---|---|
+| `+0x3ef2b00`, `+0x4dcdfc0` | not the lifter: the harness put the entry 768 KiB up its 1 MiB stack window, so their indexed reads left the allocation and the *native* code faulted; it also passed 16-byte-aligned pointers to a function whose first instruction is a 32-byte aligned load | harness: entry 256 KiB up the window, 32-byte-aligned arguments |
+| `+0x257ff90` | `vpaddq ymm,ymm,m256` loaded only 128 bits of its operand | VEX.256 memory operands load 256 bits |
+| `+0x55d5ac0`, `+0x44820b0`, `+0x4482120` | `vcmpless` (scalar) lifted as a packed compare, changing lanes 1-3 | scalar compares stay scalar |
+| `+0x226f500` | `vpcmpgtq` folded into the FMA arm, so a fused multiply-add emitted a compare | the FMA and integer-compare arms are separate |
+
+Fixing them exposed four more general defects, each with a regression test in
+`src/emit.rs`: `vzeroupper` zero-extended the upper half through a cast whose
+upper half GCC may treat as undefined; the VEX.128 merge forms
+(`vmovlhps`/`vmovhlps`, `vmovlps`/`vmovhps`, `vrcpss`/`vsqrtss`) took the
+untouched lanes from the wrong source and left the upper half undefined;
+`vucomiss`/`vcomiss` on an unordered pair left CF clear, so a following `jae`
+took the wrong side; and a scalar FMA's upper lanes are the destination's on
+the title's CPU (AMD Zen; Xbox Scarlett is Zen 2), while GCC may encode the
+intrinsic as any of 132/213/231 and take them from whichever register it
+renamed. Two harness defects were hiding results as well: it read its own
+stale MXCSR instead of the run's, and it zeroed the return-address slot the
+recompiled call sees while the native call sees its own.
+
+The shipping DLL is the **50 passing leaves** (4,231 bytes of the image's
+code); in the game the loader reports
+`recomp native: 50 of 50 recompiled functions active (0 refused)`.
+
+### The whole leaf population, measured (2026-12-02)
+
+`recomp leaves` admits **5,708 functions** - 3,517 vector, 2,191 scalar,
+2,260,512 bytes - and `tools/diff` now covers all of them. Two changes made
+that practical: a 20-second per-function bound (some leaves spin on the
+generated inputs) and a resume mode that keeps finished rows, so a run can be
+continued instead of restarted. The full population runs in about 17 minutes for the baseline (26 with the
+fixes) and ends with zero harness errors.
+
+**Baseline, unmodified lifter.** 2,699 pass, 745 fail, 2,191 skipped, 73 timed
+out. The skips are the title's own code faulting on the generated inputs
+(2,170 access violations, 21 integer divides), not the recompiled code: 38.4 %
+of the population cannot be judged by this harness at all. Among the 3,444
+functions it could judge, **78.4 % pass strictly** and **83.8 % are
+value-correct** - 187 failures differ only in MXCSR, with every register and
+memory output matching. By code: vector 1,341/727 (64.8 %), scalar 1,358/18
+(98.7 %); FMA forms 389/577 (40.3 %), everything else 2,310/168 (93.2 %).
+Failure kinds: YMM 464, MXCSR 187, GPR 34, crash 29, flags 22, memory 9.
+
+**The fixes, on the first 1,500 entries.** 717 pass, 193 fail, 528 skip, 62
+timeout - 78.8 % strict, 94.1 % value-correct - with 24 fail->ok, 10
+fail->timeout and no regressions. The 32 smallest vector leaves go from 19/5/8
+to 20/4/8 as above.
+
+**The fixed full population** (four fixes in the DLL). 2,755 pass, 679 fail,
+2,191 skip, 83 timeout - **80.2 % strict, 93.7 % value-correct** (463
+MXCSR-only). Vector 1,397/661 (67.9 %), scalar 1,358/18 (98.7 %); FMA forms
+437/529 (45.2 %), everything else 2,318/150 (93.9 %). Failure kinds: YMM 155,
+MXCSR 463, GPR 16, crash 18, flags 22, memory 5. Against the baseline: 57
+fail->ok, 10 fail->timeout, and three single-row moves (one ok->fail, one
+skip->fail and one fail->skip) still being looked at; the value failures fall
+from 558 to 216. The value-correct rate rose from 83.8 % to 93.7 %, the strict
+rate from 78.4 % to 80.2 %. The strict rate trails the value rate because the
+FMA fix turns wrong upper lanes into right values with different MXCSR flags.
+The remaining 155 YMM failures are the 132 form the fifth fix targets; the
+other 61 value failures are GPR/crash/flags/memory, plus the scalar's 18.
+
+**What shipping requires.**
+
+- **Equivalence, honestly stated.** The values are what the game reads; the
+  MXCSR exception flags are almost never read. The strict harness counts them,
+  so it understates the fixed lifter: 93.7 % value-correct on the measured
+  rows, about 98 % once the 132 fix is in. The remaining value failures are the
+  GPR/crash/flags/memory cases and the scalar's 18.
+- **The loader's ceiling.** The trampoline page is 64 KiB with the bridge at
+  `+0xF000`, so at most **3,840 entries** can be installed; the population is
+  5,708. Shipping the whole set needs a 128 KiB (or multi-page) allocation, the
+  bridge moved out of the trampoline span, and a correct
+  `FlushInstructionCache` length. `SLOTS=512` is concurrent calls, not entries.
+- **The untestable third.** 2,191 leaves (38.4 %) fault in the title's own
+  code on the harness's inputs; the harness cannot judge them. Real inputs may
+  not fault, but the offline test cannot say so; they need a different argument
+  (a game run with counters, or a targeted input corpus).
+- **The timeouts.** 83 leaves (1.4 %) do not finish in 20 s; they are loops on
+  the random inputs, and the game's run is the only way to know whether they
+  matter.
+- **The game.** M1's 19 are the shipped proof; the wider set needs the same
+  install/hash/counter path at scale, and M2's calling-out functions before the
+  population is useful.
 
 ### The switch, and the counters
 
@@ -282,10 +374,10 @@ The counter file is rewritten every five seconds, so a run that ends itself
 still leaves the measurement behind. The load line names every active entry:
 
 ```
-recomp native: 19 of 19 recompiled functions active (0 refused): 0x7981d0, ...
+recomp native: 50 of 50 recompiled functions active (0 refused): 0x7981d0, ...
 ```
 
-The 19 functions are small (38-92 bytes). Whether the boat's frame calls any
+The 50 functions are small (36-105 bytes). Whether the boat's frame calls any
 of them is what the run's counter file answers; the measured A/B is the check
 that turning them on costs nothing and changes nothing, and **M1 makes no
 speed claim**.
@@ -339,11 +431,13 @@ speed claim**.
   "equivalence mode on the same inputs for K frames" *in the game* is
   substituted by that; it is a substitution and is named as one.
 - **Where M2 starts, measured offline.** The leaf gate is what bounds M1 —
-  1.9 % of the image's functions pass it (the census is in "What is shipped,
-  and what is refused") — and its largest refusal is **calling out**: the
-  first gate M2 must open, not the only one, because the classifier reports
-  the first reason a function fails and some of those also walk TLS or take an
-  indirect branch. Only ten title
+  1.9 % of the image's functions pass it — and the wider measurement above is
+  what a larger DLL faces: 5,708 leaves, 93.3 % value-correct with the four
+  fixes (about 98 % with the 132 fix), a trampoline page that caps at 3,840
+  entries, and 38.4 % of leaves the offline harness cannot judge. Its largest
+  refusal is still **calling out**: the first gate M2 must open, not the only
+  one, because the classifier reports the first reason a function fails and
+  some of those also walk TLS or take an indirect branch. Only ten title
   functions reference the title's D3D12 imports — eight slots of
   `d3d12_xs.dll` and `XboxBvhBuilder.dll` (device creation, virtual-memory
   configuration, root signature serialization, BVH builds) — and all ten are
