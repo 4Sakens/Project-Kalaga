@@ -1,0 +1,353 @@
+From 4e244a88b572250a3eb852db24087a7d5b72cab6 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Wed, 2 Dec 2026 17:08:31 -0500
+Subject: [PATCH] Recomp: a replaced function's stores land in the runtime's
+ own view
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A title function that fills a buffer the card has a copy of faults on its
+first store to each block, and the open is the runtime's work. A function
+recompiled into the DLL the loader runs can make the same stores into the
+runtime's own address of the block (`inplace::beside`, no guard there) and
+tell the block it was written, so nothing faults and the copy still takes
+the bytes.
+
+The DLL learns where to write from a table the loader hands it at load
+(`recomp_writer_install`), and the table is null unless
+`VICTORY_RECOMP_WRITERS=1`: off by default, every store where it always was.
+Nothing of the title's code is kept.
+
+Checked: 582 victory-gpu tests pass (one timeline test flakes under load and
+passes alone), both new tests included; the DLL path is exercised in the
+game by docs/recomp.md's milestone 3.
+
+🤖 Generated with Codebuff
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+ apps/victory/src/run.rs                    |   4 +
+ crates/victory-gpu/src/copystat.rs         |   4 +
+ crates/victory-gpu/src/lib.rs              |   4 +
+ crates/victory-gpu/src/recomp_writer.rs    | 138 +++++++++++++++++++++
+ crates/victory-gpu/src/watch.rs            |  43 +++++++
+ crates/victory-hle/src/lib.rs              |   5 +
+ crates/victory-loader/src/recomp/native.rs |  28 +++++
+ 7 files changed, 226 insertions(+)
+ create mode 100644 crates/victory-gpu/src/recomp_writer.rs
+
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index 2bdcfd80..2672e466 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -337,6 +337,10 @@ pub fn run(
+     #[cfg(windows)]
+     if execute {
+         let size = image.info().size_of_image as usize;
++        // A recompiled writer's table (docs/recomp.md, milestone 3), if the
++        // switch asks for one: its stores go to the runtime's own address of
++        // the blocks it writes. Null (the default) changes nothing.
++        victory_loader::recomp::native::set_writer(victory_hle::recomp_writer_hooks());
+         victory_loader::recomp::native::install(image.base(), size);
+     }
+     // One line at load, naming every replaced function that is active.
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+index ab8c70cf..1988122b 100644
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -1409,6 +1409,10 @@ pub(crate) fn log(frames: f64) {
+          the busiest stores (left out/changed): {}",
+         crate::titlewrite::busiest()
+     );
++    tracing::info!(
++        "recompiled writers (VICTORY_RECOMP_WRITERS=1): {}",
++        crate::recomp_writer::report()
++    );
+     // Where the wall clock of a frame goes: the phases of a frame, the
+     // processor time of the whole process, and what each submitting and
+     // recording thread did.
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index f764fe76..47a3d3cb 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -126,6 +126,8 @@ pub mod titlewrite;
+ #[cfg(windows)]
+ mod upload;
+ #[cfg(windows)]
++mod recomp_writer;
++#[cfg(windows)]
+ mod watch;
+ #[cfg(windows)]
+ mod texback;
+@@ -153,6 +155,8 @@ pub fn frames_begun() -> u64 {
+ #[cfg(windows)]
+ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+ #[cfg(windows)]
++pub use recomp_writer::hooks as recomp_writer_hooks;
++#[cfg(windows)]
+ pub use watch::{
+     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
+     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
+diff --git a/crates/victory-gpu/src/recomp_writer.rs b/crates/victory-gpu/src/recomp_writer.rs
+new file mode 100644
+index 00000000..461a40a3
+--- /dev/null
++++ b/crates/victory-gpu/src/recomp_writer.rs
+@@ -0,0 +1,138 @@
++//! Recompiled writers: a replaced title function's stores land where the
++//! runtime wants them (`VICTORY_RECOMP_WRITERS=1`, off by default;
++//! `docs/recomp.md`, milestone 3).
++//!
++//! A title function that fills a buffer the card has a copy of makes the
++//! runtime open the block on its first write: one guard fault (the exception,
++//! the protection change) for every store, then the copy at the submission.
++//! The same function, recompiled into the DLL the loader runs (milestone 1),
++//! can make the store into the runtime's *own* address of the same pages
++//! ([`crate::inplace::beside_page`], which no guard covers) and tell the
++//! block that it was written ([`crate::watch::writer_wrote`]): the bytes are
++//! in the block, the card's copy takes them, and nothing faulted.
++//!
++//! The two are the same physical pages — a view of the section the title's
++//! page pool is made of — so the title reads what the writer wrote at its own
++//! address, and no copy stands between. This is why the target is that view
++//! and not an upload buffer of its own: the title reads these bytes back, and
++//! a second copy would be the runtime's to keep in step.
++//!
++//! The DLL's store helpers (`st8`..`st64` in its `recomp_runtime.h`) ask
++//! [`map`] where to write and tell [`wrote`] afterwards. The loader hands the
++//! DLL this table when it loads it (`recomp_writer_install`), and the table is
++//! null unless the switch is on: then every store goes where it always did,
++//! and the recompiled function is the only difference.
++
++use std::ffi::c_void;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++/// The ABI this table speaks (`recomp_writer.h`'s `RECOMP_WRITER_ABI`).
++const ABI: u32 = 1;
++
++/// What the DLL's store helpers see. The layout is the DLL header's
++/// `RecompWriterHooks`, and `size` is checked there before a store asks.
++#[repr(C)]
++pub struct WriterHooks {
++    abi: u32,
++    size: u32,
++    /// Our address for `[address, address + len)`, or null when no guard
++    /// covers it (write it where it is).
++    map: extern "C" fn(u64, u32) -> *mut c_void,
++    /// The bytes are in at `address`: tell its block.
++    wrote: extern "C" fn(u64, u32),
++}
++
++static HOOKS: WriterHooks = WriterHooks {
++    abi: ABI,
++    size: std::mem::size_of::<WriterHooks>() as u32,
++    map,
++    wrote,
++};
++
++/// Stores asked about, their bytes, the ones no guard covered, and the ones
++/// told as written.
++static ASKED: AtomicU64 = AtomicU64::new(0);
++static BYTES: AtomicU64 = AtomicU64::new(0);
++static PLAIN: AtomicU64 = AtomicU64::new(0);
++static TOLD: AtomicU64 = AtomicU64::new(0);
++
++/// Whether recompiled writers are on: `VICTORY_RECOMP_WRITERS=1` (off
++/// otherwise, including `0`). Read once: every store of a replaced function
++/// asks, and the environment is a lock.
++fn on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_RECOMP_WRITERS").is_some_and(|value| value == "1"))
++}
++
++/// The table the loader hands a writer DLL, or null when the switch is off.
++pub fn hooks() -> *mut c_void {
++    if !on() {
++        return std::ptr::null_mut();
++    }
++    &HOOKS as *const WriterHooks as *mut c_void
++}
++
++/// Where a recompiled store of `len` bytes at `address` should go: the
++/// runtime's own address of the block, or null when the block is not guarded
++/// and the store goes where the title has it.
++extern "C" fn map(address: u64, len: u32) -> *mut c_void {
++    if !on() {
++        return std::ptr::null_mut();
++    }
++    let len = len.max(1) as usize;
++    match crate::watch::writer_beside(address as usize, len) {
++        Some(host) => {
++            ASKED.fetch_add(1, Relaxed);
++            BYTES.fetch_add(len as u64, Relaxed);
++            host as *mut c_void
++        }
++        None => {
++            PLAIN.fetch_add(1, Relaxed);
++            std::ptr::null_mut()
++        }
++    }
++}
++
++/// A recompiled store has been made at `address`: the block's bytes are in,
++/// and the next asking takes it as written.
++extern "C" fn wrote(address: u64, _len: u32) {
++    if !on() {
++        return;
++    }
++    crate::watch::writer_wrote(address as usize);
++    TOLD.fetch_add(1, Relaxed);
++}
++
++/// One line for the log: what the writers did since the start.
++pub(crate) fn report() -> String {
++    if !on() {
++        return "off (VICTORY_RECOMP_WRITERS=1 turns them on)".to_owned();
++    }
++    format!(
++        "{} stores through a recompiled writer ({} bytes), {} not guarded; {} blocks told as written",
++        ASKED.load(Relaxed),
++        BYTES.load(Relaxed),
++        PLAIN.load(Relaxed),
++        TOLD.load(Relaxed)
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_table_s_layout_is_the_dll_header_s() {
++        // `recomp_writer.h`: unsigned abi, unsigned size, two pointers.
++        assert_eq!(std::mem::size_of::<WriterHooks>(), 24);
++        assert_eq!(HOOKS.abi, ABI);
++        assert_eq!(HOOKS.size, 24);
++    }
++
++    #[test]
++    fn nothing_guarded_is_stored_where_the_title_has_it() {
++        // No guard has been taken in a test process: the map answers null, so
++        // the store goes to the address the title gave, and nothing is marked.
++        assert!(crate::watch::writer_beside(0x7000_0000_0000, 4).is_none());
++    }
++}
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index cc99f499..0789de89 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -2166,6 +2166,49 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) ->
+     Beside::Done
+ }
+ 
++/// Our own address of the bytes at `[at, at + len)` of a guarded block, for a
++/// recompiled writer (`crate::recomp_writer`): the store goes to the runtime's
++/// view of the same pages, which no guard covers. `None` when no guard covers
++/// the range, or the block has no other view: then the writer stores it where
++/// the title has it, as before. The caller stores, then calls
++/// [`writer_wrote`].
++pub(crate) fn writer_beside(at: usize, len: usize) -> Option<usize> {
++    let block = at / BLOCK;
++    let len = len.max(1);
++    // One block: the address is in the view of that block's page, and the
++    // whole store has to be too.
++    if at / BLOCK != (at + len - 1) / BLOCK {
++        return None;
++    }
++    if !light() || !view_guard() || !guards_any(at, len) {
++        return None;
++    }
++    // The view stays while the title's pages do; the lock only keeps a
++    // mapping change from passing under the look for it.
++    let _reading = title_memory_reading_now()?;
++    let (page, _shown) = crate::inplace::beside_page(block * BLOCK)?;
++    Some(page + (at - block * BLOCK))
++}
++
++/// A recompiled writer stored at `at`: its block's bytes are in at every view
++/// of its page, so the next asking takes it as written, exactly as
++/// [`put_beside`] leaves a block it has written.
++pub(crate) fn writer_wrote(at: usize) {
++    let block = at / BLOCK;
++    let Some(_reading) = title_memory_reading_now() else {
++        return;
++    };
++    let Some((_, shown)) = crate::inplace::beside_page(block * BLOCK) else {
++        return;
++    };
++    for view in shown.iter().filter(|&&view| view != 0) {
++        BESIDE.set(view / BLOCK);
++    }
++    for view in shown.iter().filter(|&&view| view != 0) {
++        PUBLISHED.clear(view / BLOCK);
++    }
++}
++
+ /// A faulting store of the title's leaves `block` as it is: whether it may be
+ /// left out (until that has been so often, since the block was taken, that
+ /// the faults cost more than opening it).
+diff --git a/crates/victory-hle/src/lib.rs b/crates/victory-hle/src/lib.rs
+index 13180876..f8f3a30c 100644
+--- a/crates/victory-hle/src/lib.rs
++++ b/crates/victory-hle/src/lib.rs
+@@ -29,6 +29,11 @@ pub use victory_gpu::replay;
+ 
+ #[cfg(windows)]
+ pub use victory_gpu::pipeline::known as known_pipelines;
++/// A recompiled writer's table (`docs/recomp.md`, milestone 3): the stores a
++/// replaced title function makes go to the runtime's own address of the blocks
++/// it writes. Null unless `VICTORY_RECOMP_WRITERS=1`.
++#[cfg(windows)]
++pub use victory_gpu::recomp_writer_hooks;
+ /// Renderer port #2's switch and marks, for the launcher.
+ #[cfg(windows)]
+ pub use victory_gpu::port_descriptors;
+diff --git a/crates/victory-loader/src/recomp/native.rs b/crates/victory-loader/src/recomp/native.rs
+index 47f91dd1..0ad273a1 100644
+--- a/crates/victory-loader/src/recomp/native.rs
++++ b/crates/victory-loader/src/recomp/native.rs
+@@ -97,6 +97,17 @@ pub struct Installed {
+ static ENTRIES: OnceLock<Vec<Installed>> = OnceLock::new();
+ static SLOT_BASE: AtomicUsize = AtomicUsize::new(0);
+ 
++/// The writer table a recompiled DLL's store helpers ask where to write
++/// (`docs/recomp.md`, milestone 3). Zero: none, and every store goes where
++/// the title has it. The runtime sets it before [`install`].
++static USER: AtomicUsize = AtomicUsize::new(0);
++
++/// Gives the next DLL loaded its writer table. Null (the default) leaves the
++/// DLL's stores as they are: a leaf DLL never asks.
++pub fn set_writer(pointer: *mut core::ffi::c_void) {
++    USER.store(pointer as usize, Ordering::Release);
++}
++
+ /// One bridge slot. `busy` is taken with `lock xchg`; the frame is written by
+ /// [`bridge`] and read by [`bridge_run`]. Everything the assembly addresses is
+ /// at a constant offset (`FRAME_OFF` and the `OFF_*` values below).
+@@ -463,6 +474,23 @@ mod win {
+             unsafe { FreeLibrary(module) };
+             return None;
+         }
++        // A writer DLL brings its own install: the table its store helpers
++        // ask where to write. One that does not is a leaf DLL and nothing
++        // changes. Called after the ABI checks, so a DLL this loader cannot
++        // run is never entered.
++        let install = get(b"recomp_writer_install\0");
++        if install != 0 {
++            // SAFETY: the DLL's own header declares
++            // `void recomp_writer_install(RecompWriterHooks *)`.
++            let install: unsafe extern "C" fn(*mut core::ffi::c_void) =
++                unsafe { std::mem::transmute(install) };
++            let hooks = USER.load(Ordering::Acquire) as *mut core::ffi::c_void;
++            unsafe { install(hooks) };
++            println!(
++                "recomp native: {path} takes a writer table, {}",
++                if hooks.is_null() { "off" } else { "on" }
++            );
++        }
+         // SAFETY: the table has `count` entries, as the DLL's header says.
+         let table = unsafe { std::slice::from_raw_parts(table_ptr, count) };
+         Some(Dll {
+-- 
+2.56.0.windows.2
+

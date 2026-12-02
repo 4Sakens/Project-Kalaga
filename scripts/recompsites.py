@@ -88,6 +88,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="frames the run measured: own-open ns become ms a frame")
     parser.add_argument("--top", type=int, default=20)
     parser.add_argument("--json", action="store_true", help="the ranked tables as JSON")
+    parser.add_argument("--chain", action="store_true",
+                        help="after the table, the D3D12.X calls each of the top functions makes")
     args = parser.parse_args(argv)
 
     if not args.file.is_file():
@@ -100,12 +102,28 @@ def main(argv: list[str] | None = None) -> int:
 
     ranked = sorted(functions.items(), key=lambda kv: kv[1]["ns"], reverse=True)
     per_frame = (lambda ns: ns / 1e6 / args.frames) if args.frames else None
+
+    def chain_of(key: tuple) -> list[tuple[str, int]]:
+        """The D3D12.X methods the sampled call sites attribute to this function.
+
+        The meter samples the stack at the method, not at the title's entry, so
+        this is what the function calls, not who calls the function: the hot
+        list has no caller attribution.
+        """
+        module, begin, _end = key
+        if module != "." or not begin:
+            return []
+        return sorted(
+            ((api, n) for (api, m, b), n in calls.items() if m == "." and b == begin),
+            key=lambda pair: pair[1], reverse=True,
+        )
     if args.json:
         out = {
             "functions": [
                 {**describe(key), "faults": row["faults"], "open_ms": row["ns"] / 1e6,
                  "opened": row["opened"], "sites": sorted(row["sites"]),
-                 "open_ms_per_frame": per_frame(row["ns"]) if per_frame else None}
+                 "open_ms_per_frame": per_frame(row["ns"]) if per_frame else None,
+                 "chain": [{"api": api, "samples": n} for api, n in chain_of(key)]}
                 for key, row in ranked
             ],
             "instructions": [
@@ -143,6 +161,16 @@ def main(argv: list[str] | None = None) -> int:
         rest = ranked[args.top:]
         print(f"  ... {len(rest)} more: {sum(r['faults'] for _, r in rest):,} faults, "
               f"{sum(r['ns'] for _, r in rest) / 1e6:,.1f} ms")
+
+    if args.chain:
+        print("\nthe D3D12.X calls each of the top functions makes (sampled 1 in 16;\n"
+              "a method with no row here may still be called, just not sampled):")
+        for key, row in ranked[: args.top]:
+            calls_made = chain_of(key)
+            if not calls_made:
+                continue
+            made = "; ".join(f"{api} {n:,}" for api, n in calls_made)
+            print(f"  {label(key):>26} {row['faults']:9,} faults  {made}")
 
     print("\nthe busiest instructions:")
     print(f"  {'instruction':>30} {'in function':>26} {'faults':>9} {'ms':>9}")

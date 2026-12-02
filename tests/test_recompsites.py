@@ -36,6 +36,7 @@ f 0x188430 0x1884a8 0x188470 4 400000 4 . 0x188470
 f 0 0 0 100233 1501750000 100233 victory-image-cb71456919aada87.dll 0x1c96b
 f 0 0 0 7 70000 7 victory-image-cb71456919aada87.dll 0x1c365
 c Map 0xba3770 0xba37a0 0xba3781 4948
+c Map 0x188430 0x1884a8 0x18849c 64
 c SetGraphicsRootDescriptorTable 0x4d9efd0 0x4d9f200 0x4d9f040 12
 """
 
@@ -80,6 +81,17 @@ class Reader(unittest.TestCase):
         # 1,501.75 ms of it outside every title image over 120 frames.
         self.assertIn("12.51", out)
 
+    def test_the_chain_names_the_calls_a_function_makes(self):
+        functions, _, calls, _ = recompsites.parse(_write(SITES))
+        row = functions[(".", 0x188430, 0x1884A8)]
+        self.assertEqual(row["faults"], 13_037)
+        # The call samples that name this function are its chain.
+        self.assertEqual([(a, n) for (a, m, b), n in calls.items() if b == 0x188430], [("Map", 64)])
+        code, out = self.read(SITES, "--chain")
+        self.assertEqual(code, 0)
+        self.assertIn("the D3D12.X calls each of the top functions makes", out)
+        self.assertIn("Map 64", out)
+
     def test_json_holds_every_table(self):
         code, out = self.read(SITES, "--json")
         self.assertEqual(code, 0)
@@ -90,6 +102,10 @@ class Reader(unittest.TestCase):
         self.assertEqual(len(data["instructions"]), 4)
         self.assertEqual(data["calls"][0]["api"], "Map")
         self.assertEqual(data["functions"][0]["open_ms"], 1_501.75)
+        # Every function carries the chain, empty where no sample landed.
+        self.assertTrue(all("chain" in row for row in data["functions"]))
+        by_label = {row["label"]: row for row in data["functions"]}
+        self.assertEqual(by_label["-+0x188430"]["chain"], [{"api": "Map", "samples": 64}])
 
     def test_an_empty_file_is_an_error_not_an_empty_table(self):
         code, out = self.read("# nothing yet\n")
