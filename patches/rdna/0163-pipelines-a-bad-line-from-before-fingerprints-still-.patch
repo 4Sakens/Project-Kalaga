@@ -1,4 +1,4 @@
-From b232f7c8020c0ce77bb8d48492879244bad378ec Mon Sep 17 00:00:00 2001
+From f4203a00bf7736a7b030358bb88a875121ec2345 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Wed, 2 Dec 2026 11:44:43 -0500
 Subject: [PATCH] pipelines: a bad line from before fingerprints still keeps
@@ -46,9 +46,9 @@ of the same prefix with this against the play in one booking
 pipeline: refused [compute 39f0e9aeb156a61c]".
 ---
  apps/victory/src/warm.rs                 |  9 +++---
- crates/victory-gpu/src/pipeline/known.rs | 38 +++++++++++++++++++++++-
+ crates/victory-gpu/src/pipeline/known.rs | 36 +++++++++++++++++++++++-
  crates/victory-gpu/src/pipeline/make.rs  | 10 +++----
- 3 files changed, 45 insertions(+), 12 deletions(-)
+ 3 files changed, 43 insertions(+), 12 deletions(-)
 
 diff --git a/apps/victory/src/warm.rs b/apps/victory/src/warm.rs
 index c2a03138..67b5e182 100644
@@ -73,7 +73,7 @@ index c2a03138..67b5e182 100644
      let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
      let early: HashSet<&str> = early.lines().collect();
 diff --git a/crates/victory-gpu/src/pipeline/known.rs b/crates/victory-gpu/src/pipeline/known.rs
-index 52642a73..3b17630a 100644
+index 52642a73..db672ab6 100644
 --- a/crates/victory-gpu/src/pipeline/known.rs
 +++ b/crates/victory-gpu/src/pipeline/known.rs
 @@ -35,6 +35,8 @@ mod writer;
@@ -94,7 +94,7 @@ index 52642a73..3b17630a 100644
      });
      all
  }
-@@ -257,6 +259,25 @@ pub fn fingerprint() -> String {
+@@ -257,6 +259,23 @@ pub fn fingerprint() -> String {
      h.finalize().to_hex()[..16].to_owned()
  }
  
@@ -105,9 +105,7 @@ index 52642a73..3b17630a 100644
 +/// from another translator or another driver is tried again (0136). A line
 +/// from before them is `{key} …` and cannot be pinned on another one, so it
 +/// stays, as it did before 0136 — even one whose program has since been seen
-+/// to compile, which a run then dispatches every frame.  On this card that
-+/// one is 70-85 ms of the 4K frame, so the play build's frame depends on the
-+/// line staying.
++/// to compile, which a run then dispatches every frame.
 +pub fn bad_key<'a>(line: &'a str, print: &str) -> Option<&'a str> {
 +    let (of, rest) = line.split_once(' ')?;
 +    if of == print {
@@ -120,7 +118,7 @@ index 52642a73..3b17630a 100644
  /// The translations of earlier runs are in `dir` (the pipeline library is
  /// not used: what is made here is the driver's to keep).
  pub fn use_translations(dir: PathBuf) {
-@@ -571,4 +592,19 @@ mod tests {
+@@ -571,4 +590,19 @@ mod tests {
          assert_eq!(seen, [(5, 9, 37, 4)]);
          let _ = std::fs::remove_dir_all(&dir);
      }
