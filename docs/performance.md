@@ -2617,8 +2617,20 @@ does, and at 1.1 dispatches a frame it is 85 ms of the 4K frame that build does 
 
 with "dropped 1.0/frame without a host pipeline: refused [compute 39f0e9aeb156a61c]". The
 prefix that measured 4.9-5.3 without it measures the play's frame with it; the title's
-compute pass is refused again, as the play build refuses it. **The arm is the h1d prefix
-(0130+0148+0132+0136), not the tip**: the full series with 0163 has not been run.
+compute pass is refused again, as the play build refuses it. **The arm is the h1d prefix (0130+0148+0132+0136)**; the tip with 0163 is stage 12.
+
+#### Stage 12, the tip with 0163 against the play (2026-12-02)
+
+The whole series with the fix, not the prefix: `D:/VIctory-RDNA-amtest` is the tip
+(`0e62d4fb` — 0160 plus 0161/0162) with 0163 on top, built in the booking. One booking
+(`logs/measure-regress12.log`, same preset and save per launch):
+
+| arm | fps (h2h median) | ms | draws | preparing | card busy |
+|---|---|---|---|---|---|
+| play | **8.4** | 119.4 | 3849 | 37.7 | 94 % |
+| tip + 0163 | **8.7** | 115.1 | 3856 | 38.6 | 94 % |
+
+The whole series with 0163 is the play's frame in this booking (**8.7** against **8.4** — 0.3 fps and 4.3 ms the better): 0136's step was the series' remaining 4K excess, and the row's goal is met at 4K. `cargo` was up in both arms (`contended=2`), so the pair is a lower bound for both.
 
 ### The RT-only skip A/B: not taken, -18.1 %
 
@@ -2659,8 +2671,7 @@ shores), 0138 on is 0.3 fps faster and removes a 35 ms card wait, and the rest �
 a frame, 0137-0140 another 1.5 — has no switch of its own (stage 5's scaling puts the
 series' remaining excess in per-pixel work). What is left is the title's own work, and it is
 conditional: on a cache with no legacy line a fresh install still makes the program and
-still pays for it — the pass the play build silently skipped, not slow code; and the full
-series with 0163 has not been run, only the prefix.
+still pays for it — the pass the play build silently skipped, not slow code; and the tip with 0163 runs **8.7** against the play's **8.4** (stage 12).
 
 **The series' numbering moved while this was written:** `patches/rdna` holds **140
 patches through 0163** (0153-0160 landed from other chats; 0161 is the frame generation
