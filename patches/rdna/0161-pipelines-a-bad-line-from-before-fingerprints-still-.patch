@@ -1,0 +1,130 @@
+From 88e25beca0143578cc8fa94dd552375e89989449 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Wed, 2 Dec 2026 11:44:43 -0500
+Subject: [PATCH] pipelines: a bad line from before fingerprints still keeps
+ its program out
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`warm-bad.txt` lists the pipelines `victory warm` gave up on.  Before 0136 a
+line was `{key} …`; 0136 began reading `{fingerprint} {key} …` and keeps a
+line only when the fingerprint is this translator's and this driver's, so
+every line written before it reads as another's and its program is tried
+again in every run.
+
+The one line on this machine is 48 bytes from 11-28:
+
+    0743af219ca9056114e8d5aa6f099523 hung for 180 s
+
+the compute program 0136 was written for (shader 39f0e9aeb156a61c, a loop
+header with 222 predecessors).  The title dispatches it 1.1 times a frame.
+Play (0130+0148) and the prefix through 0135 refuse it and count it dropped;
+with 0136 the host pipeline is made 6 s into the run and bound at frame 1707,
+and the 4K frame goes from 8.4 fps (118.4 ms) to 4.9-5.3 (188-203 ms).
+
+The JOIN pass is not what costs.  On 0130+0148+0132+0136, VICTORY_SPLIT_JOINS=0
+is 5.2 fps against 5.2 at the default width 4, and keeping JOIN to compute
+stages on the whole range's base is 4.7 (210.4 ms) — the base's own number.
+It is the program: 65-85 ms of the 4K frame.
+
+A line with no fingerprint in it cannot be pinned on another translator or
+driver — 32 hex characters, where a fingerprint is 16 — so it stays, as it
+did before 0136; a line written since is still tried again under another
+fingerprint, and deleting the file still retries everything.
+
+Tested: cargo test -p victory-gpu --lib a_bad_line_says_whose_it_is; a 4K run
+of the same prefix with this (logs/measure-regress10.log): 10.5 fps (95.2 ms,
+a contended arm, so a lower bound) with "dropped 1.0/frame without a host
+pipeline: refused [compute 39f0e9aeb156a61c]".
+---
+ apps/victory/src/warm.rs                 |  6 ++---
+ crates/victory-gpu/src/pipeline/known.rs | 33 ++++++++++++++++++++++++
+ crates/victory-gpu/src/pipeline/make.rs  |  5 +---
+ 3 files changed, 36 insertions(+), 8 deletions(-)
+
+diff --git a/apps/victory/src/warm.rs b/apps/victory/src/warm.rs
+index c2a03138..fbbf27ec 100644
+--- a/apps/victory/src/warm.rs
++++ b/apps/victory/src/warm.rs
+@@ -54,10 +54,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+     // translator or another driver is tried again.)
+     let bad: HashSet<&str> = bad
+         .lines()
+-        .filter_map(|l| {
+-            let (of, rest) = l.split_once(' ')?;
+-            (of == fingerprint).then(|| rest.split(' ').next()).flatten()
+-        })
++        .filter(|l| !l.trim_start().starts_with('#'))
++        .filter_map(|l| known::bad_key(l, &fingerprint))
+         .collect();
+     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+     let early: HashSet<&str> = early.lines().collect();
+diff --git a/crates/victory-gpu/src/pipeline/known.rs b/crates/victory-gpu/src/pipeline/known.rs
+index 52642a73..1e2e24a8 100644
+--- a/crates/victory-gpu/src/pipeline/known.rs
++++ b/crates/victory-gpu/src/pipeline/known.rs
+@@ -257,6 +257,24 @@ pub fn fingerprint() -> String {
+     h.finalize().to_hex()[..16].to_owned()
+ }
+ 
++/// The key a line of `warm-bad.txt` names, if this translator and driver
++/// should still skip it.
++///
++/// A line written since fingerprints came in is `{fingerprint} {key} …`: one
++/// from another translator or another driver is tried again (0136). A line
++/// from before them is `{key} …` and cannot be pinned on another one, so it
++/// stays: the 180 s `warm` gave it are in the file, and the compute program
++/// that line names (0743af219ca9056114e8d5aa6f099523) is dispatched 1.1 times
++/// a frame, which is 65 ms of the 4K frame once it is made.
++pub fn bad_key<'a>(line: &'a str, print: &str) -> Option<&'a str> {
++    let (of, rest) = line.split_once(' ')?;
++    if of == print {
++        return rest.split_whitespace().next();
++    }
++    // A key is 16 bytes of hex (32 characters), a fingerprint 8 (16).
++    (of.len() == 32 && of.bytes().all(|b| b.is_ascii_hexdigit())).then_some(of)
++}
++
+ /// The translations of earlier runs are in `dir` (the pipeline library is
+ /// not used: what is made here is the driver's to keep).
+ pub fn use_translations(dir: PathBuf) {
+@@ -571,4 +589,19 @@ mod tests {
+         assert_eq!(seen, [(5, 9, 37, 4)]);
+         let _ = std::fs::remove_dir_all(&dir);
+     }
++
++    #[test]
++    fn a_bad_line_says_whose_it_is() {
++        let print = "5ced183ab1e0b493";
++        let key = "0743af219ca9056114e8d5aa6f099523";
++        // From before fingerprints: it stays.
++        assert_eq!(bad_key(&format!("{key} hung for 180 s"), print), Some(key));
++        // Since them: kept under this fingerprint, tried again under another.
++        assert_eq!(bad_key(&format!("{print} {key} ended the compiler in a run"), print), Some(key));
++        assert_eq!(bad_key(&format!("0000000000000000 {key} hung for 180 s"), print), None);
++        // Nothing a key could be.
++        assert_eq!(bad_key("", print), None);
++        assert_eq!(bad_key("# a comment", print), None);
++        assert_eq!(bad_key("0743af219ca9056114e8d5aa6f09", print), None);
++    }
+ }
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index dd472cbb..247c936f 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -140,10 +140,7 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
+         listed
+             .lines()
+             .filter(|l| !l.trim_start().starts_with('#'))
+-            .filter_map(|l| {
+-                let (of, rest) = l.split_once(' ')?;
+-                (of == print).then(|| rest.split_whitespace().next()).flatten()
+-            })
++            .filter_map(|l| super::known::bad_key(l, &print))
+             .map(str::to_owned)
+             .collect()
+     });
+-- 
+2.56.0.windows.2
+
