@@ -295,9 +295,10 @@ speed claim**.
 - **In the game.** The diag build with the switch on booted to the boat with
   **19 of 19 recompiled functions active (0 refused)** in every launch — the
   load line lists their RVAs — and ran measured 400-frame windows without a
-  crash: four launches, 3,710–3,893 draws/frame.
+  crash: six launches across the two bookings, 3,710–3,893 draws/frame.
 - **The counters say which are called.** `logs/recomp-full-counts.txt`, written
-  as each run exited, has nineteen rows and the same five nonzero every time:
+  as each run exited, has nineteen rows and, in each file that was read, the
+  same five nonzero:
   `+0x4e95290` 428,478; `+0x596110` 111,668; `+0x4219e40` 4,066; `+0x7981d0`
   3,250; `+0x124c260` 69 — 547,531 calls in the last run, 393,838 in the
   first. The totals differ because the counter runs from install to exit, not
