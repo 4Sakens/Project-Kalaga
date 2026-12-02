@@ -279,7 +279,8 @@ none of them is a preset line:
    binary); the measured 9.9 fps is `D:/VIctory-RDNA-retail`. The patch
    applies cleanly to the play tree: apply it there,
    `python -m kalaga build --config logs\rdna-config.toml`, and check the
-   launch log for `lowest 0.5 (its dynamic resolution)`. Without that the
+   launch log for `lowest 0.5` (the line is `... its dynamic resolution)
+   (lowest 0.5) at title+0x28f1e7e: Done`). Without that the
    switch is ignored and the title stays at its default 2/3 -- quality's
    picture at quality's speed.
 2. **The shortcut's `--preset` must change.** `logs/play-rdna.cmd` passes
@@ -299,8 +300,9 @@ none of them is a preset line:
 The 9.9 fps is the diag build the booking had to use (it carries the
 scripted keys and the captures); a release build at this preset is not
 measured, and the shortcut runs release. Then
-`kalaga prepare --preset rx7600-rdna-retail` once, so the launch stops saying
-it was not prepared with this preset (0153 changes no shaders).
+`python -m kalaga prepare --preset rx7600-rdna-retail --config
+logs\rdna-config.toml` once, so the launch stops saying it was not prepared
+with this preset (0153 changes no shaders).
 Quality stays one line away for stills. If the user would rather keep the
 fixed 1,440-line world and accept 7 fps, quality is the answer instead --
 but on this PC the 5-7 % of sharpness buys 28-48 % of frame rate, which is
