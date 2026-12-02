@@ -159,7 +159,10 @@ does about pacing is what the runtime can do:
 The booking ran 2026-12-01 22:42 to 23:38: six launches of 525 s each, all
 `dirty=0` (no second `victory.exe` ever ran), all reached the world, no
 device removal and no crash line in any log. Each row is one run's h2h
-window (world+60 s to +300 s, 42-45 of the five-second reports):
+window (world+60 s to +300 s, 42-45 of the five-second reports). The six
+logs are `logs/victory-20261201-{224519,225414,230312,231210,232107,233004}.log`,
+and `python scripts/h2h.py read --window-after 60 --window 240 <log>` prints
+any row again:
 
 | Arm | fps | ms/frame | p99 (spread) | on the GPU (wait) | preparing | card busy | VRAM, in use / budget |
 |---|---|---|---|---|---|---|---|
@@ -201,16 +204,19 @@ Two checks that the arms are what they say:
   arms hold, so presents are priced the same everywhere.
 
 The title does not log the scale its dynamic resolution picks. The
-independent evidence that R actually renders fewer lines is the GPU wait
-halving (13.1 -> 6.6 ms) and the card's busy falling to 71-73 %: those are
-about the ratio of the two pixel counts (0.5^2 against 0.67^2, 0.56), and
-nothing else in the arm changed. It also submits fewer draws (3,529-3,611
-against 3,818-3,858), because the title culls and picks LODs against the
-render size -- its own cost, not a switch of ours.
+independent evidence that R renders fewer lines is the submit thread's wait
+for the card halving (13.1 -> 6.6 ms, a 0.50 ratio against the two pixel
+counts' 0.56) and the card's busy falling 87.5 -> 72.5 %. The wait moves
+with the pixels; the busy does not, because the card stops being saturated.
 
-At 72 % busy the card is no longer the wall. What sets the 100 ms frame is
-the title's own loop now: 30 ms of preparing is the submit thread's share,
-and no resolution setting can spend the rest.
+At 72 % busy about 72 ms of the 100 ms frame is still card work, but there
+is headroom now. A higher floor would spend some of it and buy sharpness --
+that is the dynamic range the preset leaves the title -- and at this PC's
+frame times the title sits at the floor.
+
+R also submits fewer draws (3,529-3,611 against 3,818-3,858). The arms are
+separate launches, so that is an observation, not a measured consequence of
+the scale; the title may cull and pick LODs against the render size.
 
 ### The picture
 
@@ -283,14 +289,18 @@ none of them is a preset line:
    not the same thing: without `--config logs\rdna-config.toml` it reads the
    repo's `kalaga.toml` and launches the old `D:\VIctory` fork.
 3. **The play config's overrides stay.** Its `[launch.extra_env]` sets seven
-   keys over the preset. Six match the measured arm (the pool threads, the
-   ask gap, the key map, the glyphs and the save folder); the seventh is
-   visual: `VICTORY_AMBIENT_SPECULAR=0` where the measured arm ran the
-   preset's 1 (no colored specular in shadowed surfaces). Either clear that
-   line for the measured picture or accept the difference.
+   keys over the preset. Four match the measured arm by value (the pool
+   threads, the ask gap, the key map); two are paths the arm also sets, to
+   its own save and glyphs; the seventh is visual:
+   `VICTORY_AMBIENT_SPECULAR=0` where the measured arm ran the preset's 1
+   (no colored specular in shadowed surfaces). Either clear that line for
+   the measured picture or accept the difference.
 
-Then `kalaga prepare --preset rx7600-rdna-retail` once, so the launch stops
-saying it was not prepared with this preset (0153 changes no shaders).
+The 9.9 fps is the diag build the booking had to use (it carries the
+scripted keys and the captures); a release build at this preset is not
+measured, and the shortcut runs release. Then
+`kalaga prepare --preset rx7600-rdna-retail` once, so the launch stops saying
+it was not prepared with this preset (0153 changes no shaders).
 Quality stays one line away for stills. If the user would rather keep the
 fixed 1,440-line world and accept 7 fps, quality is the answer instead --
 but on this PC the 5-7 % of sharpness buys 28-48 % of frame rate, which is

@@ -120,9 +120,9 @@ _SERIES_X_4K = {
 # picks the scale above it by itself, as it does on the console. Its largest
 # render size is max(2/3, this) = 2/3, so the range is 1920x1080 to
 # 2560x1440: 2.07-3.69 Mpx, the console's own, not the fixed 0.67 (3.72).
-# Under this
-# PC's load it sits at the 1080-line floor. No VICTORY_RENDER_SCALE: that
-# would pin the scale and take the dynamic range away.
+# Under this PC's load it sits at the 1080-line floor. No
+# VICTORY_RENDER_SCALE: that would pin the scale and take the dynamic range
+# away.
 _SERIES_X_4K_RETAIL = {
     "VICTORY_OUTPUT": "3840x2160",
     "VICTORY_RENDER_SCALE_MIN": "0.5",
@@ -354,6 +354,32 @@ _FORK_PC_TEST = {
     "VICTORY_CARD_REHASH_RUNS": "1",
 }
 
+# The switches rx7600-rdna-quality carries, shared with the presets that
+# differ from it only in the picture (retail) or add opt-in features to it
+# (bestlight). The 4,608 MB texture cap stays: the play build's 0148 (the
+# live budget policy, crossducking/RAZDA4A-XEN #1) was A/B'd here for its
+# card-buffer half (512 -> 756 MB, docs/leonida-cpu.md), not for the texture
+# share. Dropping _EIGHT_GB_SERIES_X hands textures to 0148's 65 % of the
+# live budget; the 4K booking measured that under contention across
+# different scenes, not proven. The card-buffer cap is deliberately not
+# pinned: it is the measured one, so the live policy sizes it.
+# _SIX_CORES: 7.6 vs 6.8 fps median in the same boat scene on the 5600X;
+# VICTORY_ASK_GAP_KB=1024 on top: 8.6 (2026-11-28).
+# _WINDOW_SHAPE: the memory the crash report points at (4 GB of windows,
+# 2.6 GB of it whole cells nobody read).
+_RDNA_QUALITY_ENV = {
+    **_RDNA_COMMON, **_RDNA_FAST, **_EIGHT_GB_SERIES_X, **_SIX_CORES,
+    **_SMALL_CULL, **_WINDOW_SHAPE,
+    "VICTORY_ASK_GAP_KB": "1024",
+    # VICTORY_PC_KEYCAPS: the prompts show the keyboard's and the mouse's
+    # own keys while the keyboard layer is on (docs/pc-prompts.md).
+    "VICTORY_PC_KEYCAPS": "1",
+    # VICTORY_RESIDENCY_PRIORITY=0: this PC's 32 GB is over the 24 GiB gate,
+    # so the feature would switch itself on unproven (measured even:
+    # docs/performance.md, rdna 0141). Ask for it with 1.
+    "VICTORY_RESIDENCY_PRIORITY": "0",
+}
+
 PRESETS: dict[str, Preset] = {
     p.name: p
     for p in (
@@ -369,42 +395,20 @@ PRESETS: dict[str, Preset] = {
             summary="VIctory-RDNA, Series X at its 4K output drawn at 2/3: sharpest picture, HUD at its size",
             checkout="rdna",
             console="series-x",
-            # The 4,608 MB texture cap stays: the play build's 0148 (the live
-            # budget policy, crossducking/RAZDA4A-XEN #1) was A/B'd here for its
-            # card-buffer half (512 -> 756 MB, docs/leonida-cpu.md), not for the
-            # texture share. Dropping _EIGHT_GB_SERIES_X hands textures to 0148's
-            # 65 % of the live budget; the 4K booking measured that under contention
-            # across different scenes, not proven.
-            # The card-buffer cap is deliberately not pinned in this preset: it
-            # is the measured one, so the live policy sizes it.
-            # _SIX_CORES: 7.6 vs 6.8 fps median in the same boat scene on the
-            # 5600X; VICTORY_ASK_GAP_KB=1024 on top: 8.6 (2026-11-28).
-            # _WINDOW_SHAPE: the memory the crash report points at (4 GB of
-            # windows, 2.6 GB of it whole cells nobody read).
-            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K, **_EIGHT_GB_SERIES_X, **_SIX_CORES,
-            # VICTORY_PC_KEYCAPS: the prompts show the keyboard's and the
-            # mouse's own keys while the keyboard layer is on (docs/pc-prompts.md).
-                 **_SMALL_CULL, **_WINDOW_SHAPE, "VICTORY_ASK_GAP_KB": "1024",
-                 "VICTORY_PC_KEYCAPS": "1",
-            # VICTORY_RESIDENCY_PRIORITY=0: this PC's 32 GB is over the 24 GiB
-            # gate, so the feature would switch itself on unproven (measured
-            # even: docs/performance.md, rdna 0141). Ask for it with 1.
-                 "VICTORY_RESIDENCY_PRIORITY": "0"},
+            # The shared quality switches; the picture is the 4K output
+            # pinned at 0.67.
+            env={**_RDNA_QUALITY_ENV, **_SERIES_X_4K},
         ),
         Preset(
             name="rx7600-rdna-retail",
             summary="VIctory-RDNA, the retail Series X picture: the title's own dynamic resolution (1080-1440 lines) and its own upscaler to 4K",
             checkout="rdna",
             console="series-x",
-            # The quality preset's switches (its 6-core pools, window shape,
-            # small-object cull, key caps, 4,608 MB texture cap and the live
-            # card-buffer policy), with the picture the console actually
-            # shows: no fixed 0.67 scale, the title's dynamic resolution and
-            # its own upscaler to the 4K output (docs/retail-preset.md).
-            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K_RETAIL, **_RETAIL_PACING, **_EIGHT_GB_SERIES_X,
-                 **_SIX_CORES,
-                 **_SMALL_CULL, **_WINDOW_SHAPE, "VICTORY_ASK_GAP_KB": "1024",
-                 "VICTORY_PC_KEYCAPS": "1", "VICTORY_RESIDENCY_PRIORITY": "0"},
+            # The quality preset's switches (_RDNA_QUALITY_ENV), with the
+            # picture the console actually shows: no fixed 0.67 scale, the
+            # title's dynamic resolution and its own upscaler to the 4K output
+            # (docs/retail-preset.md).
+            env={**_RDNA_QUALITY_ENV, **_SERIES_X_4K_RETAIL, **_RETAIL_PACING},
         ),
         Preset(
             name="rx7600-rdna-balanced",
