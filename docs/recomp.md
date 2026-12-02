@@ -252,20 +252,23 @@ Fixing them took the pass rate from 14 of 32 to 19 of 32.
 ### What is shipped, and what is refused
 
 `recomp leaves` classifies the image: **5,708 leaf functions** of the 299,257
-`.pdata` functions (3,517 with vector code, 2,262,512 bytes), and rejects
+`.pdata` functions (3,517 of them with vector code; all 5,708 together are
+2,260,512 bytes), and rejects
 282,321 for calls, 6,324 for TLS, 2,209 for indirect branches, 2,136 for
 branches out, 349 for interrupts, 187 too small, 18 with no return and 5 whose
 branch target is inside the patch.
 
-Of the 32 largest vector leaves tested, **19 pass the differential test** and
-are the DLL this milestone runs. **7 are excluded** from it and are lifter
-defects, documented here rather than shipped: one write to a computed address
-(`+0x257ff90`), one fault (`+0x4dcdfc0`), and four vector-register mismatches
-(`+0x55d5ac0`, `+0x44820b0`, `+0x4482120`, `+0x226f500`) where a YMM lane the
-native code leaves alone is changed by the recompiled one. **6 are skipped**
-because the title's own function faults on the harness's generated inputs
-(`+0x562e560`, `+0x3a6f2b0`, `+0x4268830`, `+0x9b4370`, `+0x9bba70` and one
-more), which says nothing about the recompiled code.
+Of the 32 smallest vector leaves tested (36-92 bytes; `--top 32` orders by
+size, and a leaf must be 32-4096 bytes), **19 pass the differential test** and
+are the DLL this milestone runs (38-92 bytes). **7 are excluded** from it and
+are lifter defects, documented here rather than shipped: two faults
+(`+0x3ef2b00`, `+0x4dcdfc0`), one write to a computed address (`+0x257ff90`),
+and four vector-register mismatches (`+0x55d5ac0`, `+0x44820b0`,
+`+0x4482120`, `+0x226f500`) where a YMM lane the native code leaves alone is
+changed by the recompiled one. **6 are skipped** because the title's own
+function faults on the harness's generated inputs (`+0x55cb500`, `+0x562e560`,
+`+0x3a6f2b0`, `+0x4268830`, `+0x9b4370`, `+0x9bba70`), which says nothing about
+the recompiled code.
 
 ### The switch, and the counters
 
@@ -282,15 +285,27 @@ still leaves the measurement behind. The load line names every active entry:
 recomp native: 19 of 19 recompiled functions active (0 refused): 0x7981d0, ...
 ```
 
-The 19 functions are small (38-92 bytes) and none is on the boat's frame path,
-so the measured A/B is the check that turning them on costs nothing and
-changes nothing; **M1 makes no speed claim**.
+The 19 functions are small (38-92 bytes). Whether the boat's frame calls any
+of them is what the run's counter file answers; the measured A/B is the check
+that turning them on costs nothing and changes nothing, and **M1 makes no
+speed claim**.
 
-### Where this stands (2026-12-01, filled in after the run)
+### Where this stands (2026-12-01, before the run)
 
-- 19 of 19 verified functions active in a run that reached the world; the
-  counters show each of them called ([counts file]).
-- fps: [A arm] vs [B arm], same build, same booking (see the handoff row).
+- Installed offline, against the real image: the shipped DLL reports
+  "19 of 19 recompiled functions active (0 refused)", and the test checks each
+  entry's `jmp` and every trampoline's bytes and pointer. The loader's unit
+  tests (72) include one that calls through the bridge and checks the argument
+  and result registers and that the slot is free afterwards.
+- The in-game acceptance — boot to the boat, the counters, and an fps A/B of
+  the same build with the switch off and on in one booking — is **queued**
+  behind the shared game slot. This section is written before that run and
+  will be corrected with its numbers; it does not assume the outcome.
+- The milestone's "equivalence mode for K frames" is *substituted* by the
+  differential harness: per function, eight random trials comparing all
+  registers, all YMM state, the arithmetic flags, MXCSR and every changed byte
+  of memory. That is stronger evidence per function than comparing frames, but
+  it is a substitution and is named as one here.
 - Not started: M2 (calls between recompiled and native code, SEH, TLS,
   indirect calls), M3 (the instrumented hot list), M4/M5 (rewrites), M6
   (`kalaga recomp build`).

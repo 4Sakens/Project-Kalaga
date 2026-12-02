@@ -1,0 +1,167 @@
+From 7b5d083283401345b599d7208da2e17b0ade19bc Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Tue, 1 Dec 2026 22:24:29 -0500
+Subject: [PATCH] Recomp: free the bridge slot after the last read, and restore
+ MXCSR
+
+The audit found the one defect that could have corrupted the queued A/B: the
+helper cleared the slot's busy flag before the assembly had read the frame
+back out, so a second thread entering a recompiled function in that window
+could overwrite the registers the first call was about to restore. The slot is
+now freed by the assembly, after the last frame read (the slot sits exactly
+SLOT_SIZE below the call's stack, so one store does it), and bridge_run no
+longer touches it. The bridge test now checks the slot is free afterwards.
+
+Also: MXCSR is restored with ldmxcsr (it was saved and written back, never
+loaded); the entry index is stored as the four bytes it is, instead of eight
+that spilled into caller_rsp; the trampoline page is flushed once after it is
+written; a trampoline that cannot reach the image says so instead of counting
+as an anonymous refusal; Frame::saved_ret and the header's unused image hash
+are gone; and the two entry-table tests no longer depend on which runs first.
+---
+ crates/victory-loader/src/recomp/native.rs | 37 +++++++++++++++-------
+ 1 file changed, 25 insertions(+), 12 deletions(-)
+
+diff --git a/crates/victory-loader/src/recomp/native.rs b/crates/victory-loader/src/recomp/native.rs
+index d7da34ce..6a97383d 100644
+--- a/crates/victory-loader/src/recomp/native.rs
++++ b/crates/victory-loader/src/recomp/native.rs
+@@ -74,7 +74,6 @@ struct DllHeader {
+     count: u32,
+     ctx_size: u32,
+     patch_len: u32,
+-    image_hash: u64,
+     build: *const std::ffi::c_char,
+ }
+ 
+@@ -119,8 +118,6 @@ struct Frame {
+     /// The caller's RSP at the title function's entry (points at the return
+     /// address).
+     caller_rsp: u64,
+-    /// What was at `[caller_rsp]` before the sentinel.
+-    saved_ret: u64,
+ }
+ 
+ const FRAME_OFF: usize = std::mem::offset_of!(Slot, frame);
+@@ -131,8 +128,6 @@ const OFF_FLAGS: usize = 640;
+ const OFF_MXCSR: usize = 648;
+ const OFF_ENTRY: usize = 652;
+ const OFF_CALLER_RSP: usize = 656;
+-#[allow(dead_code)] // written through `Frame::saved_ret`; named for readers
+-const OFF_SAVED_RET: usize = 664;
+ 
+ /// The bridge: on entry RSP points at the pushed entry index, so RSP+8 is the
+ /// title function's entry stack pointer (`S`).
+@@ -181,7 +176,7 @@ unsafe extern "C" fn bridge() {
+         "mov r10, [rsp + 0x38]",
+         "mov [rcx + {frame} + 0x58], r10",
+         "mov r10, [rsp + 0x30]",
+-        "mov [rcx + {frame} + {entry}], r10",
++        "mov dword ptr [rcx + {frame} + {entry}], r10d",
+         // S, the title function's entry RSP (the return address).
+         "lea r10, [rsp + 0x48]",
+         "mov [rcx + {frame} + {caller}], r10",
+@@ -235,6 +230,7 @@ unsafe extern "C" fn bridge() {
+         "vmovups ymm13, [r10 + {frame} + {ymm} + 13*32]",
+         "vmovups ymm14, [r10 + {frame} + {ymm} + 14*32]",
+         "vmovups ymm15, [r10 + {frame} + {ymm} + 15*32]",
++        "ldmxcsr [r10 + {frame} + {mxcsr}]",
+         "push qword ptr [r10 + {frame} + {flags}]",
+         "popfq",
+         "mov rax, [r10 + {frame} + 0x00]",
+@@ -251,8 +247,12 @@ unsafe extern "C" fn bridge() {
+         "mov r13, [r10 + {frame} + 0x68]",
+         "mov r14, [r10 + {frame} + 0x70]",
+         "mov r15, [r10 + {frame} + 0x78]",
+-        // r10 last, then back to S through an rsp-relative read.
++        // r10 last, then the slot is free again — after every byte of its
++        // frame has been read, so the next caller cannot overwrite a frame
++        // this one still needs. The slot sits exactly SLOT_SIZE below this
++        // call's stack.
+         "mov r10, [r10 + {frame} + 0x50]",
++        "mov qword ptr [rsp - {slot_size}], 0",
+         "mov rsp, [rsp + {frame} + {caller} - {slot_size}]",
+         "ret",
+         base = sym SLOT_BASE,
+@@ -318,7 +318,6 @@ extern "C" fn bridge_run(slot: *mut Slot) -> *mut Slot {
+     // SAFETY: `caller_rsp` is the title stack pointer the bridge captured, and
+     // `[caller_rsp]` is this call's return address slot.
+     let return_address = unsafe { (caller_rsp as *const u64).read_unaligned() };
+-    frame.saved_ret = return_address;
+     unsafe { (caller_rsp as *mut u64).write_unaligned(0) };
+ 
+     // SAFETY: the DLL's table says this address is a recompiled function of
+@@ -339,7 +338,6 @@ extern "C" fn bridge_run(slot: *mut Slot) -> *mut Slot {
+     frame.mxcsr = ctx.mxcsr;
+     // SAFETY: `ctx.v` is sixteen 32-byte vectors, the same shape as `ymm`.
+     frame.ymm = unsafe { std::mem::transmute_copy(&ctx.v) };
+-    slot_ref.busy.store(0, Ordering::Release);
+     slot
+ }
+ 
+@@ -460,7 +458,6 @@ mod win {
+                 count: header.count,
+                 ctx_size: header.ctx_size,
+                 patch_len: header.patch_len,
+-                image_hash: header.image_hash,
+                 build: header.build,
+             },
+             table: table.to_vec(),
+@@ -593,6 +590,7 @@ mod win {
+             let trampoline = page + entries.len() * 16;
+             let rel = trampoline as i64 - (base + rva + PATCH) as i64;
+             if !(-0x8000_0000..0x8000_0000).contains(&rel) {
++                println!("recomp native: no trampoline within 2 GiB of image+{:#x}", entry.rva);
+                 refused += 1;
+                 continue;
+             }
+@@ -643,6 +641,12 @@ mod win {
+         if entries.is_empty() {
+             return 0;
+         }
++        // The trampolines were just written; publish them to instruction
++        // fetch before any entry can jump to one.
++        // SAFETY: our own page, `entries.len()` × 16 bytes used.
++        unsafe {
++            FlushInstructionCache(GetCurrentProcess(), page as *const _, entries.len() * 16 + 8);
++        }
+         IMAGE_BASE.store(base, Ordering::Release);
+         IMAGE_SIZE.store(size as u64, Ordering::Release);
+         let count = entries.len();
+@@ -858,8 +862,7 @@ mod tests {
+         assert_eq!(OFF_FLAGS, 640);
+         assert_eq!(OFF_ENTRY, 652);
+         assert_eq!(OFF_CALLER_RSP, 656);
+-        assert_eq!(OFF_SAVED_RET, 664);
+-        assert!(FRAME_OFF + OFF_SAVED_RET + 8 <= SLOT_SIZE);
++        assert!(FRAME_OFF + OFF_CALLER_RSP + 8 <= SLOT_SIZE);
+     }
+ 
+     #[test]
+@@ -897,6 +900,12 @@ mod tests {
+         };
+         assert!(!slots.is_null());
+         SLOT_BASE.store(slots as usize, Ordering::Release);
++        // The real-image test also installs a table; with --include-ignored
++        // it may run first, and this one is then meaningless.
++        if ENTRIES.get().is_some() {
++            eprintln!("another test installed the entry table; this one is skipped");
++            return;
++        }
+         let _ = ENTRIES.set(vec![Installed {
+             rva: 0x1000,
+             end: 0x1080,
+@@ -909,6 +918,10 @@ mod tests {
+         let sum = unsafe { call_bridge(2, 3) };
+         assert_eq!(sum, 5);
+         assert_eq!(calls(), vec![(0x1000, 1)]);
++        // The slot must be free again once the call has returned, or the next
++        // thread to enter a recompiled function spins forever.
++        let first_slot = SLOT_BASE.load(Ordering::Acquire) as *const u32;
++        assert_eq!(unsafe { first_slot.read() }, 0, "the slot was not released");
+     }
+ 
+     #[cfg(windows)]
+-- 
+2.56.0.windows.2
+
