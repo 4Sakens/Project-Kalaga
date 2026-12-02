@@ -587,7 +587,9 @@ def main(argv: list[str] | None = None) -> int:
 
     same = common(sub.add_parser("same", help="run one build N times"))
     same.add_argument("--config", required=True, type=Path)
-    same.add_argument("--input", required=True, type=Path)
+    same.add_argument("--input", type=Path,
+                      help="the input tape to replay; without one the window is "
+                           "measured from the save's own view")
     same.add_argument("--runs", type=int, default=5)
     same.add_argument("--record", action="store_true",
                       help="write the tape first, inside the same booking")
@@ -598,7 +600,9 @@ def main(argv: list[str] | None = None) -> int:
     ab = common(sub.add_parser("ab", help="run build A and build B interleaved"))
     ab.add_argument("--a", required=True, type=Path)
     ab.add_argument("--b", required=True, type=Path)
-    ab.add_argument("--input", required=True, type=Path)
+    ab.add_argument("--input", type=Path,
+                    help="the input tape to replay; without one the window is "
+                         "measured from the save's own view")
     ab.add_argument("--runs", type=int, default=4)
     ab.add_argument("--label-a", default="A")
     ab.add_argument("--label-b", default="B")
@@ -611,6 +615,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _tape(args) -> int:
+    # A tape is optional for `same` and `ab`: replaying one is how a run keeps
+    # its camera path fixed, but a window measured from the save's own view is
+    # comparable too, and is the only thing available when the tape was
+    # recorded against a different launch state.
+    if args.input is None:
+        return 0
     if not args.input.is_file():
         print(f"bench: no input tape at {args.input}; run `bench.py record` first",
               file=sys.stderr)

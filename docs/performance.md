@@ -1382,6 +1382,18 @@ python scripts/bench.py ab --a logs/rdna-config.base.toml \
     --b logs/rdna-config.patch.toml --input logs/bench-input.txt --runs 4
 ```
 
+### When there is no tape
+
+`--input` is optional for `same` and `ab`. Without it no replay runs, and the
+window measures what the save shows once it settles. That is the right choice
+for an A/B whose two arms are the same build with a switch flipped: a tape is
+frame-indexed from the launch it was recorded on, so a tape recorded from a
+different save (or a different spawn point) replays its camera route somewhere
+else, the window then sits under 1,000 draws and the run is void — which is
+what happened to the first recomp A/B on 2026-12-02 (`recomp-m1`: 474
+draws/frame, no measured run). Without a tape the same save gives the same
+resting view for both arms, and the 5.6-8.5 fps spread above still applies.
+
 Rules that keep runs comparable: one diag build per booking (the bench line
 and `VICTORY_KEYS` are diagnostics-only); the same data copy
 (`logs/pc-data-bench`, never `logs/pc-data`); the same preset; the first
