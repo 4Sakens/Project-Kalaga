@@ -267,8 +267,10 @@ branch target is inside the patch.
 
 Of the 32 smallest vector leaves first tested (36-92 bytes; `--top 32` orders
 by size, and a leaf must be 32-4096 bytes), 19 passed and 13 were excluded: 8
-faulted in the title's own code on the generated inputs, 2 were the harness's
-stack window and pointer alignment, and 5 were lifter defects. Re-run on the
+faulted in the title's own code on the generated inputs (`+0x562e560`,
+`+0x3a6f2b0`, `+0x4268830`, `+0x9b4370`, `+0x9bba70`), 2 were the harness's
+stack window and pointer alignment, 5 were lifter defects and 1 was the
+compare flag model (`+0xbe5660`). Re-run on the
 **top 64** with 8 random trials each (2026-12-02), the same population gives
 **51 pass and 13 skips**: the 13
 skips are access violations in the title's own code on the generated inputs
@@ -386,7 +388,8 @@ speed claim**.
 
 ### Where this stands (2026-12-02, measured)
 
-- **In the game.** The diag build booted to the boat with **19 of 19
+- **In the game.** The diag build, whose DLL held the 19 functions that had
+  passed at the time (2026-11-30), booted to the boat with **19 of 19
   recompiled functions active (0 refused)** in each of the three launches that
   had the switch on — the load line lists their RVAs — and every measured
   400-frame window of the six launches (three off, three on) ran without a
@@ -429,7 +432,8 @@ speed claim**.
   optional now (`docs/performance.md`, "When there is no tape").
 - **Equivalence** is the differential harness: eight random trials per
   function, comparing all registers, all YMM state, the arithmetic flags,
-  MXCSR and every changed byte of memory — 19 of 19. The milestone's
+  MXCSR and every changed byte of memory — 19 of 19 then; the top 64 with the
+shipping DLL is 51 of 51 now (above). The milestone's
   "equivalence mode on the same inputs for K frames" *in the game* is
   substituted by that; it is a substitution and is named as one.
 - **Where M2 starts, measured offline.** The leaf gate is what bounds M1 —
