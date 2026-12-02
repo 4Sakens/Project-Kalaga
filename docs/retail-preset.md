@@ -303,6 +303,7 @@ measured, and the shortcut runs release. Then
 `python -m kalaga prepare --preset rx7600-rdna-retail --config
 logs\rdna-config.toml` once, so the launch stops saying it was not prepared
 with this preset (0153 changes no shaders).
+
 Quality stays one line away for stills. If the user would rather keep the
 fixed 1,440-line world and accept 7 fps, quality is the answer instead --
 but on this PC the 5-7 % of sharpness buys 28-48 % of frame rate, which is
