@@ -451,8 +451,9 @@ class LaunchTests(TempCase):
 
     def test_only_the_six_core_preset_sizes_pools(self) -> None:
         from kalaga import presets
-        # rx7600-rdna-quality too: measured faster on the 6-core 5600X.
-        sized = lambda name: name.endswith("-6core") or name == "rx7600-rdna-quality"
+        # rx7600-rdna-quality and its retail sibling too: measured faster on
+        # the 6-core 5600X.
+        sized = lambda name: name.endswith("-6core") or name in ("rx7600-rdna-quality", "rx7600-rdna-retail")
         for name, preset in presets.PRESETS.items():
             env = presets.environment(preset)
             self.assertEqual("VICTORY_THIN_THREADS" in env, sized(name), name)
@@ -470,7 +471,7 @@ class LaunchTests(TempCase):
             if preset.checkout in ("rdna", "belobug"):
                 want = "4608" if preset.console == "series-x" else "5120"
                 self.assertEqual(env.get("VICTORY_TEXTURE_BUDGET_MB"), want, name)
-                if name == "rx7600-rdna-quality":
+                if name in ("rx7600-rdna-quality", "rx7600-rdna-retail"):
                     self.assertNotIn("VICTORY_CARD_BUFFERS_MB", env, name)
                 else:
                     self.assertEqual(env.get("VICTORY_CARD_BUFFERS_MB"), "512", name)
@@ -489,6 +490,29 @@ class LaunchTests(TempCase):
         self.assertEqual(result.argv[result.argv.index("--console") + 1], "series-s")
         self.assertEqual(result.env["VICTORY_PORT_BUFFERS"], "1")
         self.assertEqual(result.env["VICTORY_INPLACE"], "2")
+
+    def test_retail_preset_leaves_the_dynamic_resolution_to_the_title(self) -> None:
+        # The retail Series X picture: the title's own dynamic resolution and
+        # its own upscaler to the 4K output. The floor is set and the scale is
+        # not pinned, so the title picks 1080-1440 lines by itself (rdna 0153).
+        cfg, scan, assessment = self._setup()
+        cfg.launch.preset = "rx7600-rdna-retail"
+        result = launch.compose(assessment, scan, cfg)
+        self.assertEqual(result.argv[result.argv.index("--console") + 1], "series-x")
+        self.assertEqual(result.env["VICTORY_OUTPUT"], "3840x2160")
+        self.assertEqual(result.env["VICTORY_RENDER_SCALE_MIN"], "0.5")
+        self.assertNotIn("VICTORY_RENDER_SCALE", result.env)
+        # The HUD's size: the output is the console's 4K, as in quality.
+        cfg.launch.preset = "rx7600-rdna-quality"
+        quality = launch.compose(assessment, scan, cfg).env
+        self.assertEqual(quality["VICTORY_OUTPUT"], result.env["VICTORY_OUTPUT"])
+        self.assertEqual(quality["VICTORY_RENDER_SCALE"], "0.67")
+        # Real-speed game time (VICTORY_MAX_STEP_MS=100): the world moves at
+        # the wall clock down to 10 fps, as retail's 30 fps cadence does.
+        self.assertEqual(result.env["VICTORY_MAX_STEP_MS"], "100")
+        # Paced presents: no tearing.
+        self.assertEqual(result.env["VICTORY_TEARING"], "0")
+        self.assertEqual(result.env["VICTORY_TEXTURE_BUDGET_MB"], "4608")
 
     def test_rdna_and_belobug_presets_play_at_real_speed_with_mouse_and_shared_saves(self) -> None:
         cfg, scan, assessment = self._setup()

@@ -111,6 +111,29 @@ _SERIES_X_4K = {
     "VICTORY_RENDER_SCALE": "0.67",
 }
 
+# The retail Series X picture, as the console draws it: the title's own
+# dynamic resolution between 1080 and 1440 lines and its own upscaler to the
+# 4K output (so the HUD keeps its size). The title's own scale is 2/3 on
+# Series X, the *lowest* scale its dynamic resolution may pick;
+# VICTORY_RENDER_SCALE_MIN writes only that constant (rdna 0153, ported from
+# ProjectLeonida/mandy's LEONIDA_RENDER_SCALE_MIN, GPL-3.0) and the title
+# picks the scale above it by itself, as it does on the console. Its largest
+# render size is max(2/3, this) = 2/3, so the range is 1920x1080 to
+# 2560x1440: 2.07-3.72 Mpx, the console's own, not a fixed 0.67. Under this
+# PC's load it sits at the 1080-line floor. No VICTORY_RENDER_SCALE: that
+# would pin the scale and take the dynamic range away.
+_SERIES_X_4K_RETAIL = {
+    "VICTORY_OUTPUT": "3840x2160",
+    "VICTORY_RENDER_SCALE_MIN": "0.5",
+}
+
+# Retail's cadence: presents wait for the refresh (no tearing), and
+# VICTORY_MAX_STEP_MS=100 (in _FEEL) keeps game time on the wall clock down
+# to 10 fps, where the title's own 1/15 s cap would run the world at half
+# speed. A 30 fps cap would be inert at this frame rate and this runtime has
+# no such switch.
+_RETAIL_PACING = {"VICTORY_TEARING": "0"}
+
 # 8 GB card: a hard cap on title textures. On 8 GB cards Series X runs out
 # of graphics memory in the first cutscene (i95's RTX 4060 runs, for Vice-Tay
 # and VIctory-7900XTX, both this code family); every 8 GB setting on the
@@ -366,6 +389,21 @@ PRESETS: dict[str, Preset] = {
             # gate, so the feature would switch itself on unproven (measured
             # even: docs/performance.md, rdna 0141). Ask for it with 1.
                  "VICTORY_RESIDENCY_PRIORITY": "0"},
+        ),
+        Preset(
+            name="rx7600-rdna-retail",
+            summary="VIctory-RDNA, the retail Series X picture: the title's own dynamic resolution (1080-1440 lines) and its own upscaler to 4K",
+            checkout="rdna",
+            console="series-x",
+            # The quality preset's switches (its 6-core pools, window shape,
+            # small-object cull, key caps, 4,608 MB texture cap and the live
+            # card-buffer policy), with the picture the console actually
+            # shows: no fixed 0.67 scale, the title's dynamic resolution and
+            # its own upscaler to the 4K output (docs/retail-preset.md).
+            env={**_RDNA_COMMON, **_RDNA_FAST, **_SERIES_X_4K_RETAIL, **_RETAIL_PACING, **_EIGHT_GB_SERIES_X,
+                 **_SIX_CORES,
+                 **_SMALL_CULL, **_WINDOW_SHAPE, "VICTORY_ASK_GAP_KB": "1024",
+                 "VICTORY_PC_KEYCAPS": "1", "VICTORY_RESIDENCY_PRIORITY": "0"},
         ),
         Preset(
             name="rx7600-rdna-balanced",

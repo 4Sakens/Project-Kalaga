@@ -60,6 +60,7 @@ trying.
 |---|---|---|
 | `rx7600-rdna` | VIctory-RDNA | Series S; its `rdna-preset.json` base + fast (renderer patches, in-place buffers, residency); 5 GB texture cap (**recommended start**) |
 | `rx7600-rdna-quality` | VIctory-RDNA | Series X at native 1080p; 4.5 GB texture cap |
+| `rx7600-rdna-retail` | VIctory-RDNA | the retail Series X picture: 4K output with the title's own dynamic resolution (1080-1440 lines) and its own upscaler (`VICTORY_RENDER_SCALE_MIN=0.5`, rdna 0153); the quality preset's switches and caps. **Measured: 9.9 fps against quality's 7.2** (two launches each, interleaved), with the world 5.4-7.5 % softer at the captured frames and the HUD identical; `docs/retail-preset.md` |
 | `rx7600-rdna-safe` | VIctory-RDNA | Series S; base + safe |
 | `rx7600-belobug` | Belobug | Series S; the switches Belobug's `scripts\play.ps1` uses |
 | `rx7600-belobug-quality` | Belobug | Series X profile drawn at native 1080p (`VICTORY_OUTPUT=1920x1080` + `VICTORY_RENDER_SCALE=1.0`; without the scale the title draws 1280x720 and upscales): sharpest picture, most VRAM |
