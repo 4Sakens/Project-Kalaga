@@ -1,0 +1,58 @@
+From f87fd7aa521c9e5ab95437b8726c04668422ec03 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Tue, 1 Dec 2026 22:25:41 -0500
+Subject: [PATCH] timeline: the test's frames are named where DbgHelp can read
+ them
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`timeline::report::tests::real_waits_are_recorded_with_who_ended_them` asked
+every site to carry the test function's name, which DbgHelp can read only from
+a PDB, and only the MSVC toolchain writes one; on GNU the site is
+`module+0xoffset` by design (`Names::of`), so the test failed on the base and
+in every run here. It now asserts what every site must have -- a name, by the
+function or by its module -- and the function's own name only where symbols
+exist; the doc says which toolchain names what.
+
+🤖 Generated with Codebuff
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+ crates/victory-gpu/src/timeline/report.rs | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/crates/victory-gpu/src/timeline/report.rs b/crates/victory-gpu/src/timeline/report.rs
+index d07a5e8b..c3455cfc 100644
+--- a/crates/victory-gpu/src/timeline/report.rs
++++ b/crates/victory-gpu/src/timeline/report.rs
+@@ -179,8 +179,9 @@ impl Names {
+         }
+     }
+ 
+-    /// A name for `address`: our own functions by their names, others by
+-    /// their module and place in it.
++    /// A name for `address`: our own functions by their names where DbgHelp
++    /// can read a PDB (the MSVC toolchain), others by their module and place
++    /// in it, and `module+0xoffset` where it cannot (GNU's DWARF).
+     fn of(&mut self, address: usize) -> String {
+         if let Some(name) = self.known.get(&address) {
+             return name.clone();
+@@ -947,7 +948,14 @@ mod tests {
+         assert_eq!(contended.map(|c| c.0), Some(me));
+         let mut names = Names::new();
+         let sites: Vec<String> = data.stacks.iter().map(|s| names.site(s)).collect();
+-        assert!(sites.iter().any(|s| s.contains("real_waits_are_recorded")), "{sites:?}");
++        // Every sample is named, at least by its module and place in it.
++        assert!(sites.iter().all(|s| !s.is_empty()), "{sites:?}");
++        // The function's own name comes from DbgHelp, which reads the PDB only
++        // the MSVC toolchain writes; on GNU the site is `module+0xoffset` by
++        // design (Names::of) and there is nothing here to name it with.
++        if cfg!(target_env = "msvc") {
++            assert!(sites.iter().any(|s| s.contains("real_waits_are_recorded")), "{sites:?}");
++        }
+         let mut json = Vec::new();
+         chrome(&trace, &mut names, &data.stacks, &Threads::now(), &mut json).unwrap();
+         assert!(json.starts_with(b"{\"traceEvents\""));
+-- 
+2.56.0.windows.2
+

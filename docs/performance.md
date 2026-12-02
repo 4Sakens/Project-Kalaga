@@ -1877,13 +1877,19 @@ wake, HUD, subtitles, camera turns) unmeasured: there is nothing to measure.
 affected — the FSR 4K runs above are the same build and preset without it.
 
 Until that run reaches gameplay, this is an experimental, opt-in port, not a
-measured frame generator. 0144 applies clean on 0143; with 0156 on top, the
-whole tracked series (130 patches, 0001 through 0156) applies in order on
-`c0d38c34` with plain `git am --keep-cr`, exit 0 (`logs/series-fgfix.out`,
-checked 2026-12-01). The runtime's unit tests: 536 of 537 pass; the one
-failure is `timeline::report::tests::real_waits_are_recorded_with_who_ended_them`,
-the timeline test the handoff already lists as failing on the bare base —
-nothing on the present path.
+measured frame generator. 0144 applies clean on 0143; with 0156 and 0160 on
+top, the whole tracked series (134 patches, 0001 through 0160, with 0153-0155 from
+other chats excluded) applies in order on `c0d38c34` with plain `git am
+--keep-cr`, exit 0 (`logs/series-fgfix4.out`, checked 2026-12-01 23:35). The
+runtime's unit tests: the parallel suite is 535 of 537, 39 ignored
+(`logs/test-fgfix6.log`); both failures are journals that are one per process —
+the recorder, the guard and the landed blocks — and each passes alone
+(`descriptor::host::tests::views_off_their_elements_get_a_copy_of_their_bytes`,
+`watch::tests::a_block_just_written_rests`, the pair changing run to run). 0160
+fixes the one that also failed alone on this GNU toolchain: it asked for a
+function name DbgHelp can read only from an MSVC PDB, and now asks for the
+function's own name only where symbols exist (`module+0xoffset` otherwise, as
+`Names::of` says). Nothing here is on the present path.
 
 ## Allocation churn: what a frame creates, and the 25 ms a warm pool takes off it (rdna 0147, 2026-11-30)
 
