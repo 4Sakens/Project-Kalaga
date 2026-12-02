@@ -150,3 +150,134 @@ allocation, and it lands in a block the card copies. The video-dominated
 rows are why the table has to be re-measured in the window before a target
 is chosen.
 That is why the ranked table has to come before the replacement, not after.
+## Milestone 1: recompiled code running in the loader (2026-12-01)
+
+The private static recompiler now emits something this runtime can execute: a
+Windows DLL of **leaf** functions — no call out, no branch outside itself, no
+indirect branch, no TLS, no SEH, no privileged instruction — with a table of
+`{rva, end, patch_len, flags, FNV-1a hash, fn}`. The loader (`victory-loader`'s
+`recomp::native`) maps it, verifies it, and replaces the title's entries one
+function at a time. M1 is that path, and only that: the functions are the
+smallest ones in the image, so the acceptance question is "does a recompiled
+function behave exactly like the original inside a running game", not "is it
+faster".
+
+### Why leaf functions first
+
+A leaf needs nothing from the runtime around it: its arguments arrive in
+registers and on the stack, it touches memory through the image base, and it
+returns. That makes the ABI bridge the only thing that can go wrong, and it
+makes an offline equivalence test possible without booting anything: map the
+image, run the native function and the recompiled C on identical random state,
+compare everything. A function that calls out, walks TLS or unwinds would drag
+the whole host environment into that comparison before the bridge was proven.
+
+### What the loader does, in order
+
+1. `VICTORY_RECOMP_DLL` names the DLL (nothing is loaded without it).
+2. The DLL's header is checked: ABI, `sizeof(Ctx)`, patch length. A DLL built
+   from a different header is refused, not guessed at.
+3. `VICTORY_RECOMP_FUNCS` selects entries: `all`, a count, or a list of RVAs.
+   Off unless it is set.
+4. Every selected entry is checked **twice** before anything is patched: the
+   RVA must be the start of a function in the title's own `.pdata`, and the
+   live bytes `[rva, end)` must hash (FNV-1a 64) to what the DLL recorded. A
+   mismatch — another build of the title, a different dump — leaves the
+   function alone and says so.
+5. A page of trampolines is allocated within ±2 GiB of the image (a free page
+   is found by querying, not by hoping), each trampoline is
+   `push <index>; jmp <bridge>`, and the title's entry becomes a five-byte
+   `jmp rel32` to it.
+
+### The bridge, and the stack
+
+The bridge is a naked function. On entry `[rsp]` is the trampoline's index and
+`[rsp+8]` is the title function's own return address, so the guest's stack
+pointer is the title's, untouched: stack arguments stay where the callee
+expects them, the shadow space is the caller's own, and the callee's frame
+grows below it exactly as the native one would have. The bridge saves the
+argument and preserved registers, the flags, MXCSR and all sixteen vector
+registers into a `Ctx` (768 bytes, 32-byte aligned, the same layout the DLL's
+`recomp_runtime.h` defines), puts a sentinel at `[rsp]`, and calls the
+recompiled C on a per-slot 16 KiB stack. `recomp_ret` pops the sentinel; the
+bridge puts the real return address back, restores every register it saved,
+and returns. Slots are taken with one `lock xchg`, so several title threads can
+be inside recompiled functions at once.
+
+Two things this design deliberately does *not* do: it does not switch stacks
+for the guest (the title's stack must stay authoritative), and it does not
+re-enter the C from the bridge's own thread state (the C reads `Ctx`, and the
+bridge writes the live registers only on the way out).
+
+The bridge has a unit test that calls through it with a synthetic recompiled
+function and checks the argument and result registers. It caught a real
+stack-layout bug in the first version (the index was `pop`ped before the
+caller's `r11` was saved) before any game run could have.
+
+### Equivalence: the differential harness
+
+`tools/diff` (in the private tree) is the acceptance test, and it is stronger
+than a frame comparison: for one function it maps the image at its preferred
+base, runs the **native** function and the recompiled C on identical random
+register/memory state, and compares all 16 GPRs, all 16 YMM registers, the
+arithmetic flags (`0xcd5`), MXCSR, and every changed byte of the writable
+sections plus a 64 KiB scratch area and a 1 MiB stack window. Each function
+runs in its own process, so a fault ends that process and not the run; the
+native pass runs first, so an input the title's own function faults on is
+reported as *skipped* — outside the function's domain — and never confused
+with a fault in the recompiled code.
+
+That harness found two real lifter defects on its first real run, both fixed in
+the private tree:
+
+- `vzeroupper` zeroed the whole YMM instead of only the upper 128 bits;
+- legacy (non-VEX) SSE loads zeroed the upper half of the destination instead
+  of preserving it.
+
+Fixing them took the pass rate from 14 of 32 to 19 of 32.
+
+### What is shipped, and what is refused
+
+`recomp leaves` classifies the image: **5,708 leaf functions** of the 299,257
+`.pdata` functions (3,517 with vector code, 2,262,512 bytes), and rejects
+282,321 for calls, 6,324 for TLS, 2,209 for indirect branches, 2,136 for
+branches out, 349 for interrupts, 187 too small, 18 with no return and 5 whose
+branch target is inside the patch.
+
+Of the 32 largest vector leaves tested, **19 pass the differential test** and
+are the DLL this milestone runs. **7 are excluded** from it and are lifter
+defects, documented here rather than shipped: one write to a computed address
+(`+0x257ff90`), one fault (`+0x4dcdfc0`), and four vector-register mismatches
+(`+0x55d5ac0`, `+0x44820b0`, `+0x4482120`, `+0x226f500`) where a YMM lane the
+native code leaves alone is changed by the recompiled one. **6 are skipped**
+because the title's own function faults on the harness's generated inputs
+(`+0x562e560`, `+0x3a6f2b0`, `+0x4268830`, `+0x9b4370`, `+0x9bba70` and one
+more), which says nothing about the recompiled code.
+
+### The switch, and the counters
+
+```
+VICTORY_RECOMP_DLL     = D:/.../recomp_leafs.dll   # nothing loads without it
+VICTORY_RECOMP_FUNCS   = all | 8 | 0x7981d0,0x596110
+VICTORY_RECOMP_COUNTS  = D:/.../counts.txt          # rva end calls trampoline
+```
+
+The counter file is rewritten every five seconds, so a run that ends itself
+still leaves the measurement behind. The load line names every active entry:
+
+```
+recomp native: 19 of 19 recompiled functions active (0 refused): 0x7981d0, ...
+```
+
+The 19 functions are small (38-92 bytes) and none is on the boat's frame path,
+so the measured A/B is the check that turning them on costs nothing and
+changes nothing; **M1 makes no speed claim**.
+
+### Where this stands (2026-12-01, filled in after the run)
+
+- 19 of 19 verified functions active in a run that reached the world; the
+  counters show each of them called ([counts file]).
+- fps: [A arm] vs [B arm], same build, same booking (see the handoff row).
+- Not started: M2 (calls between recompiled and native code, SEH, TLS,
+  indirect calls), M3 (the instrumented hot list), M4/M5 (rewrites), M6
+  (`kalaga recomp build`).

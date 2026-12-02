@@ -1,0 +1,895 @@
+From ef7769dae00adb8d95c16d0ce22af63574b02cfe Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Tue, 1 Dec 2026 21:48:27 -0500
+Subject: [PATCH] Recompiled leaf functions run inside the loader, one verified
+ function at a time
+
+The static recompiler's output is now something this runtime can execute. A
+DLL of leaf functions (its own table of rva, end, FNV-1a hash and entry point)
+is loaded on request; every function named by VICTORY_RECOMP_FUNCS is checked
+twice before anything is patched: it must be the start of a .pdata function of
+this image, and the live bytes must hash to what the DLL was built from. Each
+accepted entry gets a five-byte jmp to a trampoline in a page within 2 GiB, and
+the trampoline pushes its index and jumps to a naked bridge.
+
+The bridge saves the argument and preserved registers, the flags, MXCSR and all
+sixteen vector registers, and calls the recompiled C with a Ctx that keeps the
+title's own stack pointer. `recomp_ret` pops a sentinel the bridge put at [RSP];
+the real return address goes back before the register state is restored, so the
+title's stack layout is untouched and stack arguments stay where the callee
+expects them. Slots are taken with one lock xchg, so a recompiled function may
+be entered from several title threads at once.
+
+Off by default and per function: VICTORY_RECOMP_DLL names the DLL,
+VICTORY_RECOMP_FUNCS selects all, a count or exact RVAs, and
+VICTORY_RECOMP_COUNTS names a file the per-entry call counts are written to
+every five seconds. The DLL's Ctx layout and ABI are refused on mismatch.
+
+The bridge's own unit test calls through it with a synthetic recompiled
+function and checks the argument and result registers, which found the one
+stack-layout bug this commit fixes before any run did.
+---
+ apps/victory/src/run.rs                    |   9 +
+ crates/victory-loader/src/recomp/mod.rs    |   3 +
+ crates/victory-loader/src/recomp/native.rs | 815 +++++++++++++++++++++
+ 3 files changed, 827 insertions(+)
+ create mode 100644 crates/victory-loader/src/recomp/native.rs
+
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index 6db200a1..2bdcfd80 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -330,6 +330,15 @@ pub fn run(
+             }
+         }
+     }
++    // Recompiled leaf functions (docs/recomp.md, milestone 1): the DLL the
++    // static recompiler emitted from this user's own image, verified function
++    // by function and entered through one registry with its own switch.
++    // `VICTORY_RECOMP_DLL` absent or `VICTORY_RECOMP_FUNCS` unset: nothing.
++    #[cfg(windows)]
++    if execute {
++        let size = image.info().size_of_image as usize;
++        victory_loader::recomp::native::install(image.base(), size);
++    }
+     // One line at load, naming every replaced function that is active.
+     if execute {
+         victory_loader::recomp::report();
+diff --git a/crates/victory-loader/src/recomp/mod.rs b/crates/victory-loader/src/recomp/mod.rs
+index 894d4e6d..7ec38ebe 100644
+--- a/crates/victory-loader/src/recomp/mod.rs
++++ b/crates/victory-loader/src/recomp/mod.rs
+@@ -23,6 +23,9 @@ use std::sync::Mutex;
+ 
+ use victory_pe::PeError;
+ 
++/// Recompiled functions taking over the title's own (the DLL path).
++pub mod native;
++
+ /// One place in the title's image the layer can replace: its id (the module
+ /// and site, e.g. `engine::shadow-res`), the image RVA, the bytes the site is
+ /// verified against before anything is written, what our code does there, and
+diff --git a/crates/victory-loader/src/recomp/native.rs b/crates/victory-loader/src/recomp/native.rs
+new file mode 100644
+index 00000000..1e71509a
+--- /dev/null
++++ b/crates/victory-loader/src/recomp/native.rs
+@@ -0,0 +1,815 @@
++//! Recompiled functions running where the title's own code used to run.
++//!
++//! `docs/recomp.md` describes the layer; this module is its first working
++//! half. The static recompiler (`recomp dll`, in the private tree) emits a
++//! Windows DLL of leaf functions and a table of `{rva, end, hash, fn}`. Here
++//! the loader:
++//!
++//! 1. maps that DLL (`VICTORY_RECOMP_DLL`) and validates its ABI, including
++//!    `sizeof(Ctx)` against [`Ctx`];
++//! 2. selects functions (`VICTORY_RECOMP_FUNCS`: `all`, a count, or a list of
++//!    RVAs) and verifies each one twice: the RVA is the start of a function
++//!    in the title's own `.pdata`, and the live bytes hash to what the DLL
++//!    was built from (FNV-1a over `[rva, end)`);
++//! 3. writes `push <index>; jmp <bridge>` into a page allocated within
++//!    ±2 GiB of the image, and a five-byte `jmp rel32` over the title
++//!    function's entry;
++//! 4. on every call, [`bridge`] saves the registers the title's ABI passes
++//!    arguments in (and the ones a function may return values in), builds a
++//!    [`Ctx`] whose stack pointer is the caller's own, calls the recompiled
++//!    function, and restores the result.
++//!
++//! The recompiled function returns through `recomp_ret`, which pops a
++//! sentinel from the caller's stack; the bridge put it there and puts the
++//! real return address back. That is the whole ABI: the title's stack layout
++//! is untouched, so stack arguments and the shadow space stay where the
++//! recompiled callee expects them.
++//!
++//! What this layer refuses, on purpose: a function that is not a `.pdata`
++//! entry, bytes that do not match, and anything the DLL table does not list.
++//! Nothing is patched without `VICTORY_RECOMP_FUNCS` naming it.
++
++use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
++use std::sync::OnceLock;
++
++/// `Ctx`'s layout is part of the DLL ABI: `recomp_runtime.h` defines the same
++/// struct, and the DLL exports its `sizeof` so a mismatch is refused.
++#[repr(C, align(32))]
++pub struct Ctx {
++    pub r: [u64; 16],
++    pub rip: u64,
++    pub v: [core::arch::x86_64::__m256i; 16],
++    pub cf: u8,
++    pub pf: u8,
++    pub af: u8,
++    pub zf: u8,
++    pub sf: u8,
++    pub of: u8,
++    pub df: u8,
++    pub mxcsr: u32,
++    pub image: *mut u8,
++    pub image_size: u64,
++    pub table: *const RecompEntry,
++    pub table_count: usize,
++    pub module: *mut core::ffi::c_void,
++    pub running: i32,
++    pub steps: i32,
++    pub user: *mut core::ffi::c_void,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct RecompEntry {
++    pub rva: u32,
++    pub end: u32,
++    pub patch_len: u32,
++    pub flags: u32,
++    pub hash: u64,
++    pub fn_ptr: usize,
++}
++
++#[repr(C)]
++struct DllHeader {
++    abi: u32,
++    count: u32,
++    ctx_size: u32,
++    patch_len: u32,
++    image_hash: u64,
++    build: *const std::ffi::c_char,
++}
++
++/// The ABI this loader speaks (`recomp_dll.h`'s `RECOMP_DLL_ABI`).
++pub const ABI: u32 = 1;
++/// The title's entry is replaced by `jmp rel32`.
++const PATCH: usize = 5;
++/// One slot's stack: the frame at its bottom, the helper's stack above it.
++const SLOT_SIZE: usize = 16 * 1024;
++const SLOTS: usize = 512;
++
++/// Where one recompiled entry landed.
++pub struct Installed {
++    pub rva: u32,
++    pub end: u32,
++    pub fn_ptr: usize,
++    pub calls: AtomicU64,
++    pub trampoline: usize,
++}
++
++static ENTRIES: OnceLock<Vec<Installed>> = OnceLock::new();
++static SLOT_BASE: AtomicUsize = AtomicUsize::new(0);
++
++/// One bridge slot. `busy` is taken with `lock xchg`; the frame is written by
++/// [`bridge`] and read by [`bridge_run`]. Everything the assembly addresses is
++/// at a constant offset (`FRAME_OFF` and the `OFF_*` values below).
++#[repr(C, align(64))]
++pub struct Slot {
++    busy: AtomicU32,
++    _pad: u32,
++    frame: Frame,
++}
++
++#[repr(C)]
++struct Frame {
++    gpr: [u64; 16],
++    ymm: [[u64; 4]; 16],
++    flags: u64,
++    mxcsr: u32,
++    /// Index into `ENTRIES`.
++    entry: u32,
++    /// The caller's RSP at the title function's entry (points at the return
++    /// address).
++    caller_rsp: u64,
++    /// What was at `[caller_rsp]` before the sentinel.
++    saved_ret: u64,
++}
++
++const FRAME_OFF: usize = std::mem::offset_of!(Slot, frame);
++#[allow(dead_code)] // the assembly addresses it as 0x00; named for readers
++const OFF_GPR: usize = 0;
++const OFF_YMM: usize = 128;
++const OFF_FLAGS: usize = 640;
++const OFF_MXCSR: usize = 648;
++const OFF_ENTRY: usize = 652;
++const OFF_CALLER_RSP: usize = 656;
++#[allow(dead_code)] // written through `Frame::saved_ret`; named for readers
++const OFF_SAVED_RET: usize = 664;
++
++/// The bridge: on entry RSP points at the pushed entry index, so RSP+8 is the
++/// title function's entry stack pointer (`S`).
++#[unsafe(naked)]
++unsafe extern "C" fn bridge() {
++    core::arch::naked_asm!(
++        // Room for the argument registers; the trampoline's index sits just
++        // above it, at [rsp + 0x40], and the return address above that.
++        "sub rsp, 0x40",
++        "mov [rsp + 0x00], rax",
++        "mov [rsp + 0x08], rcx",
++        "mov [rsp + 0x10], rdx",
++        "mov [rsp + 0x18], r8",
++        "mov [rsp + 0x20], r9",
++        "mov [rsp + 0x28], r10",
++        "mov [rsp + 0x38], r11",
++        "mov r10, [rsp + 0x40]",
++        "mov [rsp + 0x30], r10",
++        // Take a slot: scan for a free one. Nothing frees a slot but the
++        // helper; a nested bridge call takes the next.
++        "mov rcx, qword ptr [rip + {base}]",
++        "2:",
++        "mov edx, 1",
++        "lock xchg dword ptr [rcx], edx",
++        "test edx, edx",
++        "jz 3f",
++        "add rcx, {slot_size}",
++        "inc eax",
++        "cmp eax, {slots}",
++        "jb 2b",
++        "jmp 2b",
++        "3:",
++        // The saved argument registers into the frame.
++        "mov r10, [rsp + 0x00]",
++        "mov [rcx + {frame} + 0x00], r10",
++        "mov r10, [rsp + 0x08]",
++        "mov [rcx + {frame} + 0x08], r10",
++        "mov r10, [rsp + 0x10]",
++        "mov [rcx + {frame} + 0x10], r10",
++        "mov r10, [rsp + 0x18]",
++        "mov [rcx + {frame} + 0x18], r10",
++        "mov r10, [rsp + 0x20]",
++        "mov [rcx + {frame} + 0x20], r10",
++        "mov r10, [rsp + 0x28]",
++        "mov [rcx + {frame} + 0x50], r10",
++        "mov r10, [rsp + 0x38]",
++        "mov [rcx + {frame} + 0x58], r10",
++        "mov r10, [rsp + 0x30]",
++        "mov [rcx + {frame} + {entry}], r10",
++        // S, the title function's entry RSP (the return address).
++        "lea r10, [rsp + 0x48]",
++        "mov [rcx + {frame} + {caller}], r10",
++        // The registers the title's ABI preserves (and rbp).
++        "mov [rcx + {frame} + 0x18], rbx",
++        "mov [rcx + {frame} + 0x28], rbp",
++        "mov [rcx + {frame} + 0x30], rsi",
++        "mov [rcx + {frame} + 0x38], rdi",
++        "mov [rcx + {frame} + 0x60], r12",
++        "mov [rcx + {frame} + 0x68], r13",
++        "mov [rcx + {frame} + 0x70], r14",
++        "mov [rcx + {frame} + 0x78], r15",
++        "pushfq",
++        "pop r10",
++        "mov [rcx + {frame} + {flags}], r10",
++        "stmxcsr [rcx + {frame} + {mxcsr}]",
++        "vmovups [rcx + {frame} + {ymm} + 0*32], ymm0",
++        "vmovups [rcx + {frame} + {ymm} + 1*32], ymm1",
++        "vmovups [rcx + {frame} + {ymm} + 2*32], ymm2",
++        "vmovups [rcx + {frame} + {ymm} + 3*32], ymm3",
++        "vmovups [rcx + {frame} + {ymm} + 4*32], ymm4",
++        "vmovups [rcx + {frame} + {ymm} + 5*32], ymm5",
++        "vmovups [rcx + {frame} + {ymm} + 6*32], ymm6",
++        "vmovups [rcx + {frame} + {ymm} + 7*32], ymm7",
++        "vmovups [rcx + {frame} + {ymm} + 8*32], ymm8",
++        "vmovups [rcx + {frame} + {ymm} + 9*32], ymm9",
++        "vmovups [rcx + {frame} + {ymm} + 10*32], ymm10",
++        "vmovups [rcx + {frame} + {ymm} + 11*32], ymm11",
++        "vmovups [rcx + {frame} + {ymm} + 12*32], ymm12",
++        "vmovups [rcx + {frame} + {ymm} + 13*32], ymm13",
++        "vmovups [rcx + {frame} + {ymm} + 14*32], ymm14",
++        "vmovups [rcx + {frame} + {ymm} + 15*32], ymm15",
++        // The helper runs on the slot's own stack; the title's stack is the
++        // callee's while it runs, and its frame stays below S.
++        "lea rsp, [rcx + {slot_size}]",
++        "call {run}",
++        "mov r10, rax",
++        "vmovups ymm0, [r10 + {frame} + {ymm} + 0*32]",
++        "vmovups ymm1, [r10 + {frame} + {ymm} + 1*32]",
++        "vmovups ymm2, [r10 + {frame} + {ymm} + 2*32]",
++        "vmovups ymm3, [r10 + {frame} + {ymm} + 3*32]",
++        "vmovups ymm4, [r10 + {frame} + {ymm} + 4*32]",
++        "vmovups ymm5, [r10 + {frame} + {ymm} + 5*32]",
++        "vmovups ymm6, [r10 + {frame} + {ymm} + 6*32]",
++        "vmovups ymm7, [r10 + {frame} + {ymm} + 7*32]",
++        "vmovups ymm8, [r10 + {frame} + {ymm} + 8*32]",
++        "vmovups ymm9, [r10 + {frame} + {ymm} + 9*32]",
++        "vmovups ymm10, [r10 + {frame} + {ymm} + 10*32]",
++        "vmovups ymm11, [r10 + {frame} + {ymm} + 11*32]",
++        "vmovups ymm12, [r10 + {frame} + {ymm} + 12*32]",
++        "vmovups ymm13, [r10 + {frame} + {ymm} + 13*32]",
++        "vmovups ymm14, [r10 + {frame} + {ymm} + 14*32]",
++        "vmovups ymm15, [r10 + {frame} + {ymm} + 15*32]",
++        "push qword ptr [r10 + {frame} + {flags}]",
++        "popfq",
++        "mov rax, [r10 + {frame} + 0x00]",
++        "mov rcx, [r10 + {frame} + 0x08]",
++        "mov rdx, [r10 + {frame} + 0x10]",
++        "mov rbx, [r10 + {frame} + 0x18]",
++        "mov rbp, [r10 + {frame} + 0x28]",
++        "mov rsi, [r10 + {frame} + 0x30]",
++        "mov rdi, [r10 + {frame} + 0x38]",
++        "mov r8,  [r10 + {frame} + 0x40]",
++        "mov r9,  [r10 + {frame} + 0x48]",
++        "mov r11, [r10 + {frame} + 0x58]",
++        "mov r12, [r10 + {frame} + 0x60]",
++        "mov r13, [r10 + {frame} + 0x68]",
++        "mov r14, [r10 + {frame} + 0x70]",
++        "mov r15, [r10 + {frame} + 0x78]",
++        // r10 last, then back to S through an rsp-relative read.
++        "mov r10, [r10 + {frame} + 0x50]",
++        "mov rsp, [rsp + {frame} + {caller} - {slot_size}]",
++        "ret",
++        base = sym SLOT_BASE,
++        run = sym bridge_run,
++        frame = const FRAME_OFF,
++        entry = const OFF_ENTRY,
++        caller = const OFF_CALLER_RSP,
++        flags = const OFF_FLAGS,
++        mxcsr = const OFF_MXCSR,
++        ymm = const OFF_YMM,
++        slot_size = const SLOT_SIZE,
++        slots = const SLOTS,
++    )
++}
++
++/// Builds the `Ctx` from the saved frame, runs the recompiled function, and
++/// writes its results back into the frame. Returns the slot so the assembly
++/// can restore from it.
++extern "C" fn bridge_run(slot: *mut Slot) -> *mut Slot {
++    // SAFETY: the only caller is `bridge`, which took this slot and filled
++    // its frame; the pointer is one of the leaked `SLOTS` entries.
++    let slot_ref = unsafe { &mut *slot };
++    let frame = &mut slot_ref.frame;
++    let entries = ENTRIES.get();
++    let Some(entries) = entries else {
++        return slot;
++    };
++    let Some(entry) = entries.get(frame.entry as usize) else {
++        return slot;
++    };
++    entry.calls.fetch_add(1, Ordering::Relaxed);
++
++    let caller_rsp = frame.caller_rsp;
++    let image = image_base();
++    let mut ctx = Ctx {
++        r: frame.gpr,
++        rip: 0,
++        v: unsafe { std::mem::transmute_copy(&frame.ymm) },
++        cf: (frame.flags >> 0) as u8 & 1,
++        pf: (frame.flags >> 2) as u8 & 1,
++        af: (frame.flags >> 4) as u8 & 1,
++        zf: (frame.flags >> 6) as u8 & 1,
++        sf: (frame.flags >> 7) as u8 & 1,
++        of: (frame.flags >> 11) as u8 & 1,
++        df: (frame.flags >> 10) as u8 & 1,
++        mxcsr: frame.mxcsr,
++        image: image.0,
++        image_size: image.1,
++        table: core::ptr::null(),
++        table_count: 0,
++        module: core::ptr::null_mut(),
++        running: 1,
++        steps: 0,
++        user: core::ptr::null_mut(),
++    };
++    ctx.rip = ctx.image as u64 + entry.rva as u64;
++    // The guest's stack pointer: the title function's entry RSP, whose [RSP]
++    // is its return address. The bridge put a sentinel there; `recomp_ret`
++    // pops it and the real one is put back below.
++    ctx.r[4] = caller_rsp;
++    // The sentinel the recompiled `ret` pops; the real return address is put
++    // back below, whatever the function did to its frame.
++    // SAFETY: `caller_rsp` is the title stack pointer the bridge captured, and
++    // `[caller_rsp]` is this call's return address slot.
++    let return_address = unsafe { (caller_rsp as *const u64).read_unaligned() };
++    frame.saved_ret = return_address;
++    unsafe { (caller_rsp as *mut u64).write_unaligned(0) };
++
++    // SAFETY: the DLL's table says this address is a recompiled function of
++    // this image with the ABI in `Ctx`.
++    let run: extern "C" fn(*mut Ctx) = unsafe { std::mem::transmute(entry.fn_ptr) };
++    run(&mut ctx);
++
++    unsafe { (caller_rsp as *mut u64).write_unaligned(return_address) };
++    frame.gpr = ctx.r;
++    frame.flags = (ctx.cf as u64)
++        | (ctx.pf as u64) << 2
++        | (ctx.af as u64) << 4
++        | (ctx.zf as u64) << 6
++        | (ctx.sf as u64) << 7
++        | (ctx.df as u64) << 10
++        | (ctx.of as u64) << 11
++        | (frame.flags & !0xcd5);
++    frame.mxcsr = ctx.mxcsr;
++    // SAFETY: `ctx.v` is sixteen 32-byte vectors, the same shape as `ymm`.
++    frame.ymm = unsafe { std::mem::transmute_copy(&ctx.v) };
++    slot_ref.busy.store(0, Ordering::Release);
++    slot
++}
++
++/// The title image the bridge passes to every `Ctx` (`base`, `size`). Set once
++/// at install; the bridge runs on title threads that cannot see the loader's
++/// arguments. Atomics, not a lock: the bridge must not take a lock the title
++/// could be holding while it calls into recompiled code.
++static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
++static IMAGE_SIZE: AtomicU64 = AtomicU64::new(0);
++fn image_base() -> (*mut u8, u64) {
++    (
++        IMAGE_BASE.load(Ordering::Relaxed) as *mut u8,
++        IMAGE_SIZE.load(Ordering::Relaxed),
++    )
++}
++
++#[cfg(windows)]
++mod win {
++    use super::*;
++    use std::ffi::OsStr;
++    use std::os::windows::ffi::OsStrExt;
++    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
++    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
++    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
++    use windows_sys::Win32::System::Memory::{
++        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
++        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_FREE,
++    };
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++
++    /// `VICTORY_RECOMP_DLL`'s table, read into Rust-owned memory; the module
++    /// stays loaded for the life of the process (its code is being jumped to).
++    struct Dll {
++        header: DllHeader,
++        table: Vec<RecompEntry>,
++        _module: HMODULE,
++    }
++
++    fn wide(path: &str) -> Vec<u16> {
++        OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect()
++    }
++
++    /// FNV-1a over the live bytes, the same function the DLL recorded.
++    pub fn hash(bytes: &[u8]) -> u64 {
++        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
++        for &b in bytes {
++            h ^= b as u64;
++            h = h.wrapping_mul(0x0000_0100_0000_01b3);
++        }
++        h
++    }
++
++    /// Reads the DLL's header and table. `None` (with a printed reason) if the
++    /// ABI, the Ctx size or the table is not what this loader speaks.
++    unsafe fn open(path: &str) -> Option<Dll> {
++        let module = unsafe { LoadLibraryW(wide(path).as_ptr()) };
++        if module.is_null() {
++            println!("recomp native: cannot load {path} (error {})", std::io::Error::last_os_error());
++            return None;
++        }
++        let get = |name: &[u8]| -> usize {
++            // SAFETY: the module is loaded; the name is NUL-terminated.
++            unsafe { GetProcAddress(module, name.as_ptr()) }
++                .map(|f| f as usize)
++                .unwrap_or(0)
++        };
++        let header_fn = get(b"recomp_dll_get_header\0");
++        let table_fn = get(b"recomp_dll_get_table\0");
++        if header_fn == 0 || table_fn == 0 {
++            println!("recomp native: {path} does not export its header/table");
++            unsafe { FreeLibrary(module) };
++            return None;
++        }
++        // SAFETY: the exports have the types the DLL's own header declares.
++        let header: &DllHeader = unsafe { &*(header_fn as *const DllHeader) };
++        if header.abi != ABI {
++            println!(
++                "recomp native: {path} speaks ABI {} but this loader speaks {ABI}",
++                header.abi
++            );
++            unsafe { FreeLibrary(module) };
++            return None;
++        }
++        let size = std::mem::size_of::<Ctx>() as u32;
++        if header.ctx_size != size {
++            println!(
++                "recomp native: {path} was built with a {} byte Ctx, this loader has {size}",
++                header.ctx_size
++            );
++            unsafe { FreeLibrary(module) };
++            return None;
++        }
++        let count = header.count as usize;
++        // SAFETY: the table has `count` entries, as the DLL's header says.
++        let table = unsafe { std::slice::from_raw_parts(table_fn as *const RecompEntry, count) };
++        Some(Dll {
++            header: DllHeader {
++                abi: header.abi,
++                count: header.count,
++                ctx_size: header.ctx_size,
++                patch_len: header.patch_len,
++                image_hash: header.image_hash,
++                build: header.build,
++            },
++            table: table.to_vec(),
++            _module: module,
++        })
++    }
++
++    /// A page of trampolines within `jmp rel32` of the image, or `None`.
++    fn near_page(base: usize) -> Option<usize> {
++        let step = 0x1_0000usize;
++        // Search outward from the image in both directions, 64 KiB at a time,
++        // stopping at the 2 GiB reach of a rel32 from either edge.
++        for i in 1..=(0x7000_0000 / step) {
++            for candidate in [base.saturating_add(i * step), base.saturating_sub(i * step)] {
++                if candidate < 0x1_0000 {
++                    continue;
++                }
++                let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++                // SAFETY: a plain query at an address we are considering.
++                let asked = unsafe {
++                    VirtualQuery(
++                        candidate as *const _,
++                        &mut info,
++                        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
++                    )
++                };
++                if asked == 0 || info.State != MEM_FREE {
++                    continue;
++                }
++                // SAFETY: a free range; asking for exactly this address.
++                let at = unsafe {
++                    VirtualAlloc(
++                        candidate as *const _,
++                        0x1_0000,
++                        MEM_COMMIT | MEM_RESERVE,
++                        PAGE_EXECUTE_READWRITE,
++                    )
++                };
++                if !at.is_null() {
++                    return Some(at as usize);
++                }
++            }
++        }
++        None
++    }
++
++    /// Installs the selected recompiled functions. Returns how many are
++    /// active. `VICTORY_RECOMP_DLL` absent means none, as before this module.
++    pub fn install(base: usize, size: usize) -> usize {
++        let Ok(path) = std::env::var("VICTORY_RECOMP_DLL") else {
++            return 0;
++        };
++        let Ok(spec) = std::env::var("VICTORY_RECOMP_FUNCS") else {
++            println!("recomp native: VICTORY_RECOMP_DLL is set but VICTORY_RECOMP_FUNCS is not; nothing replaced");
++            return 0;
++        };
++        // SAFETY: the module and its table are read-only for the process.
++        let Some(dll) = (unsafe { open(&path) }) else { return 0 };
++        if dll.header.patch_len as usize != PATCH {
++            println!(
++                "recomp native: the DLL patches {} bytes, this loader patches {PATCH}",
++                dll.header.patch_len
++            );
++            return 0;
++        }
++        if !dll.header.build.is_null() {
++            // SAFETY: a static string in the DLL.
++            let name = unsafe { std::ffi::CStr::from_ptr(dll.header.build) }.to_string_lossy();
++            println!("recomp native: {path} ({name}, {} functions)", dll.table.len());
++        }
++
++        let selected = select(&dll.table, &spec);
++        if selected.is_empty() {
++            println!("recomp native: VICTORY_RECOMP_FUNCS={spec:?} selects none of the DLL's functions");
++            return 0;
++        }
++        let Some(page) = near_page(base) else {
++            println!("recomp native: no free page within 2 GiB of the image; nothing replaced");
++            return 0;
++        };
++        // SAFETY: our own page, zeroed, never freed (the bridge uses it for
++        // the life of the process).
++        let slots: *mut Slot = unsafe {
++            let layout = std::alloc::Layout::from_size_align(SLOTS * SLOT_SIZE, 64).unwrap();
++            std::alloc::alloc_zeroed(layout) as *mut Slot
++        };
++        if slots.is_null() {
++            println!("recomp native: no memory for the bridge slots; nothing replaced");
++            return 0;
++        }
++        SLOT_BASE.store(slots as usize, Ordering::Release);
++
++        let mut entries: Vec<Installed> = Vec::new();
++        let mut refused = 0usize;
++        for index in selected {
++            let entry = &dll.table[index];
++            let rva = entry.rva as usize;
++            let end = entry.end as usize;
++            let Some(found) = victory_core::recomp::at(entry.rva) else {
++                println!(
++                    "recomp native: image+{:#x} is not in the title's exception directory; left alone",
++                    entry.rva
++                );
++                refused += 1;
++                continue;
++            };
++            if found.start as usize != rva || end <= rva || end as u64 > found.end as u64 {
++                println!(
++                    "recomp native: image+{:#x} is not the .pdata function [{:#x},{:#x}); left alone",
++                    entry.rva, found.start, found.end
++                );
++                refused += 1;
++                continue;
++            }
++            let len = end - rva;
++            if rva + len > size {
++                refused += 1;
++                continue;
++            }
++            // SAFETY: inside the mapped image (checked above).
++            let bytes = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
++            if hash(bytes) != entry.hash {
++                println!(
++                    "recomp native: image+{:#x} is not the build the DLL was made from; left alone",
++                    entry.rva
++                );
++                refused += 1;
++                continue;
++            }
++            let trampoline = page + entries.len() * 16;
++            let rel = trampoline as i64 - (base + rva + PATCH) as i64;
++            if !(-0x8000_0000..0x8000_0000).contains(&rel) {
++                refused += 1;
++                continue;
++            }
++            let bridge_at = bridge as *const () as usize;
++            let jmp = bridge_at as i64 - (trampoline + 10) as i64;
++            if !(-0x8000_0000..0x8000_0000).contains(&jmp) {
++                println!("recomp native: the bridge is out of reach of image+{:#x}", entry.rva);
++                refused += 1;
++                continue;
++            }
++            // The trampoline: push <entry index>; jmp bridge.
++            // SAFETY: our own executable page, one 16-byte slot per entry.
++            unsafe {
++                let code = trampoline as *mut u8;
++                code.write(0x68); // push imm32
++                code.add(1)
++                    .cast::<u32>()
++                    .write_unaligned(entries.len() as u32);
++                code.add(5).write(0xE9); // jmp rel32
++                code.add(6).cast::<i32>().write_unaligned(jmp as i32);
++                // The title's entry: jmp rel32 to the trampoline.
++                let mut old = 0u32;
++                if VirtualProtect(
++                    (base + rva) as *const _,
++                    PATCH,
++                    PAGE_EXECUTE_READWRITE,
++                    &mut old,
++                ) == 0
++                {
++                    refused += 1;
++                    continue;
++                }
++                let at = (base + rva) as *mut u8;
++                at.write(0xE9);
++                at.add(1).cast::<i32>().write_unaligned(rel as i32);
++                VirtualProtect((base + rva) as *const _, PATCH, old, &mut old);
++                FlushInstructionCache(GetCurrentProcess(), (base + rva) as *const _, PATCH);
++            }
++            entries.push(Installed {
++                rva: entry.rva,
++                end: entry.end,
++                fn_ptr: entry.fn_ptr,
++                calls: AtomicU64::new(0),
++                trampoline,
++            });
++        }
++        if entries.is_empty() {
++            return 0;
++        }
++        IMAGE_BASE.store(base, Ordering::Release);
++        IMAGE_SIZE.store(size as u64, Ordering::Release);
++        let count = entries.len();
++        let list: Vec<String> = entries.iter().map(|e| format!("{:#x}", e.rva)).collect();
++        let total = dll.table.len();
++        let _ = ENTRIES.set(entries);
++        println!(
++            "recomp native: {count} of {total} recompiled functions active ({} refused): {}",
++            refused,
++            list.join(", ")
++        );
++        tracing::info!(
++            count,
++            total,
++            refused,
++            "recomp native: recompiled functions installed"
++        );
++        if let Ok(path) = std::env::var("VICTORY_RECOMP_COUNTS") {
++            counts_to(&path);
++        }
++        count
++    }
++
++    /// Every five seconds, writes how often each active entry was called, so a
++    /// run that ends itself still leaves the measurement behind.
++    fn counts_to(path: &str) {
++        let path = path.to_owned();
++        std::thread::spawn(move || {
++            loop {
++                std::thread::sleep(std::time::Duration::from_secs(5));
++                let Some(entries) = ENTRIES.get() else { continue };
++                let mut text = String::new();
++                for entry in entries {
++                    use std::fmt::Write as _;
++                    let _ = writeln!(
++                        text,
++                        "{} {} {} {}",
++                        entry.rva,
++                        entry.end,
++                        entry.calls.load(Ordering::Relaxed),
++                        entry.trampoline
++                    );
++                }
++                let _ = std::fs::write(&path, text);
++            }
++        });
++    }
++}
++
++/// Which DLL entries `spec` asks for: `all`, a count, or RVAs (hex, comma or
++/// space separated). Unknown RVAs are reported, not silently ignored.
++fn select(table: &[RecompEntry], spec: &str) -> Vec<usize> {
++    let spec = spec.trim();
++    if spec.eq_ignore_ascii_case("all") {
++        return (0..table.len()).collect();
++    }
++    if let Ok(count) = spec.parse::<usize>() {
++        return (0..table.len().min(count)).collect();
++    }
++    let mut out = Vec::new();
++    for part in spec.split([',', ' ', ';']).filter(|p| !p.is_empty()) {
++        let Ok(rva) = u32::from_str_radix(part.trim().trim_start_matches("0x"), 16) else {
++            println!("recomp native: {part:?} is not a hexadecimal RVA");
++            continue;
++        };
++        match table.iter().position(|e| e.rva == rva) {
++            Some(i) if !out.contains(&i) => out.push(i),
++            Some(_) => {}
++            None => println!("recomp native: image+{rva:#x} is not in the DLL"),
++        }
++    }
++    out
++}
++
++#[cfg(windows)]
++pub fn install(base: usize, size: usize) -> usize {
++    win::install(base, size)
++}
++
++/// The entry's live call count, for the report (tests and diagnostics).
++pub fn calls() -> Vec<(u32, u64)> {
++    ENTRIES
++        .get()
++        .map(|entries| {
++            entries
++                .iter()
++                .map(|e| (e.rva, e.calls.load(Ordering::Relaxed)))
++                .collect()
++        })
++        .unwrap_or_default()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn entries() -> Vec<RecompEntry> {
++        (0..4)
++            .map(|i| RecompEntry {
++                rva: 0x1000 + i * 0x100,
++                end: 0x1080 + i * 0x100,
++                patch_len: 5,
++                flags: 1,
++                hash: 0,
++                fn_ptr: 0,
++            })
++            .collect()
++    }
++
++    #[test]
++    fn the_ctx_layout_is_the_dll_header_s() {
++        // The values `recomp_runtime.h` gives on x86-64: r[16], rip, v[16]
++        // (32-byte aligned), the flags, mxcsr and the pointers.
++        assert_eq!(std::mem::size_of::<Ctx>(), 768);
++        assert_eq!(std::mem::align_of::<Ctx>(), 32);
++        assert_eq!(std::mem::offset_of!(Ctx, rip), 128);
++        assert_eq!(std::mem::offset_of!(Ctx, v), 160);
++        assert_eq!(std::mem::offset_of!(Ctx, mxcsr), 680);
++        assert_eq!(std::mem::offset_of!(Ctx, image), 688);
++        assert_eq!(std::mem::offset_of!(Ctx, running), 728);
++    }
++
++    #[test]
++    fn the_frame_offsets_match_the_assembly() {
++        assert_eq!(FRAME_OFF, 8);
++        assert_eq!(OFF_GPR, 0);
++        assert_eq!(OFF_YMM, 128);
++        assert_eq!(OFF_FLAGS, 640);
++        assert_eq!(OFF_ENTRY, 652);
++        assert_eq!(OFF_CALLER_RSP, 656);
++        assert_eq!(OFF_SAVED_RET, 664);
++        assert!(FRAME_OFF + OFF_SAVED_RET + 8 <= SLOT_SIZE);
++    }
++
++    #[test]
++    fn selection_names_all_a_count_or_exact_rvas() {
++        let table = entries();
++        assert_eq!(select(&table, "all"), vec![0, 1, 2, 3]);
++        assert_eq!(select(&table, "2"), vec![0, 1]);
++        assert_eq!(select(&table, "1100, 0x1200"), vec![1, 2]);
++        assert_eq!(select(&table, "0x1100 0x1100"), vec![1], "no duplicates");
++        assert!(select(&table, "0x9999").is_empty());
++    }
++
++    /// Enters the bridge the way a trampoline does: `push <index>; jmp`, so at
++    /// the bridge `[rsp]` is the index and `[rsp + 8]` the return address into
++    /// the caller of the patched function. The bridge's own `ret` comes back
++    /// here, to this test.
++    #[cfg(windows)]
++    #[unsafe(naked)]
++    unsafe extern "C" fn call_bridge(_a: u64, _b: u64) -> u64 {
++        core::arch::naked_asm!("push 0", "jmp {bridge}", bridge = sym bridge)
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn the_bridge_carries_arguments_in_and_results_out() {
++        extern "C" fn add(ctx: *mut Ctx) {
++            // SAFETY: the bridge passes its own `Ctx`.
++            let ctx = unsafe { &mut *ctx };
++            ctx.r[0] = ctx.r[1] + ctx.r[2];
++        }
++        // SAFETY: a zeroed block, 64-byte aligned, never freed.
++        let slots = unsafe {
++            let layout = std::alloc::Layout::from_size_align(8 * SLOT_SIZE, 64).unwrap();
++            std::alloc::alloc_zeroed(layout)
++        };
++        assert!(!slots.is_null());
++        SLOT_BASE.store(slots as usize, Ordering::Release);
++        let _ = ENTRIES.set(vec![Installed {
++            rva: 0x1000,
++            end: 0x1080,
++            fn_ptr: add as usize,
++            calls: AtomicU64::new(0),
++            trampoline: 0,
++        }]);
++        // SAFETY: the thunk pushes the index the entry table has and calls the
++        // bridge, which is the path a patched title function takes.
++        let sum = unsafe { call_bridge(2, 3) };
++        assert_eq!(sum, 5);
++        assert_eq!(calls(), vec![(0x1000, 1)]);
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn the_hash_is_fnv1a_64() {
++        assert_eq!(win::hash(b"hello"), 0xa430_d846_80aa_bd0b);
++        assert_eq!(win::hash(b""), 0xcbf2_9ce4_8422_2325);
++    }
++}
+-- 
+2.56.0.windows.2
+

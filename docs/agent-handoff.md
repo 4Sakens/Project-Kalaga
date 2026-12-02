@@ -94,6 +94,17 @@ cannot launch at the same time.
 | The fullcheck / A-B test tree | `D:/VIctory-RDNA-mainbuild` at `02b67355` | through **0147** (124) | **no** | diag and release 2026-11-30 18:56; fixed 512 MB cap |
 | The series' tip test tree | `D:/VIctory-RDNA-samebuild2` | through **0151** (the 128 patches on `c0d38c34`) | **yes** | `samebuild-tip`: **4.4/4.0** last-25 / h2h (the measure), **4.9/4.9** (the first), busy 97-98 % |
 | The series (source of truth) | the series' code at `a492724` (the patches; the docs/handoff on top, this file) | **128 patches, 0001-0151** | **yes** | applies in order on `c0d38c34` with plain `git am --keep-cr`, exit 0 (`logs/series-main-apply.out`) |
+| The full-recomp path (M1) | `D:/VIctory-RDNA-recompfull`, branch `recompfull` (the series through 0157) | **134 patches, 0001-0157** | **yes** | applies in order on `c0d38c34` with plain `git am --keep-cr`, exit 0 (`git worktree D:/VIctory-RDNA-series157`); diag build 2026-12-01 22:0x; run + A/B **pending** |
+
+**The full-recomp path (M1, 2026-12-01).** `docs/recomp.md`'s "Milestone 1" is the current state: the
+private recompiler emits a DLL of *leaf* functions, `victory-loader` verifies each entry (a `.pdata`
+start and an FNV-1a match over the live bytes) and patches the entry with a five-byte `jmp` to a
+trampoline, and a naked bridge calls the recompiled C with the title's own stack pointer. It is off
+unless `VICTORY_RECOMP_DLL` names a DLL **and** `VICTORY_RECOMP_FUNCS` selects entries (`all`, a count,
+or RVAs); `VICTORY_RECOMP_COUNTS` writes per-entry call counts every five seconds. The shipping DLL is
+the 19 functions that pass the differential harness; the 7 that fail are lifter defects named in the
+doc, not shipped. The loader never patches a function whose bytes do not match: a different dump or a
+different build of the title is refused per entry, not clamped.
 
 Every other chat's worktree is its own branch slice, cut from the `kalaga-prs` of its start
 date plus its own patch: the eight 0130+patch trees (one is 112 — correct carries 0138+0139)
