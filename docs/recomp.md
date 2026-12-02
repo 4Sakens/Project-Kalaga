@@ -290,7 +290,43 @@ of them is what the run's counter file answers; the measured A/B is the check
 that turning them on costs nothing and changes nothing, and **M1 makes no
 speed claim**.
 
-### Where this stands (2026-12-01, before the run)
+### Where this stands (2026-12-02, measured)
+
+- **In the game.** The diag build with the switch on booted to the boat with
+  **19 of 19 recompiled functions active (0 refused)** — the load line lists
+  their RVAs — and ran a measured 400-frame window at 3,893 draws/frame without
+  a crash.
+- **The counters say which are called.** `logs/recomp-full-counts.txt`, written
+  as that run exited: 393,838 calls over the run, carried by four functions —
+  `+0x4e8af90` 310,206, `+0x5962e0` 75,910, `+0x421adc0` 4,466 and `+0x7981d0`
+  3,186. The other fifteen are installed and verified but not reached in this
+  scene; they are elsewhere in the title (shutdown, menus, other missions) and
+  the classification cannot tell that from the bytes.
+- **fps is unchanged.** Same build, same save, one booking (`bench.py ab`,
+  1,200 warm + 400 measured frames, a then b, no input tape): off 4.70 fps at
+  98 % card busy, 3,842 draws/frame; recomp 4.91 fps at 97 %, 3,893. The
+  +4.3 % is 0.21 fps against a 0.00 fps allowance — inside the run-to-run
+  spread, so the difference is **not proven**, which is what this milestone
+  asks for.
+- **Why there was no tape.** The recorded tape is frame-indexed from its own
+  launch: replayed on a different save it sends the camera elsewhere, and the
+  first attempt measured 474 draws/frame and was void. `bench.py --input` is
+  optional now (`docs/performance.md`, "When there is no tape").
+- **Equivalence** is the differential harness: eight random trials per
+  function, comparing all registers, all YMM state, the arithmetic flags,
+  MXCSR and every changed byte of memory — 19 of 19. The milestone's
+  "equivalence mode on the same inputs for K frames" *in the game* is
+  substituted by that; it is a substitution and is named as one.
+- **Where M2 starts, measured offline.** Only ten title functions reference
+  the title's D3D12 imports — eight slots of `d3d12_xs.dll` and
+  `XboxBvhBuilder.dll` (device creation, virtual-memory configuration, root
+  signature serialization, BVH builds) — and all ten are gated on the indirect
+  call table (`recomp closure --imports d3d`). The renderer's cost is not in
+  those ten wrappers but in the writers whose memory those calls consume,
+  which is what M3's counters are for.
+- Not started: M2's implementation, M3-M6.
+
+## Where this stands (2026-12-01, before the run)
 
 - Installed offline, against the real image: the shipped DLL reports
   "19 of 19 recompiled functions active (0 refused)", and the test checks each
