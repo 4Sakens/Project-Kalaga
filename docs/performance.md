@@ -2274,8 +2274,9 @@ changes, what each maps to here, and what we already had is `docs/leonida-compar
 is a real difference, but ours draws only about 3.9k commands a frame against their ~10.5k, and
 our own 1080p arm cost the same as 4K: at this point the frame is not output-bound. The
 4K-at-0.67 against 2560x1440-at-1.0 A/B measured +2.3 % on the frame window
-(-9.8 % on the old metric, not proven); the 2.07 Mpx dynamic arm is
-unmeasured (below).
+(-9.8 % on the old metric, not proven); the 2.07 Mpx dynamic arm was
+unmeasured then -- it is rdna 0153 now (9.9 against 7.2 fps,
+`docs/retail-preset.md`).
 
 **What we already had.** Their headline (settling copies in the card's memory, 53 ms a frame) is
 our relay: `VICTORY_RELAY=2`, `VICTORY_RELAY_COPY=1`, `VICTORY_CARD_STEPS=2` (the handoff's relay
@@ -2307,7 +2308,7 @@ B, 900 measured frames each, the same tape and the head-to-head's data copy, not
 between launches): 4K at 0.67 **4.21 fps**, 93 % card busy, 14.1 ms preparing, 3,801 draws
 a frame; 1440p at 1.0 (fixed 3.69 Mpx) **4.31 fps**, 85 %, 25.7 ms, 2,981. Both arms draw
 about 3.7 Mpx, so this prices pixels at equal internal resolution, not the title's dynamic
-1080-1440 arm (2.07 Mpx), which is **still unmeasured**. The frame window says **+2.3 %**,
+1080-1440 arm (2.07 Mpx), which is **still unmeasured here** (rdna 0153's retail preset measures it: 9.9 against 7.2, `docs/retail-preset.md`). The frame window says **+2.3 %**,
 the old last-25-lines metric says **-9.8 %** (4.10 against 3.70), so the direction is not
 stable; one run each, the bench's allowance is **0.00 fps**, not proven. The diag binary was
 built at 20:00, before the fixes in 54c02358/f711115c; both arms run with the switches off,

@@ -512,6 +512,15 @@ class LaunchTests(TempCase):
         quality = launch.compose(assessment, scan, cfg).env
         self.assertEqual(quality["VICTORY_OUTPUT"], result.env["VICTORY_OUTPUT"])
         self.assertEqual(quality["VICTORY_RENDER_SCALE"], "0.67")
+        # Everything else is quality's: the two presets compose the same
+        # environment except the picture keys (the fixed scale out, the floor
+        # and the pacing in). Locked so a later quality change cannot drift
+        # retail's switches, which docs/retail-preset.md promises.
+        expected = dict(quality)
+        del expected["VICTORY_RENDER_SCALE"]
+        expected["VICTORY_RENDER_SCALE_MIN"] = "0.5"
+        expected["VICTORY_TEARING"] = "0"
+        self.assertEqual(result.env, expected)
         # Real-speed game time (VICTORY_MAX_STEP_MS=100): the world moves at
         # the wall clock down to 10 fps, as retail's 30 fps cadence does.
         self.assertEqual(result.env["VICTORY_MAX_STEP_MS"], "100")

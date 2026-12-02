@@ -4,8 +4,9 @@
 output whose world is drawn at the title's own dynamic resolution, 1080 to
 1440 lines, and brought up by the title's own upscaler. The HUD is laid out
 for 4K, as retail's is. The quality preset draws the same 4K output at one
-fixed scale, 0.67 (2560x1440, 3.72 Mpx); retail's range is the console's
-2.07-3.72 Mpx, and under this PC's load it sits at the 1080-line floor.
+fixed scale, 0.67 (about 2573x1447, 3.72 Mpx); retail's range is the
+console's 2.07-3.69 Mpx, and under this PC's load it sits at the 1080-line
+floor.
 
 The mechanism is ProjectLeonida/mandy's (GPL-3.0): its
 `LEONIDA_RENDER_SCALE_MIN` and its `scripts/play-X-1080-1440p.ps1`. This
@@ -20,7 +21,9 @@ The title's own upscaler on Series X has a render scale of 2/3
 That constant is not a fixed scale: it is the **lowest** scale the title's
 own dynamic resolution may pick. Each frame the title picks a scale above it
 by how long its frames take, and its largest render size (+0x94,
-`max(2/3, scale)`) is what its render targets are made for. So on the
+`max(2/3, scale)`, mandy's disassembly reading and ours; the runs below sit
+at the floor and so do not test the ceiling) is what its render targets are
+made for. So on the
 console the world moves between 1080 and 1440 lines inside a 4K output and
 the upscaler brings each frame up to 2160 lines ([`docs/leonida-compare.md`]
 row 15 has the same conclusion from mandy's side).
@@ -70,13 +73,14 @@ not reached there either (`d3d12/README.md`, "Where it stands").
   before they are written, as every site in that file is: another build of
   the title is left alone and said so.
 - `VICTORY_RENDER_SCALE_MIN=<s>`, 0.5 to 1.0. `VICTORY_RENDER_SCALE` still
-  wins if both are set (it pins; the floor would be written under it and
-  fail its own byte check).
+  wins if both are set: it pins, and `apply_asked` then does not write the
+  floor at all.
 - The log line names the place and the value:
   `resolution: the title's own upscaler's lowest scale (its dynamic
   resolution) (lowest 0.5) at title+0x28f1e7e: Done`.
-- Two unit tests: the floor's bytes are `OWN_SCALE`'s own tail, and
-  0.5 x 2160 = 1080 / (2/3) x 2160 = 1440. The loader's 60 tests pass.
+- One unit test holds both facts: the floor's bytes are `OWN_SCALE`'s own
+  tail, and 0.5 x 2160 = 1080 / (2/3) x 2160 = 1440. The loader's 60 tests
+  pass.
 
 The preset (`kalaga/presets.py`):
 
@@ -103,10 +107,9 @@ does about pacing is what the runtime can do:
   (`VICTORY_MAX_STEP_MS=100`, `_FEEL`): the title's own cap is 1/15 s a
   frame, and below 15 fps the world would run at half speed. At 8-10 fps
   this preset's world advances as retail's does, not slower.
-- **Presents wait for the refresh** (`VICTORY_TEARING=0`, `_RDNA_BASE`): no
-  tearing; the frame shown is a whole one. (`_RETAIL_PACING` in the preset;
-  it is in all three measurement arms, so the A/B prices pixels, not
-  presents.)
+- **Presents wait for the refresh** (`VICTORY_TEARING=0`, `_RETAIL_PACING`):
+  no tearing; the frame shown is a whole one. It is in all three measurement
+  arms, so the A/B prices pixels, not presents.
 - There is no frame-rate cap in this runtime (`grep FPS_CAP` finds nothing),
   and a 30 fps cap would do nothing at this frame rate. The steady-cadence
   question is measured below as the p99 frame time and the run-to-run
@@ -131,7 +134,10 @@ does about pacing is what the runtime can do:
 - The scope the task asks about — **the live budget (rdna 0148)** — is in
   the build and in every arm: the play base carries it, and neither Q nor R
   pins `VICTORY_CARD_BUFFERS_MB`, so the live policy sizes the card buffers
-  (512-768 MB) in both. Its effect shows in the VRAM column.
+  (512-768 MB) in both. Its effect shows in the VRAM column. That is what
+  "test the live budget in it" is here: no arm turns the live policy off,
+  so the A/B prices the two pictures on the policy the play build carries;
+  a 0148 on/off arm is a different question (`docs/performance.md`).
 - The save: `logs/pc-data-retail`, a copy of `logs/pc-data` (the user's save
   is never written), restored from `logs/pc-data-retail-pristine` before
   every launch, so the title's autosave cannot move the scene.
@@ -163,6 +169,11 @@ window (world+60 s to +300 s, 42-45 of the five-second reports):
 | R retail, second | 10.0 | 99.9 | 216.0 (176) | 6.4 | 30.6 | 72 % | 7,229 / 6,266 MB (960 over) |
 | RS retail+rtskip, first | 10.0 | 100.3 | 808.0 (763) | 6.6 | 30.3 | 73 % | 7,022 / 6,260 MB (762 over) |
 | RS retail+rtskip, second | 10.1 | 99.0 | 251.1 (211) | 6.7 | 30.4 | 71 % | 7,212 / 6,274 MB (938 over) |
+
+"Over" is the highest over-budget sample that run's card counter reported,
+against the budget it reported; the used and budget in the column are
+maxima from other samples, so used minus budget is a few megabytes off the
+overrun (7,922 - 6,176 = 1,746 against the 1,753 shown).
 
 The pairs, which is how this repo reads a booking (same build, same scene
 drift, one launch apart):
@@ -212,10 +223,13 @@ size 1920x1080):
 | Q2 -> R2 | 5.42 -> 5.13 (**-5.4 %**) | 4.54 -> 4.47 (-1.5 %) | 6.68 of 255 (2.6 %) |
 
 The HUD is laid out for the 4K output in both arms, and it measures the
-same size and place: the side-by-side composites
-(`logs/retail/compare-q2-r2.png`, `compare-r2-rs2.png`) show the minimap
-and the prompt bar sitting identically, and the few levels of difference
-are the animated water behind them and the captures' different moments.
+same size and place. Its box (the bottom-left quarter from 70 % down) is
+mostly water with the minimap in it, so the sharpness and difference
+numbers are a consistency check rather than a HUD-only measure; the
+side-by-side composites (`logs/retail/compare-q2-r2.png`,
+`compare-r2-rs2.png`) show the minimap and the prompt bar sitting
+identically, and the few levels of difference are the animated water behind
+them and the captures' different moments.
 The world is the part that moves: 5.4-7.5 % less Laplacian energy, not the
 44 % the pixel count falls by -- the title's upscaler and the half-size
 capture keep most of it.
@@ -251,11 +265,33 @@ look at for stills.
 It is the console's picture and 1.3-1.5x the frames, with a much shorter
 tail and the card half as far over its budget. The user's
 `logs/rdna-config.toml` is theirs (rule 8: never edit it), so this document
-recommends and does not switch it; the preset is one line where the config
-names its preset (`preset = 'rx7600-rdna-retail'`) or `python -m kalaga
-launch --preset rx7600-rdna-retail`, and the exact 50 switches the play
-config would carry are `logs/rdna-config.retail-r.toml`'s `[launch.extra_env]`
-minus its keys, save and capture lines. Quality stays one line away for
-stills. If the user would rather keep the fixed 1,440-line world and accept
-7 fps, quality is the answer instead -- but on this PC the 5-7 % of
-sharpness buys 28-48 % of frame rate, which is the better trade.
+recommends and does not switch it. Three things have to be true first, and
+none of them is a preset line:
+
+1. **The play binary must carry 0153.** `D:/VIctory-RDNA` at `4c770909` does
+   not (`VICTORY_RENDER_SCALE_MIN` is in neither its source nor its
+   binary); the measured 9.9 fps is `D:/VIctory-RDNA-retail`. The patch
+   applies cleanly to the play tree: apply it there,
+   `python -m kalaga build --config logs\rdna-config.toml`, and check the
+   launch log for `lowest 0.5 (its dynamic resolution)`. Without that the
+   switch is ignored and the title stays at its default 2/3 -- quality's
+   picture at quality's speed.
+2. **The shortcut's `--preset` must change.** `logs/play-rdna.cmd` passes
+   `--preset rx7600-rdna-quality`; it becomes `rx7600-rdna-retail`. The CLI
+   flag wins over the config, and `logs/rdna-config.toml` has no preset of
+   its own. A bare `python -m kalaga launch --preset rx7600-rdna-retail` is
+   not the same thing: without `--config logs\rdna-config.toml` it reads the
+   repo's `kalaga.toml` and launches the old `D:\VIctory` fork.
+3. **The play config's overrides stay.** Its `[launch.extra_env]` sets seven
+   keys over the preset. Six match the measured arm (the pool threads, the
+   ask gap, the key map, the glyphs and the save folder); the seventh is
+   visual: `VICTORY_AMBIENT_SPECULAR=0` where the measured arm ran the
+   preset's 1 (no colored specular in shadowed surfaces). Either clear that
+   line for the measured picture or accept the difference.
+
+Then `kalaga prepare --preset rx7600-rdna-retail` once, so the launch stops
+saying it was not prepared with this preset (0153 changes no shaders).
+Quality stays one line away for stills. If the user would rather keep the
+fixed 1,440-line world and accept 7 fps, quality is the answer instead --
+but on this PC the 5-7 % of sharpness buys 28-48 % of frame rate, which is
+the better trade.

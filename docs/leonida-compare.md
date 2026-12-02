@@ -39,12 +39,14 @@ the wall), and the card was ~95 % busy at ~113 ms at the boat whatever the
 pixels. Their card does **more draws** in 56 ms. The prior evidence pointed at
 the runtime's cost per command and per copy, not the resolution; the
 pixel-matched A/B (below) confirms the equal-pixel setting, while the 2.07
-Mpx dynamic arm is still unmeasured.
+Mpx dynamic arm was unmeasured then; since 2026-12-02 it is rdna 0153, the
+retail preset: 9.9 fps against quality's 7.2 (`docs/retail-preset.md`).
 
 The A/B against the **pixel-matched** arm (2560x1440 output at 1.0, 3.69 Mpx)
 ran; [the measurement](#measured-here-what-we-took) below carries it, with the
 HUD at both settings. The **Leonida-like dynamic** arm (the title's own
-upscaler, 1080-1440 lines, 2.07 Mpx at its floor) is still unmeasured.
+upscaler, 1080-1440 lines, 2.07 Mpx at its floor) was unmeasured here; it
+is rdna 0153 now, the retail preset (`docs/retail-preset.md`).
 
 ## Ranked: their measured changes, and whether we have them
 
@@ -70,7 +72,7 @@ narrowing, wave32, the upstream VIctory-RDNA batch).
 | 12 | `LEONIDA_ENTRY_ONCE` (a bind identical to the last is skipped) | -0.55-0.7 ms | **Not ported**: our bind path already checks the pipeline's own state; the remaining duplicate-bind win is small | `crates/victory-gpu/src/host/pipeline.rs` |
 | 13 | Batch kept per thread instead of made anew (`LEONIDA_BATCH_KEPT`) | -0.28/-0.35 ms | **Not ported**: small; our `Batch` tables are cleared with their room | `crates/victory-gpu/src/host.rs` |
 | 14 | Alias views read in place through a castable format (`LEONIDA_ALIAS_CAST`) | -1.3 ms card | **Deferred**: needs `CreateCommittedResource3`/`CreatePlacedResource2` and relaxed format casting (`ID3D12Device10`); a larger change than this turn's two ports | `crates/victory-gpu/src/resource.rs`, `texture.rs` |
-| 15 | Their dynamic-resolution launcher (1080-1440 lines, fc48622c2) | not a runtime switch; the setting behind their 2.07-3.69 Mpx | **Not ported**: it is a title-memory launcher mod, not the runtime; our `VICTORY_OUTPUT`/`VICTORY_RENDER_SCALE` are the levers here | `crates/victory-loader/src/resolution.rs`, `kalaga/presets.py` |
+| 15 | Their dynamic-resolution launcher (1080-1440 lines, fc48622c2) | not a runtime switch; the setting behind their 2.07-3.69 Mpx | **Ported as rdna 0153**: `VICTORY_RENDER_SCALE_MIN` writes the title's own floor, the launcher's mechanism; measured at 9.9 fps against quality's 7.2 -- `docs/retail-preset.md` | `crates/victory-loader/src/resolution.rs`, `kalaga/presets.py` |
 
 More submitting-thread ports in the same findings, smaller and taken or not on their own merits:
 
@@ -124,7 +126,8 @@ same tape and the head-to-head's data copy, not restored between launches):
 
 Both arms draw about 3.7 Mpx, so this prices **pixels at equal internal
 resolution**, not Leonida's dynamic setting (its floor is 1080 lines,
-2.07 Mpx). That arm is **still unmeasured** on our runtime. The pixel-matched
+2.07 Mpx). That arm is **still unmeasured on this build**; it is the retail
+preset's (rdna 0153, `docs/retail-preset.md`). The pixel-matched
 1440p arm is **2.3 % faster** on the bench's frame window, but the old
 last-25-lines metric says **9.8 % slower** (4.10 against 3.70), so the
 direction is not stable. One run each: the bench's own allowance is **0.00
@@ -152,7 +155,7 @@ to protect this slot. The switches (`VICTORY_ALIAS_DIRECT`,
 
 The pixel-matched A/B above has run: at 3.7 Mpx the setting is worth 2.3 %
 on the frame window (and -9.8 % on the old metric), not the 2x; the 2.07 Mpx
-dynamic arm is still unmeasured. The ranked table's point is that the largest measured items are already
+dynamic arm was unmeasured here; it is rdna 0153 now (`docs/retail-preset.md`). The ranked table's point is that the largest measured items are already
 here (the 53 ms relay, list fronts, index spans, indirect batch) or
 blocked/risky (placed title, scratch card, hash backoff), and the two ports
 are ms-scale. If the default-setting 2x is real on this PC, it is not one switch and not
@@ -171,4 +174,5 @@ changes when a copy is taken for the title's own and needs its own picture
 tour; the small-buffer pool is half-covered by our read-back pool and needs
 the shared-buffer path; the rest are 0.3-1.7 ms each, blocked on this PC, or
 measured slower here (barriers, wave32). None of them is a 2x switch; the pixel-matched setting was
-worth 2.3 % (frame window, not proven), and the dynamic arm is unmeasured.
+worth 2.3 % (frame window, not proven), and the dynamic arm is rdna 0153 now
+(`docs/retail-preset.md`).

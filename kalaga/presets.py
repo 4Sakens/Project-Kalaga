@@ -119,7 +119,8 @@ _SERIES_X_4K = {
 # ProjectLeonida/mandy's LEONIDA_RENDER_SCALE_MIN, GPL-3.0) and the title
 # picks the scale above it by itself, as it does on the console. Its largest
 # render size is max(2/3, this) = 2/3, so the range is 1920x1080 to
-# 2560x1440: 2.07-3.72 Mpx, the console's own, not a fixed 0.67. Under this
+# 2560x1440: 2.07-3.69 Mpx, the console's own, not the fixed 0.67 (3.72).
+# Under this
 # PC's load it sits at the 1080-line floor. No VICTORY_RENDER_SCALE: that
 # would pin the scale and take the dynamic range away.
 _SERIES_X_4K_RETAIL = {
