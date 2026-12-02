@@ -1,4 +1,4 @@
-From 88e25beca0143578cc8fa94dd552375e89989449 Mon Sep 17 00:00:00 2001
+From 2419e8f5ebf1c7349546a864f99220c5e0df6c20 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Wed, 2 Dec 2026 11:44:43 -0500
 Subject: [PATCH] pipelines: a bad line from before fingerprints still keeps
@@ -20,22 +20,26 @@ The one line on this machine is 48 bytes from 11-28:
 the compute program 0136 was written for (shader 39f0e9aeb156a61c, a loop
 header with 222 predecessors).  The title dispatches it 1.1 times a frame.
 Play (0130+0148) and the prefix through 0135 refuse it and count it dropped;
-with 0136 the host pipeline is made 6 s into the run and bound at frame 1707,
-and the 4K frame goes from 8.4 fps (118.4 ms) to 4.9-5.3 (188-203 ms).
+with 0136 the host pipeline is made in the run's first seconds and first bound
+at frame 1707, and the 4K frame goes from 8.4 fps (118.4 ms) to 4.9-5.3
+(188-203 ms).
 
 The JOIN pass is not what costs.  On 0130+0148+0132+0136, VICTORY_SPLIT_JOINS=0
-is 5.2 fps against 5.2 at the default width 4, and keeping JOIN to compute
-stages on the whole range's base is 4.7 (210.4 ms) — the base's own number.
-It is the program: 65-85 ms of the 4K frame.
+is 5.2 fps against 5.2 at the default width 4 (same translations, so the pass
+alone), and keeping JOIN to compute stages on the whole range's base is 4.7
+(210.4 ms) — the base's own number.  It is the program: 70-85 ms of the 4K
+frame.
 
 A line with no fingerprint in it cannot be pinned on another translator or
 driver — 32 hex characters, where a fingerprint is 16 — so it stays, as it
 did before 0136; a line written since is still tried again under another
-fingerprint, and deleting the file still retries everything.
+fingerprint, and deleting the line from the file still retries it.  A cache with no such line is as 0136 left it: the
+program is made and the frame pays for it.
 
 Tested: cargo test -p victory-gpu --lib a_bad_line_says_whose_it_is; a 4K run
-of the same prefix with this (logs/measure-regress10.log): 10.5 fps (95.2 ms,
-a contended arm, so a lower bound) with "dropped 1.0/frame without a host
+of the same prefix with this against the play in one booking
+(logs/measure-regress11.log): 8.6 fps (116.4 ms) against the play's 8.8
+(113.9), the fixed arm uncontended, with "dropped 1.0/frame without a host
 pipeline: refused [compute 39f0e9aeb156a61c]".
 ---
  apps/victory/src/warm.rs                 |  6 ++---
