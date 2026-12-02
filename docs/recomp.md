@@ -292,20 +292,23 @@ speed claim**.
 
 ### Where this stands (2026-12-02, measured)
 
-- **In the game.** The diag build with the switch on booted to the boat with
-  **19 of 19 recompiled functions active (0 refused)** in every launch — the
-  load line lists their RVAs — and ran measured 400-frame windows without a
-  crash: six launches across the two bookings, 3,710–3,893 draws/frame.
-- **The counters say which are called.** `logs/recomp-full-counts.txt`, written
-  as each run exited, has nineteen rows and, in each file that was read, the
-  same five nonzero:
+- **In the game.** The diag build booted to the boat with **19 of 19
+  recompiled functions active (0 refused)** in each of the three launches that
+  had the switch on — the load line lists their RVAs — and every measured
+  400-frame window of the six launches (three off, three on) ran without a
+  crash, at 3,710–3,893 draws/frame.
+- **The counters say which are called.** `logs/recomp-full-counts.txt` is
+  rewritten every five seconds while a run lives, so what a launch leaves
+  behind is its last tick. It has nineteen rows and, in each file that was
+  read, the same five nonzero:
   `+0x4e95290` 428,478; `+0x596110` 111,668; `+0x4219e40` 4,066; `+0x7981d0`
-  3,250; `+0x124c260` 69 — 547,531 calls in the last run, 393,838 in the
-  first. The totals differ because the counter runs from install to exit, not
-  over the measured window; the ranking does not move. The other fourteen are
-  installed and verified but not reached in this scene; they are elsewhere in
-  the title (shutdown, menus, other missions) and the classifier cannot tell
-  that from the bytes.
+  3,250; `+0x124c260` 69 — 547,531 calls in the second booking's last
+  switch-on run (m1d's b3), 393,838 in the first booking's (m1c's b, whose file
+  the later runs overwrote). The totals differ because the counter runs from
+  install to exit, not over the measured window; the ranking does not move.
+  The other fourteen are installed and verified but not reached in this scene;
+  they are elsewhere in the title (shutdown, menus, other missions) and the
+  classifier cannot tell that from the bytes.
 - **No effect on fps is detectable at this power.** Same build, same save, one
   booking, four launches in a-b-b-a order (`bench.py ab --runs 4`, 1,200 warm +
   400 measured frames, no input tape): off 4.45 and 4.95 fps (mean 4.70, spread
@@ -313,8 +316,16 @@ speed claim**.
   both at 97–99 % card busy. The +4.0 % gap in the means is 0.19 fps against
   the bench's 0.35 fps allowance (Welch t 0.7), and the off arm's own spread —
   4.45 to 4.95 — brackets the recomp mean, so the verdict stays **not proven**.
-  The honest reading is "no effect detectable at this power", not "identical":
-  at two launches per arm this scene cannot resolve a few percent.
+  An earlier booking of one launch per arm had read 4.70 off against 4.91 on,
+  with a zero allowance by construction. The honest reading is "no effect
+  detectable at this power", not "identical": at two launches per arm this
+  scene cannot resolve a few percent.
+- **And it could not have shown one.** 547,531 calls in a launch of 1,200 warm
+  + 400 measured frames is about 340 calls a frame; each replaced entry is a
+  handful of instructions, so even at a deliberately high 1 µs a call that is
+  0.34 ms of a 204 ms frame, 0.17 %. M1 replaces nineteen of the title's
+  smallest functions and keeps its own promise — it proves the path, not a
+  gain. A measurable number needs more admitted functions, which is M2's job.
 - **Why there was no tape.** The recorded tape is frame-indexed from its own
   launch: replayed on a different save it sends the camera elsewhere, and the
   first attempt measured 474 draws/frame and was void. `bench.py --input` is
