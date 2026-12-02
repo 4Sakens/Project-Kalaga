@@ -2557,8 +2557,8 @@ restored per launch; h1c and h1d built inside the booking.
 | h1d | +0132,0136 | **4.9** | 203.1 | 824 | 3,895 | 32.9 | 97 % |
 | play | 0130+0148 | **10.3** | 96.8 | 367 | 3,831 | 33.6 | 95 % |
 
-The two prefix arms differ by one patch: h1c carries 0135 and runs at 8.4, h1d carries 0136
-instead and runs at 4.9 — **3.5 fps, 85 ms, for 0136**, at the same draws (3,895 against
+The two prefix arms swap one patch for the other: h1c carries 0135 and runs at 8.4, h1d
+carries 0136 and runs at 4.9 — **3.5 fps, 85 ms, for 0136**, at the same draws (3,895 against
 3,932) and with the card busy in both. It is a level, not a window effect: h1d is 4.9 here
 and 5.2-5.3 in stage 9. h1c is 1.9 fps under the play, which is 0132's and this booking's
 spread (stage 7 measured 0132 at 11 % in its own booking); 0135 sits in the fast arm, 0136
@@ -2597,11 +2597,16 @@ h1d and the fixed arm carry the same translations (0136's cache key: the patch t
 neither `shader_opt` nor `host_settings`), so the refusal is the only difference between
 their 4.9-5.3 and 8.6.
 
+The line is stale: `warm-done.txt` holds the same key under fingerprint `5ced183ab1e0b493`,
+and the program finished in about two minutes even with the JOIN pass off. 0136 is right
+that it can be made; a run need not make it. 0163 keeps the line because the play build
+does, and at 1.1 dispatches a frame it is 85 ms of the 4K frame that build does not pay.
+
 #### Stage 11, the fix against the play in one booking (2026-12-02)
 
 **0163** keeps a line with no fingerprint in it — 32 hex characters, where a fingerprint is
-16 — so a line written before 0136 stays, as it did before it; a line written since is still
-tried again under another fingerprint, and deleting the line still retries it. One booking
+16 — so a line written before 0136 stays, as it did before it — deliberately, matching
+0130+0148's frame; a line written since is still tried again under another fingerprint, and deleting the line still retries it. One booking
 (`logs/measure-regress11.log`, same preset and save per launch; the play arm ran with
 `cargo` up, `contended=1`, so its number is held down):
 
@@ -2640,14 +2645,14 @@ booking's **first launch, labelled "warm-up, not the measure" by its own runner*
 64 % card-queued with 95-107 ms preparing, i.e. still translating shaders. The regression is
 therefore real, and every claim here is an inside-one-booking comparison.
 
-### Not the cause, and what is left
+### The cause, the fix, and what is left
 
 **0136 is the step** (stage 8: 8.4 without it, 4.9 with) — and its JOIN pass is not
 (stage 9: 5.2 with the pass off against 5.2 on; 4.7 for a compute-only JOIN on the base,
 which is the base's own number). What costs is the compute program `0743af…` that `warm`
-gave up on after 180 s: 0136's fingerprint change stops reading the pre-0136 line, the
-program is made in the run's first seconds, and its 1.1 dispatches a frame are 85 ms of the
-4K frame (stage 10). **0163** keeps a line written before fingerprints, and the h1d prefix
+gave up on (the line is stale now — the program compiles in about two minutes): 0136's
+fingerprint change stops reading it, the program is made in the run's first seconds, and
+its 1.1 dispatches a frame are 85 ms of the 4K frame (stage 10). **0163** keeps a line written before fingerprints, and the h1d prefix
 returns to the play's frame (stage 11: play 8.8 fps, the fixed arm 8.6).
 Nothing else in the range needs a default flipped: 0142 off costs the picture (black
 shores), 0138 on is 0.3 fps faster and removes a 35 ms card wait, and the rest — 0132 about
