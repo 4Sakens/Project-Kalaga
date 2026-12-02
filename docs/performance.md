@@ -2528,10 +2528,29 @@ is busy 97 % in H1 and 95 % in play, so the extra work is the card's, not the su
 thread's. This re-reads two earlier results: 0142's off-is-slower and 0148's CPU fix were
 both measured on a tree that already had the first half's cost, so neither could see it.
 
-**Stage 7 splits that half** (`logs/measure-regress7.sh`, running): it builds h1a
-(0132,0135,0136) and h1b (0132 alone) and measures h1a / h1b / play at 4K in one booking.
-h1a fast names 0137-0140; h1a slow with h1b slow names 0132's room test; h1a slow with h1b
-fast names 0135/0136.
+#### Stage 7, splitting the first half: 0132 about a frame, 0135/0136 two more (2026-12-02)
+
+One booking (`logs/measure-regress7.log`, `fail=0`), the same preset, save restored per
+launch; h1a and h1b were built inside the booking (145 s and 140 s).
+
+| arm | tree | fps (h2h median) | ms | p99 | draws | preparing |
+|---|---|---|---|---|---|---|
+| play | 0130+0148 | **8.6** | 116.1 | 1352 | 3,805 | 34.1 |
+| h1b | +0132 | **7.7** | 129.4 | 643 | 3,862 | 35.7 |
+| h1a | +0132,0135,0136 | **5.8** | 171.5 | 632 | 3,798 | 32.7 |
+
+0132 alone is about a frame (11 %, at the booking window's edge); 0135 and 0136 together
+another **1.9 fps**. The card is busy 94-96 % in all three arms, so this is card work again,
+and it comes in steps rather than from one switch: no single patch of the first half costs
+the whole 3 fps. The small memory lines are no help either — every arm, the play included,
+is 1.5-1.8 GB over the card's budget (play 8,135 of 6,407 MB, h1a 7,830 of 6,405), so
+paging is a background all the arms share, not the step.
+
+**Stage 8** (running) builds h1c (0132+0135) and h1d (0132+0136); **stage 9** (queued)
+reruns h1d with `VICTORY_SPLIT_JOINS=0` and `=8`. 0136's JOIN pass is on by default
+(`DEFAULT` excludes it, but `shader_opt()` ORs it back in unless the width is 0) and
+rewrites any block with more than four predecessors, so both *which patch* and *whether its
+switch is the mechanism* get measured.
 
 ### The RT-only skip A/B: not taken, -18.1 %
 
@@ -2566,9 +2585,11 @@ switch, is 0.3 fps faster and removes a 35 ms card wait, so it stays on. Stage 5
 rest in the pixel path: the tip scales 2.78x with 2.8x fewer pixels where the play scales
 1.55-1.76x, so the 4K excess is work per pixel, not per draw. The remaining GPU-side code in
 the range is unconditional (0132/0135/0141 are off by default; 0142 off is already slower),
-and stage 6 put that work in **0132-0140** (H1 4.3 against the play's 8.8, with the base at
-4.7), so stage 7 splits that half with h1a and h1b; a GPU counter comparison (render-target
-bytes, texture reads) remains the no-build alternative for whichever patch it names.
+stage 6 put that work in **0132-0140** (H1 4.3 against the play's 8.8, with the base at
+4.7), and stage 7 split that half into **0132** (about a frame) and **0135/0136** (about
+two): stages 8 and 9 name which of the pair and whether 0136's JOIN width is the mechanism.
+A GPU counter comparison (render-target bytes, texture reads) remains the no-build
+alternative for the last of it.
 
 **The series' numbering moved while this was written:** `patches/rdna` holds **139
 patches through 0162** (0153-0160 landed from other chats today; 0161 is the frame
