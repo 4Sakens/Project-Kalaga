@@ -2506,12 +2506,32 @@ arm is a lower bound. Same save restored per launch, 640 s a run.
   tail is not stable.
 - **What is left:** name the pixel-side difference. It is not behind a switch: 0132, 0135
   and 0141 are off by default in the tip, 0142 off at 4K already measured 4.00 a frame in
-  stage 1, and 0138 is cleared. **Stage 6, queued behind `play-retail`, is the first split:** it builds the prefix
-  (0130+0148 plus 0132,0135,0136,0137,0138,0139,0140 — `D:/VIctory-RDNA-h1`, which applies
-  7/7) and measures play / H1 / the 0147 base at 4K in one booking
-  (`logs/measure-regress6.sh`, results in `logs/measure-regress6.log`). A slow H1 puts the
-  cost in 0132-0140; a fast one puts it in 0141-0147. A GPU counter comparison (render-target
-  bytes, texture reads per frame) is the no-build alternative.
+  stage 1, and 0138 is cleared. So stage 6 split the range with a build; it is below.
+
+#### Stage 6, the prefix split: the first half carries it (2026-12-02)
+
+One booking at the same 4K preset, save restored per launch, nothing contended
+(`logs/measure-regress6.log`, `fail=0`, `contended=0`). H1 is `D:/VIctory-RDNA-h1`
+(0130+0148 plus 0132,0135,0136,0137,0138,0139,0140; the seven patches applied 7/7), built
+in the same booking; the base is `D:/VIctory-RDNA-mainbuild`.
+
+| arm | tree | fps (h2h median) | ms | p99 | draws (last-25) | preparing ms |
+|---|---|---|---|---|---|---|
+| play | 0130+0148 | **8.8** | 113.6 | 347 | 3,853 | 35.8 |
+| H1 | +0132..0140 | **4.3** | 222.5 | 553 | 3,856 | 46.2 |
+| base | 0130+0132..0147, no 0148 | **4.7** | 210.4 | 498 | 3,857 | 88.5 |
+
+H1 runs at the base's speed (4.3 against 4.7, both inside the ~10 % either-way window) and
+at half the play's, with the same draws (3,856 against 3,853). **The 4K frame's excess is in
+0132-0140**, the seven patches before 0141; 0141-0147 add nothing measurable to it. The card
+is busy 97 % in H1 and 95 % in play, so the extra work is the card's, not the submitting
+thread's. This re-reads two earlier results: 0142's off-is-slower and 0148's CPU fix were
+both measured on a tree that already had the first half's cost, so neither could see it.
+
+**Stage 7 splits that half** (`logs/measure-regress7.sh`, running): it builds h1a
+(0132,0135,0136) and h1b (0132 alone) and measures h1a / h1b / play at 4K in one booking.
+h1a fast names 0137-0140; h1a slow with h1b slow names 0132's room test; h1a slow with h1b
+fast names 0135/0136.
 
 ### The RT-only skip A/B: not taken, -18.1 %
 
@@ -2545,9 +2565,10 @@ dropped pipeline (0136), or 0138's GPU-reset protection — and 0138, the one me
 switch, is 0.3 fps faster and removes a 35 ms card wait, so it stays on. Stage 5 puts the
 rest in the pixel path: the tip scales 2.78x with 2.8x fewer pixels where the play scales
 1.55-1.76x, so the 4K excess is work per pixel, not per draw. The remaining GPU-side code in
-the range is unconditional (0132/0135/0141 are off by default; 0142 off is already slower), so
-stage 6's prefix build is the next step; a GPU counter comparison (render-target bytes,
-texture reads) is the no-build alternative.
+the range is unconditional (0132/0135/0141 are off by default; 0142 off is already slower),
+and stage 6 put that work in **0132-0140** (H1 4.3 against the play's 8.8, with the base at
+4.7), so stage 7 splits that half with h1a and h1b; a GPU counter comparison (render-target
+bytes, texture reads) remains the no-build alternative for whichever patch it names.
 
 **The series' numbering moved while this was written:** `patches/rdna` holds **139
 patches through 0162** (0153-0160 landed from other chats today; 0161 is the frame
