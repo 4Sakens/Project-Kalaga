@@ -2,8 +2,8 @@
 
 Both readers have to slice the same frames, or their rows stop being
 comparable: this module owns the frame-line pattern, the 1000-draw cut and the
-last-25 window.  `regress-read.py` reports the fps of that window;
-`regress-profile.py` reports the runtime's per-frame profile lines inside it.
+last-25 window.  `regress_read.py` reports the fps of that window;
+`regress_profile.py` reports the runtime's per-frame profile lines inside it.
 """
 
 import re

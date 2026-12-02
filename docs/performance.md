@@ -2340,11 +2340,11 @@ each or measured slower here (barrier narrowing, wave32, the upstream VIctory-RD
 
 The FACTS were: the play build (0130 + 0148, `4c770909`) runs **8.0-8.4 fps** at Chapter
 I's boat, the full series through 0147 runs **3.5 cold / 3.0 warm**, and turning two of its
-switches off moved it only to 4.8-4.9 — so "something in 0131-0147 halves fps". Three
+switches off moved it only to 4.8-4.9 — so "something in 0131-0147 halves fps". Four
 bookings later: **no default-on switch is the cost** (stage 1), **0148 closes the CPU gap
 and the frame stays 1.6x behind** (stage 2), and what is left is per-pixel work on the
 card (stage 5). The number is the median of the last 25 frame lines with 1000+ draws
-(`scripts/regress_read.py`, which also prints the h2h column through `scripts/h2h.py`);
+(`scripts/regress_read.py`; the tables' h2h column is the booking runners' `scripts/h2h.py read`);
 each profile row is the runtime's own per-frame lines inside those same 25 frames
 (`scripts/regress_profile.py`, sharing `scripts/regress_common.py`).
 
@@ -2471,8 +2471,6 @@ base **4.90** (4.1-5.6).
   queued only **67-71 %** of the frame, so both arms are CPU-bound and measure the snapshot
   tax. The tip's arm also ran with `cargo` up, so its 9.70 against the play's 10.50 is
   contended, not a clean ratio.
-- **Stage 5 below answers it.**
-
 
 ### Stage 5: the excess is per-pixel work, not the command stream (2026-12-02)
 
@@ -2488,14 +2486,15 @@ arm is a lower bound. Same save restored per launch, 640 s a run.
 | tip @4K, 0138 off | the same | 4.60 | 4.5-4.9 | 215.1 | 42.8 ms | 98 % | no |
 
 - **At 1.33 Mpx the two builds meet.** The tip measures 13.60 against the play's 13.00,
-  and the play's arm had `cargo` up, so the tip is level at worst. The tip's 73.6 ms frame
-  with work queued 89 % of it bounds its card work at **<=65 ms** — a build with 1.6x the
-  play's card work (~105 ms) could not fit in that frame. **No per-draw excess is left at
-  1.33 Mpx.**
+  and the play's arm had `cargo` up. On the h2h window the same arms are play 14.2 against
+  tip 12.9 — within ~10 % either way. The tip's 73.6 ms frame with work queued 89 % of it
+  bounds its card work at **<=65 ms** — a build with 1.6x the play's card work (~110 ms)
+  could not fit in that frame. **No per-draw excess of the 4K gap's size is left at 1.33
+  Mpx.**
 - **The tip's frame scales with the pixel count; the play's does not.** 4.90 -> 13.60 is
   **2.78x** for 2.8x fewer pixels, almost exactly linear. The play goes 7.4-8.4 -> 13.00,
-  only **1.55-1.76x**, because at 1.33 Mpx its own 74-77 ms CPU floor takes over (preparing
-  37.0 ms plus the copies back). So the extra ~70 ms the tip spends per 4K frame is
+  only **1.55-1.76x**, because at 1.33 Mpx its CPU side — preparing 37.0 ms plus 14.7 ms
+  copying back — sets a 52 ms floor under its 77 ms frame. So the extra ~70 ms the tip spends per 4K frame is
   **pixel work the play does not do**, on the target/shader side: a per-draw, per-state or
   command-stream cost would not vanish when the pixels do.
 - **0138 is not it, and is worth keeping.** With `VICTORY_HELPER_LANES=0` the tip drops to
@@ -2505,10 +2504,11 @@ arm is a lower bound. Same save restored per launch, 640 s a run.
 - **The tail moved too.** The tip @4K arm's p99 was **3.5 s** (stage 2's tip: 0.36 s) — one
   long stall inside the window; the medians above still order the arms, but the tip's 4K
   tail is not stable.
-- **What is left:** name the pixel-side difference. The geometry switch (0142 off at 4K) is
-  pixel-scaled too and worth one booking; so are 0132's windows, 0135's texture classes and
-  0141's residency at 4K, one at a time on the tip. A GPU-side counter (render-target bytes
-  and texture reads per frame) is the direct route if those are flat.
+- **What is left:** name the pixel-side difference. It is not behind a switch: 0132, 0135
+  and 0141 are off by default in the tip, 0142 off at 4K already measured 4.00 a frame in
+  stage 1, and 0138 is cleared. Naming it needs a build — 0130+0148 with 0136's relay
+  joins, then with 0137/0140/0145/0146/0147's unconditional code, at 4K — or a GPU counter
+  comparison (render-target bytes, texture reads per frame) first, which needs no build.
 
 ### The RT-only skip A/B: not taken, -18.1 %
 
@@ -2541,9 +2541,10 @@ No patch is exported: a default flip would cost the picture (0142's black shores
 dropped pipeline (0136), or 0138's GPU-reset protection — and 0138, the one measured
 switch, is 0.3 fps faster and removes a 35 ms card wait, so it stays on. Stage 5 puts the
 rest in the pixel path: the tip scales 2.78x with 2.8x fewer pixels where the play scales
-1.55-1.76x, so the 4K excess is work per pixel, not per draw. The next arms are 0142 off
-at 4K, then 0132/0135/0141 at 4K, one at a time on the tip; a GPU counter comparison
-(render-target bytes, texture reads) is the direct route if those are flat.
+1.55-1.76x, so the 4K excess is work per pixel, not per draw. The remaining GPU-side code in
+the range is unconditional (0132/0135/0141 are off by default; 0142 off is already slower),
+so the next step is a build — 0136's relay joins first — or a GPU counter comparison
+(render-target bytes, texture reads) to aim it.
 
 **The series' numbering moved while this was written:** `patches/rdna` holds **137 patches
 through 0160** (0153-0160 landed from other chats today), so the next free number is
