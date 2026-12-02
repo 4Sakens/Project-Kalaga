@@ -112,10 +112,11 @@ stages are held until the run has been up that long, then let go, once, with a
 log line saying when. `VICTORY_BVH_BUILDER=1` still asks for the builder; the
 delay only says when.
 
-The cost of delaying is real and shows in the picture: the static structures
-that streamed in before the switch stay packed (the rehydration programs run
-once, when the world is streamed), so what the delay buys is the dynamic
-structures and everything streamed after it. A run with the builder on from
+The cost of delaying is paid in the traversal, not shown in a capture: static
+structures that streamed in before the switch stay packed, with no host copy,
+so their node tests take the per-lane software path instead of the card's
+instruction (`memory.rs`'s fallback above). What the delay buys is the dynamic
+structures and everything streamed after it; a run with the builder on from
 the start has all of it and cannot get through the picker.
 
 ## The measurement
@@ -126,7 +127,11 @@ preset's switches with ambient specular off in every arm - the fourth switch
 the preset sets - and only the RT switches changing between arms). Arms: **base** (ray tracing off),
 **rt** (builder + AMD node test), **rtsoft** (builder, node test emulated),
 **rtbal** (rt with the GI preset retuned). `logs/measure-hwrt.log` is the
-run of record.
+run of record. The runner is `scripts/measure-hwrt.sh`; its config copies come
+from `scripts/make-hwrt-configs.py` (the same-build config, pointed at this
+worktree), and the save it restores before every launch is a pristine copy of
+the boat save (`logs/pc-data-samebuild-pristine`). Those two inputs are local
+files and are not in the repo.
 
 Seven launches (the first a warm-up), one build, one save restored before
 each, the same scripted
@@ -216,8 +221,8 @@ emulated in DXIL, with its own tests against the reference, and the card
 matches that reference bit for bit (the live test above); it keeps base's
 water and loses 8 % of the cockpit. So the node test is
 not what changes the light - the builder and the light traced against what it
-built are. One hardware run sits inside base's range and the other is 21 luma
-below it; the two runs differ from each other by 21.
+built are. One hardware run sits inside base's range; the other is 22 luma below it
+(82.4 against 104.3), and the two runs differ from each other by 21.
 
 Two runs cannot name why. The memory table is the lead: rt2 turned 15 title
 pages a frame down where rt1 turned 2, on a card 1.8-1.9 GB over its budget in

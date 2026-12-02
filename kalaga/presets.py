@@ -380,6 +380,25 @@ _RDNA_QUALITY_ENV = {
     "VICTORY_RESIDENCY_PRIORITY": "0",
 }
 
+# The title's own ray tracing, on: the opt-in "best lighting" preset. The
+# structure builder's stages run (`VICTORY_BVH_BUILDER`) and the console's
+# node test goes through AMD's hardware `IntersectBvhNode` on RDNA 2+ cards
+# (`VICTORY_HW_BVH`), so the irradiance cache, the lamp shadows and the
+# screen probes trace against the title's own structures instead of every
+# ray missing. The builder waits for the world (`VICTORY_BVH_BUILDER_AFTER`):
+# a frame with it on is seconds long, and the opening streams at that speed.
+# Ambient specular is off, as in the measured arms: the flat coloured
+# highlight the quality preset adds to surfaces the sun does not light is
+# exactly what the traced light replaces (docs/ray-tracing.md). It is the
+# quality preset with these four switches and nothing else.
+
+_BEST_LIGHT = {
+    "VICTORY_BVH_BUILDER": "1",
+    "VICTORY_HW_BVH": "1",
+    "VICTORY_BVH_BUILDER_AFTER": "200",
+    "VICTORY_AMBIENT_SPECULAR": "0",
+}
+
 PRESETS: dict[str, Preset] = {
     p.name: p
     for p in (
@@ -398,6 +417,13 @@ PRESETS: dict[str, Preset] = {
             # The shared quality switches; the picture is the 4K output
             # pinned at 0.67.
             env={**_RDNA_QUALITY_ENV, **_SERIES_X_4K},
+        ),
+        Preset(
+            name="rx7600-rdna-bestlight",
+            summary="rx7600-rdna-quality with the title's own ray-traced light and shadows on (opt-in: the card pays for it)",
+            checkout="rdna",
+            console="series-x",
+            env={**_RDNA_QUALITY_ENV, **_SERIES_X_4K, **_BEST_LIGHT},
         ),
         Preset(
             name="rx7600-rdna-retail",
@@ -526,33 +552,6 @@ PRESETS: dict[str, Preset] = {
         ),
     )
 }
-
-
-# The title's own ray tracing, on: the opt-in "best lighting" preset. The
-# structure builder's stages run (`VICTORY_BVH_BUILDER`) and the console's
-# node test goes through AMD's hardware `IntersectBvhNode` on RDNA 2+ cards
-# (`VICTORY_HW_BVH`), so the irradiance cache, the lamp shadows and the
-# screen probes trace against the title's own structures instead of every
-# ray missing. The builder waits for the world (`VICTORY_BVH_BUILDER_AFTER`):
-# a frame with it on is seconds long, and the opening streams at that speed.
-# Ambient specular is off, as in the measured arms: the flat coloured
-# highlight the quality preset adds to surfaces the sun does not light is
-# exactly what the traced light replaces (docs/ray-tracing.md). It is the
-# quality preset with these four switches and nothing else.
-_BEST_LIGHT = {
-    "VICTORY_BVH_BUILDER": "1",
-    "VICTORY_HW_BVH": "1",
-    "VICTORY_BVH_BUILDER_AFTER": "200",
-    "VICTORY_AMBIENT_SPECULAR": "0",
-}
-
-PRESETS["rx7600-rdna-bestlight"] = Preset(
-    name="rx7600-rdna-bestlight",
-    summary="rx7600-rdna-quality with the title's own ray-traced light and shadows on (opt-in: the card pays for it)",
-    checkout="rdna",
-    console="series-x",
-    env={**PRESETS["rx7600-rdna-quality"].env, **_BEST_LIGHT},
-)
 
 
 # Inherited variables a preset keeps: where files are, not how to run.
