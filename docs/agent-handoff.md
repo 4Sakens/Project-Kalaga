@@ -94,7 +94,7 @@ cannot launch at the same time.
 | The fullcheck / A-B test tree | `D:/VIctory-RDNA-mainbuild` at `02b67355` | through **0147** (124) | **no** | diag and release 2026-11-30 18:56; fixed 512 MB cap |
 | The series' tip test tree | `D:/VIctory-RDNA-samebuild2` | through **0151** (the 128 patches on `c0d38c34`) | **yes** | `samebuild-tip`: **4.4/4.0** last-25 / h2h (the measure), **4.9/4.9** (the first), busy 97-98 % |
 | The series (source of truth) | the series' code at `a492724` (the patches; the docs/handoff on top, this file) | **128 patches, 0001-0151** | **yes** | applies in order on `c0d38c34` with plain `git am --keep-cr`, exit 0 (`logs/series-main-apply.out`) |
-| The full-recomp path (M1) | `D:/VIctory-RDNA-recompfull`, branch `recompfull` (the series through 0158) | **135 patches, 0001-0158** | **yes** | applies in order on `c0d38c34` with plain `git am --keep-cr`, exit 0 (`git worktree D:/VIctory-RDNA-series157`); diag rebuilt 2026-12-01 22:07 (with 0158); run + A/B **pending** |
+| The full-recomp path (M1) | `D:/VIctory-RDNA-recompfull`, branch `recompfull` (the series through 0160) | **137 patches, 0001-0160** | **yes** | applies in order on `c0d38c34` with plain `git am --keep-cr`, exit 0 (`git worktree D:/VIctory-RDNA-series157`); diag rebuilt 2026-12-01 22:5x (with 0160); run + A/B **pending** |
 
 **The full-recomp path (M1, 2026-12-01).** `docs/recomp.md`'s "Milestone 1" is the current state: the
 private recompiler emits a DLL of *leaf* functions, `victory-loader` verifies each entry (a `.pdata`

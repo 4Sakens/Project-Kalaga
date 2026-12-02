@@ -1,0 +1,187 @@
+From 8faa759505dce00c45fd9fd508f8d9dbd1f1fb91 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Tue, 1 Dec 2026 22:31:44 -0500
+Subject: [PATCH] Recomp: r8/r9 reach their Ctx slots, and the entry patch
+ waits for the table
+
+The second audit traced the bridge's frame writes and found the defect the
+differential harness cannot see: the prologue copied the caller's r8 and r9
+into slots 0x18 and 0x20, which belong to rbx and rsp, so a recompiled
+function saw zeros as its fourth and fifth arguments and every call returned
+with the title's r8 and r9 zeroed. They now go to 0x40 and 0x48 (Ctx slots 8
+and 9), and the bridge test carries four arguments and sums all of them, which
+fails with 5 instead of 14 if the wiring regresses.
+
+Two more from the same audit, both "the slot outlives its readers":
+
+- the caller's stack pointer is pushed before the slot is freed and popped
+  after, so no instruction reads the frame once another thread may own it.
+- ENTRIES and the image range are published before the first entry is patched;
+  a title thread entering a patched function in that window used to find no
+  table and return without running the function.
+---
+ crates/victory-loader/src/recomp/native.rs | 83 ++++++++++++++--------
+ 1 file changed, 53 insertions(+), 30 deletions(-)
+
+diff --git a/crates/victory-loader/src/recomp/native.rs b/crates/victory-loader/src/recomp/native.rs
+index 6a97383d..e9bf2bea 100644
+--- a/crates/victory-loader/src/recomp/native.rs
++++ b/crates/victory-loader/src/recomp/native.rs
+@@ -11,9 +11,9 @@
+ //!    RVAs) and verifies each one twice: the RVA is the start of a function
+ //!    in the title's own `.pdata`, and the live bytes hash to what the DLL
+ //!    was built from (FNV-1a over `[rva, end)`);
+-//! 3. writes `push <index>; jmp <bridge>` into a page allocated within
+-//!    ±2 GiB of the image, and a five-byte `jmp rel32` over the title
+-//!    function's entry;
++//! 3. writes `push <index>; jmp qword ptr [<the bridge>]` into a page
++//!    allocated within ±2 GiB of the image, and a five-byte `jmp rel32` over
++//!    the title function's entry;
+ //! 4. on every call, [`bridge`] saves the registers the title's ABI passes
+ //!    arguments in (and the ones a function may return values in), builds a
+ //!    [`Ctx`] whose stack pointer is the caller's own, calls the recompiled
+@@ -168,9 +168,9 @@ unsafe extern "C" fn bridge() {
+         "mov r10, [rsp + 0x10]",
+         "mov [rcx + {frame} + 0x10], r10",
+         "mov r10, [rsp + 0x18]",
+-        "mov [rcx + {frame} + 0x18], r10",
++        "mov [rcx + {frame} + 0x40], r10",
+         "mov r10, [rsp + 0x20]",
+-        "mov [rcx + {frame} + 0x20], r10",
++        "mov [rcx + {frame} + 0x48], r10",
+         "mov r10, [rsp + 0x28]",
+         "mov [rcx + {frame} + 0x50], r10",
+         "mov r10, [rsp + 0x38]",
+@@ -251,9 +251,14 @@ unsafe extern "C" fn bridge() {
+         // frame has been read, so the next caller cannot overwrite a frame
+         // this one still needs. The slot sits exactly SLOT_SIZE below this
+         // call's stack.
++        // The caller's stack pointer is the last thing this call reads from
++        // the slot, so it is pushed before the slot is freed, and popped only
++        // after: nothing of the frame is touched once another thread may own
++        // it.
++        "push qword ptr [r10 + {frame} + {caller}]",
+         "mov r10, [r10 + {frame} + 0x50]",
+-        "mov qword ptr [rsp - {slot_size}], 0",
+-        "mov rsp, [rsp + {frame} + {caller} - {slot_size}]",
++        "mov qword ptr [rsp + 8 - {slot_size}], 0",
++        "pop rsp",
+         "ret",
+         base = sym SLOT_BASE,
+         run = sym bridge_run,
+@@ -551,6 +556,7 @@ mod win {
+         SLOT_BASE.store(slots as usize, Ordering::Release);
+ 
+         let mut entries: Vec<Installed> = Vec::new();
++        let mut pending: Vec<(u32, i32)> = Vec::new();
+         let mut refused = 0usize;
+         for index in selected {
+             let entry = &dll.table[index];
+@@ -612,24 +618,11 @@ mod win {
+                 code.add(5).write(0xFF); // jmp qword ptr [rip + disp32]
+                 code.add(6).write(0x25);
+                 code.add(7).cast::<i32>().write_unaligned(disp as i32);
+-                // The title's entry: jmp rel32 to the trampoline.
+-                let mut old = 0u32;
+-                if VirtualProtect(
+-                    (base + rva) as *const _,
+-                    PATCH,
+-                    PAGE_EXECUTE_READWRITE,
+-                    &mut old,
+-                ) == 0
+-                {
+-                    refused += 1;
+-                    continue;
+-                }
+-                let at = (base + rva) as *mut u8;
+-                at.write(0xE9);
+-                at.add(1).cast::<i32>().write_unaligned(rel as i32);
+-                VirtualProtect((base + rva) as *const _, PATCH, old, &mut old);
+-                FlushInstructionCache(GetCurrentProcess(), (base + rva) as *const _, PATCH);
+             }
++            // The entry patch waits until the table is published: a title
++            // thread that enters a patched function before that would find no
++            // table and return without running the function.
++            pending.push((entry.rva, rel as i32));
+             entries.push(Installed {
+                 rva: entry.rva,
+                 end: entry.end,
+@@ -650,6 +643,32 @@ mod win {
+         IMAGE_BASE.store(base, Ordering::Release);
+         IMAGE_SIZE.store(size as u64, Ordering::Release);
+         let count = entries.len();
++        for (rva, rel) in pending {
++            // SAFETY: the RVA was checked against `.pdata` and the image size
++            // above, and nothing of the title has run a patched entry yet.
++            unsafe {
++                let mut old = 0u32;
++                if VirtualProtect(
++                    (base + rva as usize) as *const _,
++                    PATCH,
++                    PAGE_EXECUTE_READWRITE,
++                    &mut old,
++                ) == 0
++                {
++                    println!("recomp native: image+{rva:#x} is not writable; left alone");
++                    continue;
++                }
++                let at = (base + rva as usize) as *mut u8;
++                at.write(0xE9);
++                at.add(1).cast::<i32>().write_unaligned(rel);
++                VirtualProtect((base + rva as usize) as *const _, PATCH, old, &mut old);
++                FlushInstructionCache(
++                    GetCurrentProcess(),
++                    (base + rva as usize) as *const _,
++                    PATCH,
++                );
++            }
++        }
+         let list: Vec<String> = entries.iter().map(|e| format!("{:#x}", e.rva)).collect();
+         let total = dll.table.len();
+         let _ = ENTRIES.set(entries);
+@@ -881,17 +900,21 @@ mod tests {
+     /// here, to this test.
+     #[cfg(windows)]
+     #[unsafe(naked)]
+-    unsafe extern "C" fn call_bridge(_a: u64, _b: u64) -> u64 {
++    unsafe extern "C" fn call_bridge(_a: u64, _b: u64, _c: u64, _d: u64) -> u64 {
+         core::arch::naked_asm!("push 0", "jmp {bridge}", bridge = sym bridge)
+     }
+ 
+     #[cfg(windows)]
+     #[test]
+     fn the_bridge_carries_arguments_in_and_results_out() {
+-        extern "C" fn add(ctx: *mut Ctx) {
++        extern "C" fn add4(ctx: *mut Ctx) {
+             // SAFETY: the bridge passes its own `Ctx`.
+             let ctx = unsafe { &mut *ctx };
+-            ctx.r[0] = ctx.r[1] + ctx.r[2];
++            // Every argument register the title's ABI uses: rcx, rdx, r8, r9.
++            // r8/r9 reach the wrong frame slots if the bridge copies the
++            // temporary save area by index instead of by Ctx slot, and the
++            // sum then comes out short.
++            ctx.r[0] = ctx.r[1] + ctx.r[2] + ctx.r[8] + ctx.r[9];
+         }
+         // SAFETY: a zeroed block, 64-byte aligned, never freed.
+         let slots = unsafe {
+@@ -909,14 +932,14 @@ mod tests {
+         let _ = ENTRIES.set(vec![Installed {
+             rva: 0x1000,
+             end: 0x1080,
+-            fn_ptr: add as *const () as usize,
++            fn_ptr: add4 as *const () as usize,
+             calls: AtomicU64::new(0),
+             trampoline: 0,
+         }]);
+         // SAFETY: the thunk pushes the index the entry table has and calls the
+         // bridge, which is the path a patched title function takes.
+-        let sum = unsafe { call_bridge(2, 3) };
+-        assert_eq!(sum, 5);
++        let sum = unsafe { call_bridge(2, 3, 4, 5) };
++        assert_eq!(sum, 14, "r8/r9 did not reach the recompiled function");
+         assert_eq!(calls(), vec![(0x1000, 1)]);
+         // The slot must be free again once the call has returned, or the next
+         // thread to enter a recompiled function spins forever.
+-- 
+2.56.0.windows.2
+
