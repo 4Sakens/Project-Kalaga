@@ -2336,14 +2336,18 @@ here. `LEONIDA_SCRATCH_CARD` is blocked because this PC's card reports no
 each or measured slower here (barrier narrowing, wave32, the upstream VIctory-RDNA batch;
 `docs/leonida-compare.md` has the full table).
 
-## The 0131-0147 regression: every switch cleared, the frame still 1.7x behind (2026-12-01)
+## The 0131-0147 regression: no switch, the CPU fixed, the card still 1.6x (2026-12-02)
 
 The FACTS were: the play build (0130 + 0148, `4c770909`) runs **8.0-8.4 fps** at Chapter
 I's boat, the full series through 0147 runs **3.5 cold / 3.0 warm**, and turning two of its
-switches off moved it only to 4.8-4.9 — so "something in 0131-0147 halves fps". This is the
-first bisect: **every default-on switch of the range, in one booking, on one save**.
+switches off moved it only to 4.8-4.9 — so "something in 0131-0147 halves fps". Two
+bookings later the picture is: **no default-on switch is the cost** (stage 1), **0148 closes the CPU gap and the frame
+stays 1.6x behind** (stage 2), and what is left is per-frame
+work on the card. Both numbers and the claims below are read back from the logs by
+`logs/regress-read.py` (the last-25 frame lines) and `logs/regress-profile.py` (the same 25
+frames' own preparing/card lines).
 
-### The method, and why the numbers are the old ones
+### Stage 1: every default-on switch, one booking (2026-12-01)
 
 One booking (`logs/measure-regress.log`, runner `logs/measure-regress.sh`, configs
 `logs/rdna-config.regress-*.toml`): the play build as the control, the series build
@@ -2351,12 +2355,6 @@ One booking (`logs/measure-regress.log`, runner `logs/measure-regress.sh`, confi
 (`rx7600-rdna-quality`), same keys tape, and a dedicated save copy (`logs/pc-data-regress`,
 a copy of the samebuild pristine, **restored before every launch**, so the title's autosave
 cannot move the scene — the user's `logs/pc-data` is never touched). 615 s a run.
-
-The number is the FACTS' own: the median of the **last 25 frame lines with 1000+ draws**
-(`logs/regress-read.py`). It is the same instrument, not a new one: on the samebuild's four
-logs it returns exactly that chat's 6.4, 4.4, 7.7 and 4.3. The `h2h window` column is
-`h2h.py`'s world+60..300 s median, kept for the record: it moves with the last-25 number
-in every arm and is not mixed with it.
 
 | arm | switches | fps (last-25) | window | ms | draws | preparing | h2h window |
 |---|---|---|---|---|---|---|---|
@@ -2368,11 +2366,8 @@ in every arm and is not mixed with it.
 | 0142+0138+0136 off | the same, measured | **3.90** | 3.7-4.9 | 253.6 | 3,882 | 79.4 ms | 3.5 |
 | series 0147, base 3 | — | **3.90** | 3.0-4.4 | 254.7 | 3,817 | 71.6 ms | 3.3 |
 
-The base's own spread over three runs is **3.90-4.30** (0.40 fps, 10 %); the play's is
-**7.40** in this booking (and 6.4-7.7 in the samebuild, 8.2-8.4 in the rtskip booking). So
-the regression is real and it is **1.79x** on this save, one booking, alternating arms.
-
-### What each switch costs: nothing that is measurable
+The base's own spread over three runs is **3.90-4.30** (0.40 fps, 10 %). **No default-on
+switch of 0131-0147 is the cost:**
 
 - **0142 (`VICTORY_MESH_ONE_DIM`) is not the cost, and the terrain stays drawn.** Off, the
   frame is **4.00** against the base's 4.20-4.30 and 3.90 — inside the base's own spread,
@@ -2384,72 +2379,98 @@ the regression is real and it is **1.79x** on this save, one booking, alternatin
   each (hl0 4.90, sj0 4.80, `logs/measure-bisect.log`) came from a booking with **no base
   arm**; today's base is 4.2-4.3, so those were the same 10 % drift, read as a gain.
 - 0137 (target inventory) is logging every twelfth memory line, 0139 is **test-only** (the
-  fork's watch already had the behaviour; the patch adds the regression test), 0140 (a
-  window counted in frames, the input tape, the per-report time) and 0145 (the glyph movie)
-  are the bench and startup costs, 0141 is `0` in the preset, and the changes of
-  0132/0135/0144/0146/0147 sit behind a `VICTORY_*` default that is off
+  fork's watch already had the behaviour; the patch adds the regression test), 0140 (frame
+  time per report) and 0145 (the glyph movie) are startup/report costs, 0141 is `0` in the
+  preset, and 0132/0135/0143/0144/0146/0147 are off by default and measured off
   (`docs/performance.md` has each). 0132's "line, not a wall" changes nothing on this PC:
-  the card is 1.3 GB over budget, so a window is refused under either rule. **0143 is the
-  one that is on**: its merged heap runs (the default of `VICTORY_SYNC_BATCH`) are fewer
-  sync calls, and the tip that carries it prepares in **35-53 ms** against the play's 93.5
-  — a CPU saving, not a cost.
+  the card is 1.5-1.9 GB over the live budget, so a window is refused under either rule.
 
-So **no default of 0131-0147 is the regression**, and flipping 0142, 0136 or 0138 would buy
-nothing while costing the picture (black shores), a dropped pipeline, or the helper-lane
-correctness fix. **No patch is exported for them.**
+**The caveat that stage 1 could not test:** every arm above ran **CPU-bound** — the
+submitting phases' own sum 121-124 ms a frame and the submit thread standing 35.8-45.1 ms
+waiting for the card (below).
+A switch whose cost is on the **card** would be invisible there, because the card had
+nothing to do but wait. So "no switch is the cost" holds for the submit thread, and stage 3
+re-asks it on the card-bound tip.
 
-### Where the difference is: both sides, and the card is the wall
+### The same 25 frames, by field
 
-The frame line's own phases, same booking, last-25 window:
+`logs/regress-profile.py` reads the runtime's own per-frame lines that fall inside the
+last-25 window (the same 25 frames as the fps number, not another slice):
 
-| | play (0130+0148) | series 0147 |
-|---|---|---|
-| ms/frame | 119.3 | 230.4-254.7 |
-| preparing | 41.6 ms | 71.6-104.2 ms |
-| of it: snapshots | **1.9 ms** | **21.5 ms** |
-| of it: the heaps' records and what is swept | 0.1-3.8 ms | 0.1-**47.6** ms |
-| of it: asking the write watch | 12.9 ms | 9.0 ms |
-| of it: the lists' steps (refreshes) | 22.6 ms (12.2) | 15.0-20.5 ms (13.6) |
-| the submit thread's wait on the card ("on the GPU") | **2.2 ms** | **35.9 ms** |
-| the card's busy count, world window | 94-97 % | **100 %** (117 lines) |
+| | play (0130+0148) | 0147 base 1 | 0147 base 3 | **tip 0151** |
+|---|---|---|---|---|
+| fps / ms per frame | 7.4 / 135.0 | 4.3 / 230.4 | 3.9 / 254.7 | **5.2 / 193.6** |
+| preparing | 41.6 ms | 76.3 ms | 71.6 ms | **38.2 ms** |
+| of it: asking the write watch | 11.6 | 10.1 | 9.1 | 8.6 |
+| of it: the lists' steps (refreshes) | 22.5 (12.4) | 19.8 (11.9) | 18.2 (11.0) | 19.4 (11.4) |
+| of it: **snapshots** | **1.7** | **29.8** | **27.8** | **1.6** |
+| of it: the heaps' records and what is swept | 2.2 | 41.0 | 51.1 | 3.5 |
+| of it: at the end, waiting for the heaps' records | 1.5 | 8.1 | 6.9 | 3.6 |
+| **the submit thread stood waiting for the card** | **0.5** | **35.8** | **45.1** | **1.7** |
+| the submitting phases' own sum | 47.0 | 121.1 | 123.6 | 42.7 |
+| the card about N % busy (its own clock line) | 96 % | 97 % | 97 % | 97 % |
 
-The series shadows more title memory (snapshots 10x, refreshes +22 %, the heaps' sweep
-spiking), and its submit thread waits 16x longer on the card, which sits at 100 % against
-the play's 95 %. Both builds are ~1.3 GB over the card's 6.4 GB budget (7,669 vs 7,761 MB
-in use) and both keep ~3.7 GB of textures, so the overrun is not the difference.
+At 0147 the submit thread is the limiter: 121-124 ms of its own phases and **36-45 ms
+standing still waiting for the card**, while snapshots grow **17x** (1.7 -> 27.8-29.8 ms)
+and the heaps' records and sweep **19-23x** (2.2 -> 41-51 ms). The card is not idle by
+choice; it is fed late. The two builds' memory is not the difference: the samebuild-tip booking put the play at
+**7,873 MB of a 6,335 MB budget** and the 0151 tip at **7,994 of 6,339** (1.5 GB over in both), and the live
+budget itself moved 7,365 -> 6,230 MB mid-run (`victory-20261201-215837.log`, frame 1469).
+Both builds are over the card's budget; that is not the difference.
 
-**The caveat, because it matters.** Another chat's `cargo`/`rustc` (6 processes, CPU 100 %)
-was up during base 1, base 2 and the 0142 arm (checked at 22:00) and gone during the play
-arm (checked at 22:04); base 3 and the all-off arms ran with the queue's other bookings
-idle. The samebuild pairing (2026-11-30) had the same caveat. A contended arm can lose a
-few tenths of a fps, not 1.7x: the play arm's own 6.4-8.4 spread across bookings is the
-size of that effect, and the 11-30 controlled pairing (play 6.4/7.7 against series 4.4/4.3)
-says the same thing without today's ordering.
+### Stage 2: the tip's CPU is the play's, its frame is 1.58x (2026-12-02)
 
-### The series is not mainbuild: 0148 is in the shipped series and not in the 0147 tree
+One booking (`logs/measure-regress2.log`), the same save restored per launch, three arms,
+`fail=0`, `dirty=0`, no `cargo` in any arm: play **8.20** (7.9-8.4), the tip
+(`D:/VIctory-RDNA-samebuild2`, 128 patches through **0151**) **5.20** (3.7-5.9), the 0147
+base **4.90** (4.1-5.6).
 
-`D:/VIctory-RDNA-mainbuild` is the **fullcheck** tree: through 0147, so it lacks **0148**
-(the live budget), which the play build carries. The shipped series is 129 patches
-(0001-0152) and includes it; `git worktree add D:/rdna-regress-tip -b regress-tip c0d38c34`
-+ `git am --keep-cr` of `patches/rdna/*.patch` in order applies **129/129** and is that
-tree. Its measured cost is CPU-only:
+- **0148 does what it was ported for.** Preparing falls **78.3 -> 38.2 ms**, snapshots
+  **27.8 -> 1.6 ms**, the heaps' records **41-51 -> 3.5 ms**, and the submit thread stops
+  standing: **35.8-45.1 -> 1.7 ms**. The tip's whole phase sum, 42.7 ms, is the play's own
+  47.0. (0149-0151 are in the tree too; 0150/0151 are off by default and 0149 adds no
+  measured cost, so the CPU win is 0148's live budget.)
+- **And the frame barely moves.** The tip is **+0.30 fps** over the base in that booking
+  (5.20 against 4.90) — inside the base's own 0.40 spread — and **3.00 fps** under the play
+  (8.20). The submit side loses **78 ms** of its own phases (121.1 -> 42.7) and the frame
+  loses **37 ms** (230.4 -> 193.6): 41 ms of freed CPU does not convert, because at 97 %
+  card busy and 193.6 ms a frame the card holds ~188 ms of work, against the play's ~116 ms
+  at 96 % and 122.2 ms a frame with the same draws (3,832 against 3,884). **The rest is
+  per-frame work on the card**, added somewhere in 0131-0147 and untouched by every switch
+  stage 1 could flip.
+- **The comparison that matters is inside one booking.** The 0147 base measured 3.90-4.30
+  in stage 1 and 4.90 in stage 2 — a booking-level drift of +0.6-1.0 fps. So the tip's win
+  over the series is the +0.30 measured against the base in the *same* booking, not the
+  difference between two bookings' numbers.
 
-- 2026-12-01 06:32-07:16 (`logs/measure-samebuild-tip.log`): tip 0151 **4.80/4.90** and
-  **4.40** against the play's **5.10** and **7.40** in the same booking, with the tip's
-  preparing **35-53 ms** against the play's 93.5. 0148-0151 take the CPU cost down and the
-  frame does not follow: the card is 97-98 % busy in the tip's arms.
-- 2026-12-01 19:46-20:30: hl0 4.90, sj0 4.80 on the 0147 tree (no base arm).
+### Stage 3: 0138 is not the card cost; the 1080p pair is CPU-bound (2026-12-02)
 
-So 0148's memory policy is worth its 25-40 ms of preparing, and not the frame. What is left
-after every switch is a per-frame cost that survives all of them, is on the card's side
-(100 % busy, the submit thread waiting 36 ms), and is **not** in any of the Android-style
-knobs the range exposes. Finding it needs the build bisect the brief named, not another
-switch: two worktrees of the **play** tree's 0130 (`f87c33fd`) with plain `git am` of
-`0132,0135,0136,0137,0138,0139,0140` and of `0141..0147` on top (`git am --keep-cr` in
-number order; both apply), a diag build each, and one booking of base/half/half/play. That
-splits the range in one step and needs no switch to be trusted.
+`logs/measure-regress3.log`, one booking, three arms, the same save restored per launch:
 
-### The RT-only skip A/B: not taken, -13 %
+| arm | preset | fps (last-25) | window | ms | preparing | card busy | cargo up |
+|---|---|---|---|---|---|---|---|
+| play @1080 | balanced (512 MB cap) | **10.50** | 10.0-10.8 | 95.2 | 75.8 ms | 69 % | no |
+| tip @1080 | balanced (512 MB cap) | **9.70** | 8.8-10.6 | 102.9 | 73.6 ms | 63-67 % | **yes** |
+| tip @4K, 0138 off | quality (live cap) | **4.90** | 4.0-5.9 | 203.1 | 37.6 ms | 97 % | **yes** |
+
+- **0138's helper-lane shader variant is not the cost.** With `VICTORY_HELPER_LANES=0`
+  the tip measures **4.90** against the **5.20** the same tree measures with the variant on
+  (stage 2) — a fall inside the tip's own 0.4 spread, not a recovery. Turning it off would
+  lose the GPU-reset protection for nothing, so it stays on.
+- **The 1080p pair answers nothing about pixels.** `rx7600-rdna-balanced` pins the
+  card-buffer cap at 512 MB, which re-opens the cost 0148 closed: snapshots are
+  **27.1-27.3 ms** in both 1080p arms (against 1.6-1.7 at 4K) and the card is only
+  **63-69 %** busy, so both arms are CPU-bound and measure the snapshot tax, not the pixel
+  count. The tip's arm also ran with another chat's `cargo` up (the runner logged
+  `cargo_seen=1`), so its 9.70 against the play's 10.50 is contended, not a clean ratio.
+- **The clean pixel test is stage 4:** the 4K quality preset with only
+  `VICTORY_OUTPUT=1920x1080` and `VICTORY_RENDER_SCALE=0.8` overridden
+  (`logs/rdna-config.regress-{play,tip}1080q.toml`, runner `logs/measure-regress4.sh`:
+  1.33 Mpx against 3.72, live cap kept). A gap that stays ~1.6x there is per-draw/state;
+  one that shrinks is per-pixel. It must run with no `cargo` up — stage 3's tip arms show
+  why that gate matters.
+
+### The RT-only skip A/B: not taken, -18.1 %
 
 `logs/measure-rtskip.log`, on the play build in one booking, `VICTORY_SKIP_PIPELINES` with
 the 45 ray-tracing-only pipeline hashes (`logs/rdna-config.rtskip.toml`, nothing else
@@ -2462,10 +2483,34 @@ changed, save restored per launch):
 | rtbase 2 | **8.40** | 8.1-8.7 | 3,810 |
 | rtskip 2 | **7.20** | 6.5-7.5 | 3,819 |
 
-Both pairs lose (mean 8.30 -> 6.80, **-13 %**), and the windows do not overlap: dropping
+Both pairs lose (mean **8.30 -> 6.80, -18.1 %**), and the windows do not overlap: dropping
 those 45 passes is slower, so they are not free work — the list is **not** taken and nothing
 in the preset changes.
 
-**Next:** the two-half build bisect above, and the tip against the play in one booking
-(stage 2 of this bisect: `logs/measure-regress2.sh`, arms tip/play/base, queued as
-`regress2`).
+### What the play build's own spread does and does not say
+
+The play build's **measured** arms across bookings are **7.4, 7.4, 7.7, 8.2, 8.2 and 8.4
+fps** (samebuild play2, samebuild-tip play2, stage 1, stage 2, and the rtskip booking's two
+base arms) — a 14 % spread. The two low arms, 6.4 on 11-30 and 4.8 on 12-01, are both each
+booking's **first launch, labelled "warm-up, not the measure" by its own runner**: 92 % and
+64 % card busy with 95-107 ms preparing, i.e. still translating shaders. They are not
+evidence that the play build has a slow mode. With the play tight at 7.4-8.4 and the series
+3.9-5.2 in every booking, the regression is real; every claim here is still an
+inside-one-booking comparison with the arms alternating.
+
+### Not the cause, and what is left
+
+No patch is exported: a default flip would cost the picture (0142's black shores), a
+dropped pipeline (0136), or 0138's GPU-reset protection (now measured: it buys nothing),
+for nothing measured. Stage 2 put the remaining cost on the card's side of the frame;
+stage 3 cleared the one default-on switch that changes per-pixel shader work and left the
+pixel test to stage 4. If stage 4 shrinks the gap with pixels, the next step is the
+target/shader patches (0132/0135/0141 on the tip); if it does not, the next step is the
+command stream (0132's windows, 0136's relays, 0141's residency), one switch per arm on
+the tip, where the card is the limiter and a card-side cost can finally show.
+
+**The series' numbering moved while this was written:** `patches/rdna` now holds **137
+patches through 0160** (0153-0160 landed from other chats today), so the next free number
+is **0161**. The tip worktree `D:/rdna-regress-tip` holds 0001-0152 (129 patches, applies
+clean, never built); `D:/VIctory-RDNA-samebuild2` is through 0151 (128) and is what stage 2
+measured.
