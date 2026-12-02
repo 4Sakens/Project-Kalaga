@@ -46,7 +46,7 @@ emulated in DXIL or handed to the card's own hardware node test.
 | Title memory by raw address, pages in arenas on the card | `crates/victory-gpu/src/memory.rs` | always on (the pages exist only when a shader asks) |
 | The structure builder's stages | `crates/victory-gpu/src/pipeline.rs`, `memory.rs` | `VICTORY_BVH_BUILDER=1` |
 | The builder held until the world | `pipeline.rs::builder_after` | `VICTORY_BVH_BUILDER_AFTER=<s>` |
-| The title's GI preset retuned (ray budget, probe rays, RT buffer sizes) | `crates/victory-loader/src/rt_preset.rs`, ported from ReVIctory | `VICTORY_RT_PRESET=balanced|performance` |
+| The title's GI preset retuned (ray budget, probe rays, RT buffer sizes) | `crates/victory-loader/src/rt_preset.rs`, ported from ReVIctory | `VICTORY_RT_PRESET=balanced\|performance` |
 
 Two safety rules, both from Vesper and both kept: **the builder's stages run
 all or none** (one stage without a host pipeline turns the whole builder off
@@ -102,9 +102,10 @@ not of a guess.
 
 ## Why the builder waits
 
-A frame with the builder on is seconds long, and the title streams its opening
-at that speed: at 0.3-0.5 fps the account picker's scripted keys and the first
-load miss their seconds, and the run is void before the world. The older fork
+A frame with the builder on is seconds long - the older fork measured 0.3-0.5
+fps (`docs/graphics-plan.md`) - and the title streams its opening at that
+speed: at 0.3-0.5 fps the account picker's scripted keys and the first load
+miss their seconds, and the run is void before the world. The older fork
 solved it with a builder switch after N seconds (`patches/0006` there);
 `VICTORY_BVH_BUILDER_AFTER=<seconds>` is the same rule in this tree: the
 stages are held until the run has been up that long, then let go, once, with a
@@ -119,9 +120,10 @@ the start has all of it and cannot get through the picker.
 
 ## The measurement
 
-`scripts/rtreport.py` reads a run's log; `logs/measure-hwrt.sh` is the runner
-(one booking, one save copy restored before every launch, the quality preset's
-switches, only the RT switches changing). Arms: **base** (ray tracing off),
+`scripts/rtreport.py` reads a run's log; `scripts/measure-hwrt.sh` is the
+runner (one booking, one save copy restored before every launch, the quality
+preset's switches with ambient specular off in every arm - the fourth switch
+the preset sets - and only the RT switches changing between arms). Arms: **base** (ray tracing off),
 **rt** (builder + AMD node test), **rtsoft** (builder, node test emulated),
 **rtbal** (rt with the GI preset retuned). `logs/measure-hwrt.log` is the
 run of record.
@@ -138,7 +140,7 @@ times as the base arm, and their spread is the noise floor. (`scripts/bench.py`'
 frame window is patch 0140 and is not in `kalaga-prs`, so the benchmark cannot
 run on this branch; this is the strongest metric the tree has here.)
 
-| Arm | Switches | fps, 240 s on | ms/frame |
+| Arm | Switches | fps, 240 s on | ms/frame (= 1000/fps) |
 |---|---|---|---|
 | base (warm) | none | 8.90 | 112 |
 | base1 | none | 10.93 | 92 |
@@ -160,9 +162,9 @@ rtsoft does not.
 emulated in DXIL, lands on 7.28 - the top of the RT arms, inside their spread.
 At this frame rate the card's instruction and the emulation cannot be told
 apart; what costs is the builder's work and the light traced through it, not
-the intersection itself. (The instruction is still worth having: the live test
-above shows the two agree, and the emulation is per-lane, so `rtsoft` is
-also the answer to "what if the card had no extension".)
+the intersection itself. (The instruction is still worth having: the card matches the reference above,
+the emulation has its own tests against it, and the fallback is per-lane, so
+`rtsoft` is also the answer to "what if the card had no extension".)
 
 **The GI preset bought no frame here.** rtbal, with ReVIctory's balanced GI
 profile applied (the log confirms the table patch at `+0x6b4d860`), measured
@@ -188,7 +190,8 @@ run as much as by the switches. That matters for the picture below.
 
 ## What it looks like
 
-Every arm was captured at the same scripted moments. The numbers are mean
+Every arm was captured at fixed times in its run: base at 300 and 420 s, the
+RT arms at 320, 450 and 570 s, rtsoft and rtbal at 320, 450 and 520 s. The numbers are mean
 luma in two fixed regions of the 1920x1080 captures - the cockpit
 (`900,600`-`1250,820`) and open water left of the boat (`150,700`-`450,900`);
 the sky is the control and stays within 6 of 189 in every shot (186.9-195.0).
