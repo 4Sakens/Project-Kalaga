@@ -2336,14 +2336,14 @@ here. `LEONIDA_SCRATCH_CARD` is blocked because this PC's card reports no
 each or measured slower here (barrier narrowing, wave32, the upstream VIctory-RDNA batch;
 `docs/leonida-compare.md` has the full table).
 
-## The 0131-0147 regression: no switch, the CPU fixed, the card still 1.6x (2026-12-02)
+## The 0131-0147 regression: no switch, the CPU fixed, the 4K frame still 1.6x on pixels (2026-12-02)
 
 The FACTS were: the play build (0130 + 0148, `4c770909`) runs **8.0-8.4 fps** at Chapter
 I's boat, the full series through 0147 runs **3.5 cold / 3.0 warm**, and turning two of its
 switches off moved it only to 4.8-4.9 — so "something in 0131-0147 halves fps". Three
 bookings later: **no default-on switch is the cost** (stage 1), **0148 closes the CPU gap
-and the frame stays 1.6x behind** (stage 2), and what is left is per-frame work on the
-card. The number is the median of the last 25 frame lines with 1000+ draws
+and the frame stays 1.6x behind** (stage 2), and what is left is per-pixel work on the
+card (stage 5). The number is the median of the last 25 frame lines with 1000+ draws
 (`scripts/regress_read.py`, which also prints the h2h column through `scripts/h2h.py`);
 each profile row is the runtime's own per-frame lines inside those same 25 frames
 (`scripts/regress_profile.py`, sharing `scripts/regress_common.py`).
@@ -2471,15 +2471,44 @@ base **4.90** (4.1-5.6).
   queued only **67-71 %** of the frame, so both arms are CPU-bound and measure the snapshot
   tax. The tip's arm also ran with `cargo` up, so its 9.70 against the play's 10.50 is
   contended, not a clean ratio.
-- **The clean pixel test is stage 5**, queued behind another chat's booking (`recomp-m1c`)
-  and **not run** when this was written: the 4K quality preset with only
-  `VICTORY_OUTPUT=1920x1080` and `VICTORY_RENDER_SCALE=0.8` overridden
-  (`logs/rdna-config.regress-{play,tip}1080q.toml`; `kalaga/launch.py` applies `extra_env`
-  after the preset, so the live cap is kept), plus the tip at 4K and the tip with 0138 off,
-  in one booking, gated on `cargo` being quiet before every arm
-  (`logs/measure-regress5.sh`, which now exits 2 if any arm saw cargo). A 1080p arm that
-  drops below ~85 % card-queued or logs `cargo_seen=1` is CPU-bound or contended and is not
-  read as a pixel result. Results land in `logs/measure-regress5.log`.
+- **Stage 5 below answers it.**
+
+
+### Stage 5: the excess is per-pixel work, not the command stream (2026-12-02)
+
+One booking (`logs/measure-regress5.log`), four arms, each started only when no `cargo`
+was up; the runner counted one arm contended — **play @1080, `cargo_seen=1`** — so that
+arm is a lower bound. Same save restored per launch, 640 s a run.
+
+| arm | output drawn | fps (last-25) | window | ms | preparing | card queued | cargo up |
+|---|---|---|---|---|---|---|---|
+| play @1080 | 1920x1080 at 0.8 (1.33 Mpx) | 13.00 | 10.2-14.1 | 77.0 | 37.0 ms | 89 % | **yes** |
+| tip @1080 | the same | **13.60** | 9.4-14.2 | 73.6 | 31.1 ms | 89 % | no |
+| tip @4K | 4K at 0.67 (3.72 Mpx) | **4.90** | 3.9-5.8 | 203.7 | 37.7 ms | 98 % | no |
+| tip @4K, 0138 off | the same | 4.60 | 4.5-4.9 | 215.1 | 42.8 ms | 98 % | no |
+
+- **At 1.33 Mpx the two builds meet.** The tip measures 13.60 against the play's 13.00,
+  and the play's arm had `cargo` up, so the tip is level at worst. The tip's 73.6 ms frame
+  with work queued 89 % of it bounds its card work at **<=65 ms** — a build with 1.6x the
+  play's card work (~105 ms) could not fit in that frame. **No per-draw excess is left at
+  1.33 Mpx.**
+- **The tip's frame scales with the pixel count; the play's does not.** 4.90 -> 13.60 is
+  **2.78x** for 2.8x fewer pixels, almost exactly linear. The play goes 7.4-8.4 -> 13.00,
+  only **1.55-1.76x**, because at 1.33 Mpx its own 74-77 ms CPU floor takes over (preparing
+  37.0 ms plus the copies back). So the extra ~70 ms the tip spends per 4K frame is
+  **pixel work the play does not do**, on the target/shader side: a per-draw, per-state or
+  command-stream cost would not vanish when the pixels do.
+- **0138 is not it, and is worth keeping.** With `VICTORY_HELPER_LANES=0` the tip drops to
+  **4.60** and brings back a **35 ms** card wait ("on the GPU" 35.3 ms, stood waiting
+  34.9 ms) that the tip otherwise does not have. The variant costs the frame nothing and
+  takes that wait away; it stays on.
+- **The tail moved too.** The tip @4K arm's p99 was **3.5 s** (stage 2's tip: 0.36 s) — one
+  long stall inside the window; the medians above still order the arms, but the tip's 4K
+  tail is not stable.
+- **What is left:** name the pixel-side difference. The geometry switch (0142 off at 4K) is
+  pixel-scaled too and worth one booking; so are 0132's windows, 0135's texture classes and
+  0141's residency at 4K, one at a time on the tip. A GPU-side counter (render-target bytes
+  and texture reads per frame) is the direct route if those are flat.
 
 ### The RT-only skip A/B: not taken, -18.1 %
 
@@ -2509,12 +2538,12 @@ therefore real, and every claim here is an inside-one-booking comparison.
 ### Not the cause, and what is left
 
 No patch is exported: a default flip would cost the picture (0142's black shores), a
-dropped pipeline (0136), or 0138's GPU-reset protection, and the one measured switch among
-them, 0138, does not buy the frame back. Stage 2 put the remaining cost on the card's side;
-stage 5 asks whether it scales with pixels. If the 1080p pair keeps the ~1.6x gap it is per
-draw or per command stream, and the next arms are 0132's windows, 0136's relays and 0141's
-residency, one at a time on the tip; if the gap shrinks with pixels, the same three are the
-first target-side suspects.
+dropped pipeline (0136), or 0138's GPU-reset protection — and 0138, the one measured
+switch, is 0.3 fps faster and removes a 35 ms card wait, so it stays on. Stage 5 puts the
+rest in the pixel path: the tip scales 2.78x with 2.8x fewer pixels where the play scales
+1.55-1.76x, so the 4K excess is work per pixel, not per draw. The next arms are 0142 off
+at 4K, then 0132/0135/0141 at 4K, one at a time on the tip; a GPU counter comparison
+(render-target bytes, texture reads) is the direct route if those are flat.
 
 **The series' numbering moved while this was written:** `patches/rdna` holds **137 patches
 through 0160** (0153-0160 landed from other chats today), so the next free number is
