@@ -303,8 +303,9 @@ speed claim**.
   read, the same five nonzero:
   `+0x4e95290` 428,478; `+0x596110` 111,668; `+0x4219e40` 4,066; `+0x7981d0`
   3,250; `+0x124c260` 69 — 547,531 calls in the second booking's last
-  switch-on run (m1d's b3), 393,838 in the first booking's (m1c's b, whose file
-  the later runs overwrote). The totals differ because the counter runs from
+  switch-on run (m1d's b3, a launch that ran 1,200 warm + 400 measured frames
+  and its boot), 393,838 in the first booking's as it was recorded then (m1c's
+  b, whose file the later runs overwrote). The totals differ because the counter runs from
   install to exit, not over the measured window; the ranking does not move.
   The other fourteen are installed and verified but not reached in this scene;
   they are elsewhere in the title (shutdown, menus, other missions) and the
@@ -320,12 +321,13 @@ speed claim**.
   with a zero allowance by construction. The honest reading is "no effect
   detectable at this power", not "identical": at two launches per arm this
   scene cannot resolve a few percent.
-- **And it could not have shown one.** 547,531 calls in a launch of 1,200 warm
-  + 400 measured frames is about 340 calls a frame; each replaced entry is a
-  handful of instructions, so even at a deliberately high 1 µs a call that is
-  0.34 ms of a 204 ms frame, 0.17 %. M1 replaces nineteen of the title's
-  smallest functions and keeps its own promise — it proves the path, not a
-  gain. A measurable number needs more admitted functions, which is M2's job.
+- **And it could not have shown one.** 547,531 calls in a launch that ran
+  1,200 warm + 400 measured frames (and its boot) is about 340 calls a frame;
+  each replaced entry is a handful of instructions, so even at a deliberately
+  high 1 µs a call that is 0.34 ms of a 204 ms frame, 0.17 %. M1 replaces
+  nineteen of the title's smallest functions and keeps its own promise — it
+  proves the path, not a gain. A measurable number needs more admitted
+  functions, which is M2's job.
 - **Why there was no tape.** The recorded tape is frame-indexed from its own
   launch: replayed on a different save it sends the camera elsewhere, and the
   first attempt measured 474 draws/frame and was void. `bench.py --input` is
@@ -336,10 +338,11 @@ speed claim**.
   "equivalence mode on the same inputs for K frames" *in the game* is
   substituted by that; it is a substitution and is named as one.
 - **Where M2 starts, measured offline.** The leaf gate is what bounds M1: of
-  the image's 299,257 `.pdata` functions, 5,708 (1.9 %, 2.26 MB, 3,517 with
-  vector code) pass the classifier and **282,321 are refused for calling out**
-  — so M2's population is the rest of the title, not a corner of it
-  (`recomp leaves`, census in `target/leaves-census.json`). Only ten title
+  the image's 299,257 `.pdata` functions, 5,708 pass the classifier and the
+  largest single refusal is **282,321 for calling out** — the first gate M2
+  must open, not the only one, because the classifier reports the first reason
+  a function fails and some of those also walk TLS or take an indirect branch
+  (the census is in "What is shipped, and what is refused"). Only ten title
   functions reference the title's D3D12 imports — eight slots of
   `d3d12_xs.dll` and `XboxBvhBuilder.dll` (device creation, virtual-memory
   configuration, root signature serialization, BVH builds) — and all ten are
