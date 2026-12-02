@@ -1795,11 +1795,14 @@ the call never returns) or in our own present path (a present never made). The
 logs narrow it without answering it. The same build, preset and save
 **without** the proxy presents frames 1, 2, 4, 8, 16, 32 … 4,096 over 140 s
 (`victory-20261130-180938.log`, the opening at its 30 fps); **with** it, frame
-4 is the run's last present. The 33 s between that present and the abort hold
-2,088 log lines and every one is shader translation or a pipeline made
-(`pipeline`, `pipeline::host`) — no frame line, no title line — so the thread
-that presents was either blocked in a call or busy in a pipeline creation, and
-the log cannot tell those apart.
+4 is the run's last present. The window between that present and the abort is
+2,297 lines in `-180538` and 3,317 in `-182441`, of which 2,207 and 3,235 are
+the runtime's pipeline creation (`pipeline`, `pipeline::host`); the rest are 48
+`dstorage` file opens, a couple of device and port lines, and GameInput — the
+title still loading — and **not one frame line**. So the title kept working
+after frame 4 and stopped presenting: either its presenting thread was blocked
+in a call or it was busy elsewhere (a pipeline made, a file read), and the log
+cannot tell those apart.
 
 ### The instrument: every proxy call, and where a stuck one is
 
@@ -1821,25 +1824,42 @@ nothing to a measured run. With it on:
   the presenting thread, reads its instruction pointer and the top of its
   stack, and logs them as `module+0xoffset` once a second (40 lines at most):
   `amd_fidelityfx_framegeneration_dx12.dll+0x…` is a block in AMD's code,
-  `dxgi.dll+0x…` is a wait on the real swap chain, and `ntdll.dll+0x…` with the
+  `dxgi.dll+0x…` is a wait on the real swap chain, and   `ntdll.dll+0x…` with the
   caller above it is a wait our own code put the proxy in. Naming the
   addresses happens after the thread is resumed, so the loader's lock is never
   taken while it is suspended.
+- **Our own path is watched the same way.** From `present begins` until the
+  present returns, the monitor reports the thread's position as
+  `call = "our present path"` if the frame's copy, the HUD-less capture or
+  `prepare` takes more than 1.5 s, so a stall before the proxy is located as
+  well as one inside it. It is armed on the frames the trace marks (up to 24
+  and every sixtieth after), which is where a startup run stops.
 
 The run is queued in the game slot as `fgfix` (12 min,
 `python scripts/gameslot.py run --name fgfix --minutes 12 -- python -m kalaga
 launch --config logs/rdna-config.fgfix.toml`), on a config copy
 (`logs/rdna-config.fgfix.toml`: worktree `D:\VIctory-RDNA-fgfix`, branch
 `fgfix`, save copy `logs/pc-data-fgfix`, diag build 2026-12-01 21:20) with
-`VICTORY_FRAMEGEN_TRACE=1`. Three bookings were ahead of it, so its log is not
-in this entry; what it will say, and the fix each answer points to:
+`VICTORY_FRAMEGEN_TRACE=1`. The game slot had a holder and two bookings ahead
+of it, so its log is not in this entry; what it will say, and the fix each
+answer points to:
 
 | the trace | what it means | the fix |
 |---|---|---|
 | `proxy call in` (frame 8) and `has not returned` lines, `rip` in `amd_fidelityfx_framegeneration_dx12.dll` | the proxy's `Present` blocks with the GPU idle or waiting | the present protocol: what the proxy is asked for at `Present` (sync interval, the UI/hudless resources, the configure it was never given) |
 | the same, `rip` in `dxgi.dll` | the proxy's own real swap chain is waiting for a buffer | ours: the swap chain description we hand it (buffer count, flags, scaling) |
 | `present begins` but no `Present in` for the same frame | the block is in our path before the proxy | the copy list, the HUD-less copy or `prepare` |
+| `our present path` lines with the thread in `victory-image+0x…` or in a wait below it | the block is in our own present, named by its address | whatever that address is: the copy wait, the capture, the queue |
 | `proxy call out` with a non-zero `hr` | a call returns an error the title treats as fatal | the call's arguments, from the same line |
+| `proxy call out` for one frame and then no line at all — no `present begins`, no stuck call | the title stopped presenting by itself: its own thread is elsewhere | the title's frame loop between presents (its pipeline creation eats the 30 s startup budget); the tracer has nothing to add, and the fix is to give startup less to do |
+
+One command reads it: `python scripts/framegen_trace.py logs/victory-<run>.log`
+(no argument: the newest log that carries a trace) prints every present with
+its HRESULT, its milliseconds and the wait since the previous present, the
+count calls beside them, the call in flight when the log ends, the stall lines
+with their `module+0xoffset`, and the row of that table it lands on; `--json`
+gives the same numbers to a script. It was checked on the untraced logs above
+(which it refuses: "no trace lines") and on synthetic traces of each row.
 
 Until that log is read, no behaviour has changed: the tracer is off unless
 asked for, and every run that does not ask for it is the code 0144 shipped.
@@ -1850,13 +1870,13 @@ wake, HUD, subtitles, camera turns) unmeasured: there is nothing to measure.
 affected — the FSR 4K runs above are the same build and preset without it.
 
 Until that run reaches gameplay, this is an experimental, opt-in port, not a
-measured frame generator. The patch applies clean on 0143 (`git am`). The
-series on `main` applies 124/124 with plain `git am`; the 0123 stop seen in
-the shared tree came from untracked 0114-0122 files sitting in
-`patches/rdna`, now moved out. After the move, a plain `git am` of the
-on-disk series applies 118 patches (through 0140) and stops at the tracked
-0141, because the untracked 0133 beside it is byte-identical to 0141 (not
-part of the series).
+measured frame generator. 0144 applies clean on 0143; with 0156 on top, the
+whole tracked series (130 patches, 0001 through 0156) applies in order on
+`c0d38c34` with plain `git am --keep-cr`, exit 0 (`logs/series-fgfix.out`,
+checked 2026-12-01). The runtime's unit tests: 536 of 537 pass; the one
+failure is `timeline::report::tests::real_waits_are_recorded_with_who_ended_them`,
+the timeline test the handoff already lists as failing on the bare base —
+nothing on the present path.
 
 ## Allocation churn: what a frame creates, and the 25 ms a warm pool takes off it (rdna 0147, 2026-11-30)
 

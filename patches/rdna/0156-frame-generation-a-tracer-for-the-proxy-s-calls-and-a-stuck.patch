@@ -1,4 +1,4 @@
-From ee1ed16806efc6d0f9f0eb187de1723a5acf6355 Mon Sep 17 00:00:00 2001
+From ef7bb171d46bc1e830dc082be071d2d7fdb7ce30 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Tue, 1 Dec 2026 21:22:35 -0500
 Subject: [PATCH] Frame generation: a tracer for the proxy's calls, and where a
@@ -16,20 +16,26 @@ previous present; marks our own present path around it ("present begins",
 "present list sent") so a stall before the proxy is told from one inside it;
 and, when a call has been in flight for 1.5 s, reports the presenting thread's
 instruction pointer and the top of its stack as module+0xoffset once a second.
-The thread is resumed before the addresses are named, so the loader's lock is
-never taken while it is suspended.
+Our own path is watched the same way, through a guard that is dropped when the
+present returns, so a copy or a HUD-less capture that does not come back is
+named too. The thread is resumed before the addresses are named, so the loader's
+lock is never taken while it is suspended.
+
+The counts are the trace's own side channel, so a log reader can pair each call
+in with its out; `scripts/framegen_trace.py` in ZZ-box does that and says which
+row of docs/performance.md's decision table the run landed on.
 
 Nothing changes when the switch is off: the plain path is 0144's.
 ---
- crates/victory-gpu/src/framegen.rs | 202 ++++++++++++++++++++++++++++-
- crates/victory-gpu/src/host.rs     |   6 +-
- 2 files changed, 205 insertions(+), 3 deletions(-)
+ crates/victory-gpu/src/framegen.rs | 247 ++++++++++++++++++++++++++++-
+ crates/victory-gpu/src/host.rs     |   8 +-
+ 2 files changed, 252 insertions(+), 3 deletions(-)
 
 diff --git a/crates/victory-gpu/src/framegen.rs b/crates/victory-gpu/src/framegen.rs
-index 23ce3940..fed2433e 100644
+index 23ce3940..72d6bbf7 100644
 --- a/crates/victory-gpu/src/framegen.rs
 +++ b/crates/victory-gpu/src/framegen.rs
-@@ -565,6 +565,201 @@ fn note_displayed() {
+@@ -565,6 +565,244 @@ fn note_displayed() {
      *was = shown;
  }
  
@@ -80,8 +86,11 @@ index 23ce3940..fed2433e 100644
 +    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
 +    INSIDE_THREAD.store(thread, Ordering::Relaxed);
 +    INSIDE_FRAME.store(frame, Ordering::Relaxed);
-+    INSIDE_CALL.store(u64::from(call == "Present") + 1, Ordering::Relaxed);
-+    let since = LAST_PRESENT_AT.swap(at, Ordering::Relaxed);
++    // 1 is `Present`, 2 anything else, as the monitor reads it.
++    INSIDE_CALL.store(if call == "Present" { 1 } else { 2 }, Ordering::Relaxed);
++    // The title's own frame wait is the time between two presents, so a
++    // `GetLastPresentCount` neither ends one nor reports one.
++    let since = if call == "Present" { LAST_PRESENT_AT.swap(at, Ordering::Relaxed) } else { 0 };
 +    INSIDE_AT.store(at, Ordering::Release);
 +    tracing::info!(
 +        frame,
@@ -94,14 +103,42 @@ index 23ce3940..fed2433e 100644
 +    at
 +}
 +
++/// Our own present path, watched while it runs: dropped when `present_planes`
++/// returns, however it returns, so the monitor never reports a path that is
++/// already done.
++pub(crate) struct Armed(u64);
++
++impl Drop for Armed {
++    fn drop(&mut self) {
++        // Only the mark this guard set: a proxy call in flight has replaced it.
++        let _ = INSIDE_AT.compare_exchange(self.0, 0, Ordering::Release, Ordering::Relaxed);
++    }
++}
++
 +/// A mark on the present path around the proxy (`VICTORY_FRAMEGEN_TRACE`):
-+/// on every sixth present, so a frame that never reaches the proxy is told
-+/// from one that is inside it without a line per frame.
-+pub(crate) fn trace_note(what: &'static str, frame: u64) {
++/// on frames up to 24 and every sixtieth after, so a frame that never reaches
++/// the proxy is told from one that is inside it without a line per frame.
++/// `present begins`
++/// returns a guard that keeps the monitor watching until our path returns, so
++/// a hang in the copy, the HUD-less capture or `prepare` is named too.
++pub(crate) fn trace_note(what: &'static str, frame: u64) -> Option<Armed> {
 +    if !tracing() || !(frame <= 24 || frame.is_multiple_of(60)) {
-+        return;
++        return None;
++    }
++    let mut armed = None;
++    if what == "present begins" {
++        trace_monitor();
++        let at = now_us();
++        // SAFETY: a plain query of this thread's id.
++        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
++        INSIDE_THREAD.store(thread, Ordering::Relaxed);
++        INSIDE_FRAME.store(frame, Ordering::Relaxed);
++        INSIDE_CALL.store(3, Ordering::Relaxed);
++        INSIDE_AT.store(at, Ordering::Release);
++        armed = Some(Armed(at));
 +    }
 +    tracing::info!(frame, what, "FidelityFX frame generation: present path");
++    armed
 +}
 +
 +/// After it: its HRESULT and how long it took.
@@ -145,8 +182,13 @@ index 23ce3940..fed2433e 100644
 +                said += 1;
 +                let thread = INSIDE_THREAD.load(Ordering::Relaxed);
 +                let (rip, stack) = sample(thread);
++                let call = match INSIDE_CALL.load(Ordering::Relaxed) {
++                    1 => "Present",
++                    2 => "GetLastPresentCount",
++                    _ => "our present path",
++                };
 +                tracing::warn!(
-+                    call = if INSIDE_CALL.load(Ordering::Relaxed) == 1 { "Present" } else { "GetLastPresentCount" },
++                    call,
 +                    frame = INSIDE_FRAME.load(Ordering::Relaxed),
 +                    ms,
 +                    thread,
@@ -203,6 +245,13 @@ index 23ce3940..fed2433e 100644
 +}
 +
 +/// `module+0xoffset` for an address in this process, or the number.
++///
++/// `timeline::report` has a namer too, but it is the harness's: it strips the
++/// `.dll`, adds DbgHelp names and summarises a call site. This one is read out
++/// of a game log by `scripts/framegen_trace.py` (in ZZ-box), whose table is keyed on the
++/// file name (`amd_fidelityfx_framegeneration_dx12.dll+0x…` is a block in
++/// AMD's code, `dxgi.dll+0x…` a wait on the real swap chain), and it must not
++/// load symbols on the monitor thread.
 +fn place(address: u64) -> String {
 +    if address < 0x10000 {
 +        return format!("0x{address:x}");
@@ -231,7 +280,7 @@ index 23ce3940..fed2433e 100644
  /// A copy of ours of a texture of the title's, made each frame: the texture,
  /// its size, whether it was ever copied into (else it is still in the
  /// copy-destination state it was made in), and the copies in lists that no
-@@ -1469,9 +1664,12 @@ impl Presentation {
+@@ -1469,9 +1707,14 @@ impl Presentation {
      /// After any present through the proxy: what it showed since the last
      /// one (its present count, which has the generated frames) goes to
      /// [`SHOWN`].
@@ -241,32 +290,36 @@ index 23ce3940..fed2433e 100644
          // SAFETY: a live proxy swap chain; the presenter serializes us.
 -        let count = unsafe { chain.GetLastPresentCount() }.unwrap_or(self.shown_count);
 +        let got = unsafe { chain.GetLastPresentCount() };
-+        trace_leave(traced, if got.is_ok() { 0 } else { -1 });
++        // The call's own code on failure: E_ACCESSDENIED and E_FAIL mean
++        // different things to the fix.
++        trace_leave(traced, got.as_ref().err().map_or(0, |e| e.code().0));
 +        let count = got.unwrap_or(self.shown_count);
          let new = if count >= self.shown_count { count - self.shown_count } else { count };
          SHOWN.fetch_add(u64::from(new), Ordering::Relaxed);
          self.shown_count = count;
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index 7337bb3d..0bcbfbe2 100644
+index 7337bb3d..e83f8c11 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
-@@ -10423,6 +10423,7 @@ impl Host {
+@@ -10423,6 +10423,9 @@ impl Host {
          overlay: Option<(&ID3D12Resource, u32)>,
          frame: u64,
      ) -> Option<bool> {
-+        crate::framegen::trace_note("present begins", frame);
++        // The guard keeps the trace's monitor watching our own path until this
++        // returns: a hang here is reported with the thread's position too.
++        let _armed = crate::framegen::trace_note("present begins", frame);
          // SAFETY: a live resource.
          let desc = unsafe { texture.GetDesc() };
          let planes = overlay.and_then(|(over, over_state)| {
-@@ -10695,6 +10696,7 @@ impl Host {
+@@ -10695,6 +10698,7 @@ impl Host {
                      0
                  }
              };
-+            crate::framegen::trace_note("present list sent", frame);
++            let _ = crate::framegen::trace_note("present list sent", frame);
              #[cfg(feature = "diagnostics")]
              if let Some(taken) = watched {
                  crate::popwatch::sent(taken, flown, frame);
-@@ -10711,6 +10713,7 @@ impl Host {
+@@ -10711,6 +10715,7 @@ impl Host {
              // A first start's frames that lack the pipelines being made: the
              // last whole picture stays (`crate::pipeline::hold_present`).
              let held = crate::pipeline::hold_present();
@@ -274,7 +327,7 @@ index 7337bb3d..0bcbfbe2 100644
              let mut status = if held {
                  windows::Win32::Foundation::S_OK
              } else if generated {
-@@ -10723,8 +10726,9 @@ impl Host {
+@@ -10723,8 +10728,9 @@ impl Host {
              } else {
                  p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
              };
