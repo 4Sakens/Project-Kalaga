@@ -157,8 +157,8 @@ rtsoft does not.
 emulated in DXIL, lands on 7.2 - the top of the RT arms, inside their spread.
 At this frame rate the card's instruction and the emulation cannot be told
 apart; what costs is the builder's work and the light traced through it, not
-the intersection itself. (The instruction is still worth having: the 311-case
-test above shows the two agree, and the emulation is per-lane, so `rtsoft` is
+the intersection itself. (The instruction is still worth having: the live test
+above shows the two agree, and the emulation is per-lane, so `rtsoft` is
 also the answer to "what if the card had no extension".)
 
 **The GI preset bought no frame here.** rtbal, with ReVIctory's balanced GI
