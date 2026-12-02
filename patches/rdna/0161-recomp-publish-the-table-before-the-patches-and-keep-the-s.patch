@@ -1,0 +1,74 @@
+From 0e62d4fb3ac4410a082e15b75b1d5a2203362667 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Wed, 2 Dec 2026 07:27:03 -0500
+Subject: [PATCH] Recomp: publish the table before the patches, and keep the
+ slot scan in bounds
+
+Two holes the third audit found in the code 0160 had just touched:
+
+- ENTRIES was set after the patch loop, so 0160's message was false: until the
+  set, a thread entering a patched function found no table and returned
+  without running it. Nothing patched runs before install returns today
+  (`run.rs` installs before `spawn_main`), so it was latent; it stops being
+  latent the moment milestone 2 installs into a running process.
+- the slot scan walked rcx forward past the 512-slot block when every slot was
+  busy (`jmp 2b` without resetting the base) and used the title's eax as its
+  counter (`inc eax` on an unsaved register). It now zeroes eax and restarts
+  at the base slot; spinning there is the backpressure for 512 nested bridge
+  calls, which is the design.
+---
+ crates/victory-loader/src/recomp/native.rs | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/crates/victory-loader/src/recomp/native.rs b/crates/victory-loader/src/recomp/native.rs
+index e9bf2bea..47f91dd1 100644
+--- a/crates/victory-loader/src/recomp/native.rs
++++ b/crates/victory-loader/src/recomp/native.rs
+@@ -149,6 +149,9 @@ unsafe extern "C" fn bridge() {
+         // Take a slot: scan for a free one. Nothing frees a slot but the
+         // helper; a nested bridge call takes the next.
+         "mov rcx, qword ptr [rip + {base}]",
++        // The scan's own counter: eax holds the title's rax, which was saved
++        // above and must not be walked through the slot count.
++        "xor eax, eax",
+         "2:",
+         "mov edx, 1",
+         "lock xchg dword ptr [rcx], edx",
+@@ -158,6 +161,11 @@ unsafe extern "C" fn bridge() {
+         "inc eax",
+         "cmp eax, {slots}",
+         "jb 2b",
++        // All slots were busy: start again at the base slot rather than walk
++        // off the end of the block. Spinning here is the backpressure: 512
++        // nested bridge calls only.
++        "mov rcx, qword ptr [rip + {base}]",
++        "xor eax, eax",
+         "jmp 2b",
+         "3:",
+         // The saved argument registers into the frame.
+@@ -643,6 +651,12 @@ mod win {
+         IMAGE_BASE.store(base, Ordering::Release);
+         IMAGE_SIZE.store(size as u64, Ordering::Release);
+         let count = entries.len();
++        let list: Vec<String> = entries.iter().map(|e| format!("{:#x}", e.rva)).collect();
++        let total = dll.table.len();
++        // Published before the first entry is patched: a thread that enters a
++        // patched function must find the table, or the call would return
++        // without running anything.
++        let _ = ENTRIES.set(entries);
+         for (rva, rel) in pending {
+             // SAFETY: the RVA was checked against `.pdata` and the image size
+             // above, and nothing of the title has run a patched entry yet.
+@@ -669,9 +683,6 @@ mod win {
+                 );
+             }
+         }
+-        let list: Vec<String> = entries.iter().map(|e| format!("{:#x}", e.rva)).collect();
+-        let total = dll.table.len();
+-        let _ = ENTRIES.set(entries);
+         println!(
+             "recomp native: {count} of {total} recompiled functions active ({} refused): {}",
+             refused,
+-- 
+2.56.0.windows.2
+

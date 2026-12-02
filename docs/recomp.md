@@ -297,17 +297,19 @@ speed claim**.
   their RVAs — and ran a measured 400-frame window at 3,893 draws/frame without
   a crash.
 - **The counters say which are called.** `logs/recomp-full-counts.txt`, written
-  as that run exited: 393,838 calls over the run, carried by four functions —
-  `+0x4e8af90` 310,206, `+0x5962e0` 75,910, `+0x421adc0` 4,466 and `+0x7981d0`
-  3,186. The other fifteen are installed and verified but not reached in this
-  scene; they are elsewhere in the title (shutdown, menus, other missions) and
-  the classification cannot tell that from the bytes.
-- **fps is unchanged.** Same build, same save, one booking (`bench.py ab`,
-  1,200 warm + 400 measured frames, a then b, no input tape): off 4.70 fps at
-  98 % card busy, 3,842 draws/frame; recomp 4.91 fps at 97 %, 3,893. The
-  +4.3 % is 0.21 fps against a 0.00 fps allowance — inside the run-to-run
-  spread, so the difference is **not proven**, which is what this milestone
-  asks for.
+  as that run exited, has nineteen rows and five nonzero: `+0x4e95290`
+  310,206; `+0x596110` 75,910; `+0x4219e40` 4,466; `+0x7981d0` 3,186;
+  `+0x124c260` 70 — 393,838 calls together. The other fourteen are installed
+  and verified but not reached in this scene; they are elsewhere in the title
+  (shutdown, menus, other missions) and the classifier cannot tell that from
+  the bytes.
+- **No effect on fps is detectable at this power.** Same build, same save, one
+  booking (`bench.py ab`, 1,200 warm + 400 measured frames, a then b, no input
+  tape): off 4.70 fps at 98 % card busy, 12.3 ms preparing, 3,842 draws/frame;
+  recomp 4.91 fps at 97 %, 13.6 ms, 3,893 draws (1.3 % apart: the same scene,
+  not the same frames). With one launch per arm the bench's allowance is zero
+  by construction, so its verdict is **not proven**; the honest reading is "no
+  effect detectable at this power", not "identical".
 - **Why there was no tape.** The recorded tape is frame-indexed from its own
   launch: replayed on a different save it sends the camera elsewhere, and the
   first attempt measured 474 draws/frame and was void. `bench.py --input` is
@@ -325,23 +327,3 @@ speed claim**.
   those ten wrappers but in the writers whose memory those calls consume,
   which is what M3's counters are for.
 - Not started: M2's implementation, M3-M6.
-
-## Where this stands (2026-12-01, before the run)
-
-- Installed offline, against the real image: the shipped DLL reports
-  "19 of 19 recompiled functions active (0 refused)", and the test checks each
-  entry's `jmp` and every trampoline's bytes and pointer. The loader's unit
-  tests (72) include one that calls through the bridge and checks the argument
-  and result registers and that the slot is free afterwards.
-- The in-game acceptance — boot to the boat, the counters, and an fps A/B of
-  the same build with the switch off and on in one booking — is **queued**
-  behind the shared game slot. This section is written before that run and
-  will be corrected with its numbers; it does not assume the outcome.
-- The milestone's "equivalence mode for K frames" is *substituted* by the
-  differential harness: per function, eight random trials comparing all
-  registers, all YMM state, the arithmetic flags, MXCSR and every changed byte
-  of memory. That is stronger evidence per function than comparing frames, but
-  it is a substitution and is named as one here.
-- Not started: M2 (calls between recompiled and native code, SEH, TLS,
-  indirect calls), M3 (the instrumented hot list), M4/M5 (rewrites), M6
-  (`kalaga recomp build`).
