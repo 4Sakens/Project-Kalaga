@@ -185,9 +185,11 @@ the whole host environment into that comparison before the bridge was proven.
    mismatch — another build of the title, a different dump — leaves the
    function alone and says so.
 5. A page of trampolines is allocated within ±2 GiB of the image (a free page
-   is found by querying, not by hoping), each trampoline is
-   `push <index>; jmp <bridge>`, and the title's entry becomes a five-byte
-   `jmp rel32` to it.
+   is found by querying, not by hoping). Each trampoline is
+   `push <index>; jmp qword ptr [rip + disp]`, the pointer being the bridge's
+   own address in `victory.exe` — a rel32 would not reach it, because ASLR
+   puts the runtime outside the image's 2 GiB — and the title's entry becomes
+   a five-byte `jmp rel32` to the trampoline.
 
 ### The bridge, and the stack
 
@@ -213,6 +215,17 @@ The bridge has a unit test that calls through it with a synthetic recompiled
 function and checks the argument and result registers. It caught a real
 stack-layout bug in the first version (the index was `pop`ped before the
 caller's `r11` was saved) before any game run could have.
+
+Two more defects were found the same way, offline, before the first game run:
+an integration test maps the real image, loads the shipped DLL and installs
+every entry (it needs `VICTORY_TEST_IMAGE` and `VICTORY_TEST_DLL`, and is
+ignored without them). There the loader turned out to be reading
+`recomp_dll_get_header` and `recomp_dll_get_table` — functions returning
+pointers — as if their code were the structs, so the ABI check refused the DLL
+and the table was never reachable; and the trampoline's rel32 to the bridge
+could never reach `victory.exe`. Both are fixed, and the test now ends with
+`19 of 19 recompiled functions active (0 refused)` after checking every entry's
+`jmp`, every trampoline's bytes and its pointer to the bridge.
 
 ### Equivalence: the differential harness
 
