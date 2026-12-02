@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.rtreport import report
+from scripts.rtreport import report, steady
 
 FRAME = (
     "2026-12-02T01:51:20Z  INFO victory_gpu::host: 8.1 fps, 122.8 ms/frame "
@@ -68,6 +68,25 @@ class RtReportTests(unittest.TestCase):
         self.assertEqual(got["memory"]["pages"], 3000)
         self.assertEqual(got["memory"]["packed"], 210.0)
         self.assertFalse(got.get("builder", False))
+
+    def test_steady_lines_the_arms_up_by_the_runs_own_clock(self) -> None:
+        def at(sec: int) -> str:
+            return f"2026-12-02T01:{sec // 60:02d}:{sec % 60:02d}Z"
+
+        lines = [at(0) + " INFO victory_gpu::host: 2.0 fps, 500.0 ms/frame, 20 draws/frame"]
+        for sec, fps in ((210, 9.0), (240, 8.0), (270, 8.0), (300, 11.0)):
+            lines.append(
+                at(sec)
+                + " INFO victory_gpu::host: "
+                + f"{fps:.1f} fps, 100.0 ms/frame (0.0 preparing), 3800 draws/frame"
+            )
+        got = report(write("\n".join(lines) + "\n"))
+        self.assertEqual([round(t) for t, _, _ in got["timed"]], [210, 240, 270, 300])
+        st = steady(got, 30, 240)
+        self.assertEqual(st["buckets"], 3)
+        self.assertEqual(st["fps"], 8.0)
+        self.assertEqual((st["first"], st["last"]), (8.0, 11.0))
+        self.assertIsNone(steady(got, 30, 900))
 
     def test_a_run_without_a_world_says_so(self) -> None:
         got = report(write(FRAME.replace("3873", "3") + "\n"))

@@ -13,19 +13,27 @@ The frame figure is the median of those lines, with the first and last for
 the spread; it is the line's own last second, and at 2-3 s a frame the lines
 are seconds apart, so the median is a mean over whole frames only when the
 run holds its rate.  Every figure says which lines it came from.
+
+`--steady 30 240` adds the run-relative figure `docs/ray-tracing.md`
+publishes: the median of the lines' own 30 s buckets from 240 s on.  It uses
+the log's timestamps, so two arms that reached the world at different times
+are compared by the title's clock, not by which lines happened to be kept.
 """
 
 from __future__ import annotations
 
+import argparse
 import re
 import statistics
 import sys
+from datetime import datetime
 from pathlib import Path
 
 FRAME = re.compile(
     r"(?P<fps>\d+(?:\.\d+)?) fps, (?P<ms>\d+(?:\.\d+)?) ms/frame .*?"
     r"(?P<draws>\d+) draws/frame"
 )
+STAMP = re.compile(r"(?P<ts>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z")
 RESIDENCY = re.compile(
     r"budget (?P<budget>\d+) MB, in use (?P<used>\d+) MB \(over by (?P<over>\d+) MB"
     r".*?BVH arenas (?P<bvh>\d+) MB"
@@ -51,10 +59,16 @@ def lines(path: Path):
 
 
 def report(path: Path) -> dict:
-    out: dict = {"log": str(path), "frames": [], "notes": []}
+    out: dict = {"log": str(path), "frames": [], "notes": [], "timed": []}
+    start: datetime | None = None
     for line in lines(path):
+        if start is None and (stamp := STAMP.search(line)):
+            start = datetime.fromisoformat(stamp["ts"])
         if (m := FRAME.search(line)) and int(m["draws"]) >= 1000:
             out["frames"].append((float(m["fps"]), float(m["ms"]), int(m["draws"])))
+            if start is not None and (stamp := STAMP.search(line)):
+                at = (datetime.fromisoformat(stamp["ts"]) - start).total_seconds()
+                out["timed"].append((at, float(m["fps"]), float(m["ms"])))
         if "AMD hardware BVH ray-node intersection enabled" in line:
             out["hw"] = line.split("victory_gpu::host:")[-1].strip()
         if "AMD IntersectBvhNode extension is unavailable" in line:
@@ -91,6 +105,26 @@ def report(path: Path) -> dict:
     return out
 
 
+def steady(r: dict, width: int = 30, after: int = 240) -> dict | None:
+    """The run-relative figure: median of the lines' own `width` s buckets
+    from `after` seconds on, measured from the log's first timestamp."""
+    buckets: dict[int, list[float]] = {}
+    for at, fps, _ in r.get("timed", []):
+        if at >= after:
+            buckets.setdefault(int(at // width) * width, []).append(fps)
+    if not buckets:
+        return None
+    medians = [statistics.median(v) for v in buckets.values()]
+    return {
+        "fps": statistics.median(medians),
+        "buckets": len(medians),
+        "first": medians[0],
+        "last": medians[-1],
+        "width": width,
+        "after": after,
+    }
+
+
 def show(r: dict) -> None:
     print(f"== {Path(r['log']).name}")
     print(f"   hardware node test : {r.get('hw', 'not tried (VICTORY_HW_BVH unset)')}")
@@ -109,6 +143,11 @@ def show(r: dict) -> None:
         tail = frames[-25:]
         tf = [f for f, _, _ in tail]
         print(f"   last-25 median     : {statistics.median(tf):.2f} fps over {len(tail)} lines")
+        if (st := r.get("steady")):
+            print(
+                f"   steady ({st['width']} s from {st['after']} s): {st['fps']:.2f} fps "
+                f"over {st['buckets']} buckets  first {st['first']:.2f}  last {st['last']:.2f}"
+            )
     else:
         print("   world frame lines  : none (the run never reached the world)")
     if (res := r.get("residency")):
@@ -134,8 +173,21 @@ def main(argv: list[str]) -> int:
     if not argv:
         print(__doc__)
         return 2
-    for name in argv:
-        show(report(Path(name)))
+    parser = argparse.ArgumentParser(description="What a run of the title's ray tracing did.")
+    parser.add_argument("logs", nargs="+")
+    parser.add_argument(
+        "--steady",
+        nargs=2,
+        type=int,
+        metavar=("WIDTH", "AFTER"),
+        help="add the median of the run-relative WIDTH s buckets from AFTER s on",
+    )
+    args = parser.parse_args(argv)
+    for name in args.logs:
+        r = report(Path(name))
+        if args.steady:
+            r["steady"] = steady(r, *args.steady)
+        show(r)
         print()
     return 0
 

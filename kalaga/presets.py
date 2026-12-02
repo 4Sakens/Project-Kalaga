@@ -530,13 +530,15 @@ PRESETS: dict[str, Preset] = {
 # screen probes trace against the title's own structures instead of every
 # ray missing. The builder waits for the world (`VICTORY_BVH_BUILDER_AFTER`):
 # a frame with it on is seconds long, and the opening streams at that speed.
-# It is the quality preset with those switches and nothing else:
-# docs/ray-tracing.md says what it measures on this card and what the picture
-# looks like.
+# Ambient specular is off, as in the measured arms: the flat coloured
+# highlight the quality preset adds to surfaces the sun does not light is
+# exactly what the traced light replaces (docs/ray-tracing.md). It is the
+# quality preset with these four switches and nothing else.
 _BEST_LIGHT = {
     "VICTORY_BVH_BUILDER": "1",
     "VICTORY_HW_BVH": "1",
     "VICTORY_BVH_BUILDER_AFTER": "200",
+    "VICTORY_AMBIENT_SPECULAR": "0",
 }
 
 PRESETS["rx7600-rdna-bestlight"] = Preset(

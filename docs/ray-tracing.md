@@ -95,9 +95,10 @@ support_code=0x19`). The live test —
 instruction and the Rust reference, every lane's four result dwords compared
 bit for bit: on this card all three arms pass
 (`bvh64-sorted`, `bvh32-sorted`, `bvh32-unsorted`, each 106 box hits and 85
-triangle hits) in 1.35 s, `logs/hwrt-test-gpu.log`. So the emulation and the
-hardware agree here, which is what makes the `rt`/`rtsoft` pair below a
-measurement of the instruction and not of a guess.
+triangle hits) in 1.35 s, `logs/hwrt-test-gpu.log`. So the card agrees with the reference here, and the emulated path has its own
+tests against the same reference (`the_{64,32}_bit_node_test_*`), which is
+what makes the `rt`/`rtsoft` pair below a measurement of the instruction and
+not of a guess.
 
 ## Why the builder waits
 
@@ -127,34 +128,36 @@ run of record.
 
 Seven launches (the first a warm-up), one build, one save restored before
 each, the same scripted
-keys (so the title's own clock lines the arms up). The figure is the median of
-30 s buckets from 240 s on: the builder's 200 s delay is over, the camera is
-in the world, and a whole-run median can no longer hide which stretch of the
-boat's drift it covered. The same build and config run three times as the base
-arm, and their spread is the noise floor. (`scripts/bench.py`'s frame window
-is patch 0140 and is not in `kalaga-prs`, so the benchmark cannot run on this
-branch; this is the strongest metric the tree has here.)
+keys (so the title's own clock lines the arms up). The figure is what
+`python scripts/rtreport.py --steady 30 240` reports: the median of the frame
+lines' own 30 s buckets, counted from the log's first timestamp, from 240 s on
+(the builder's 200 s delay is over and the camera is in the world). A
+whole-run median cannot hide which stretch of the boat's drift it covered;
+this one is lined up by the run's clock. The same build and config run three
+times as the base arm, and their spread is the noise floor. (`scripts/bench.py`'s
+frame window is patch 0140 and is not in `kalaga-prs`, so the benchmark cannot
+run on this branch; this is the strongest metric the tree has here.)
 
 | Arm | Switches | fps, 240 s on | ms/frame |
 |---|---|---|---|
-| base (warm) | none | 8.9 | 112 |
-| base1 | none | 10.9 | 92 |
-| base2 | none | 9.3 | 108 |
-| rt1 | builder + `VICTORY_HW_BVH=1` | 6.1 | 164 |
-| rt2 | same | 7.1 | 141 |
-| rtsoft1 | builder, node test emulated in DXIL | 7.2 | 139 |
-| rtbal | rt + `VICTORY_RT_PRESET=balanced` | 6.0 | 167 |
+| base (warm) | none | 8.90 | 112 |
+| base1 | none | 10.93 | 92 |
+| base2 | none | 9.30 | 108 |
+| rt1 | builder + `VICTORY_HW_BVH=1` | 6.05 | 165 |
+| rt2 | same | 7.10 | 141 |
+| rtsoft1 | builder, node test emulated in DXIL | 7.28 | 137 |
+| rtbal | rt + `VICTORY_RT_PRESET=balanced` | 6.05 | 165 |
 
-**The price.** The three base arms land on 8.9, 9.3 and 10.9 fps: a 2 fps
-spread with nothing switched. The hardware-RT arms land on 6.1 and 7.1, so the
-title's whole ray-traced light costs **2-5 fps, 24-44 % of the frame** here.
+**The price.** The three base arms land on 8.90, 9.30 and 10.93 fps: a 2 fps
+spread with nothing switched. The hardware-RT arms land on 6.05 and 7.10, so
+the title's whole ray-traced light costs **2-5 fps, 24-45 % of the frame** here.
 The range is the honest figure: rt1 and rt2 are the same build and config
 1.0 fps apart, and each sits 44 % / 24 % under the base arm run just before
 it. A cost this size survives the spread; the difference between rt and
 rtsoft does not.
 
 **The node test is not what costs.** rtsoft1, the builder with the node test
-emulated in DXIL, lands on 7.2 - the top of the RT arms, inside their spread.
+emulated in DXIL, lands on 7.28 - the top of the RT arms, inside their spread.
 At this frame rate the card's instruction and the emulation cannot be told
 apart; what costs is the builder's work and the light traced through it, not
 the intersection itself. (The instruction is still worth having: the live test
@@ -163,7 +166,7 @@ also the answer to "what if the card had no extension".)
 
 **The GI preset bought no frame here.** rtbal, with ReVIctory's balanced GI
 profile applied (the log confirms the table patch at `+0x6b4d860`), measured
-6.0 fps: the same as rt1 and inside the spread, not faster than stock GI; what
+6.05 fps: exactly rt1 and inside the spread, not faster than stock GI; what
 it cost in light was not repaid in frames at this save. What it did change is
 memory: 414 MB of title pages against 636-642, 8 arenas against 11-12, and 58
 pages a frame with no copy against 7-20. On an 8 GB card that is the reason to
@@ -178,7 +181,7 @@ keep the switch, not fps.
 | rtsoft1 | 8,456 / 6,288 MB | 2,169 | 80 | 536 MB, 8,582 pages, 10 arenas | 5 |
 | rtbal | 8,108 / 6,286 MB | 1,822 | 96 | 414 MB, 6,634 pages, 8 arenas | 8 |
 
-The arenas are the builder's: 96 MB once it runs, against 0-16 MB without it.
+The arenas are the builder's: 80-96 MB once it runs, against 0-16 MB without it.
 Everything else is the title's own memory, and the card is over its budget in
 every arm, by 1.8-2.2 GB: what the copy policy turns down is decided by the
 run as much as by the switches. That matters for the picture below.
@@ -188,15 +191,15 @@ run as much as by the switches. That matters for the picture below.
 Every arm was captured at the same scripted moments. The numbers are mean
 luma in two fixed regions of the 1920x1080 captures - the cockpit
 (`900,600`-`1250,820`) and open water left of the boat (`150,700`-`450,900`);
-the sky is the control and stays within 4 of 189 in every shot.
+the sky is the control and stays within 6 of 189 in every shot (186.9-195.0).
 
 | Arm | cockpit | water | what it looks like |
 |---|---|---|---|
-| base (3 runs, 5 shots) | 102-106 | 109-115 | the boat's shaded side lit by flat ambient |
-| rt1 | 103.0 | 124.5 | cockpit as base, water 12 % brighter and more cyan |
-| rt2 | 82.4 | 91.8 | cockpit 21 % down, water 16 % down; seat and engines near black |
-| rtsoft1 | 95.8 | 110.1 | cockpit 8 % down, water as base |
-| rtbal | 93.8 | 106.7 | cockpit 10 % down, water 4 % down |
+| base (3 runs, 5 shots) | 104.3 | 110.8 | the boat's shaded side lit by flat ambient |
+| rt1 | 103.0 (-1 %) | 124.5 (+12 %) | cockpit as base, water brighter and more cyan |
+| rt2 | 82.4 (-21 %) | 91.8 (-17 %) | seat and engines near black |
+| rtsoft1 | 95.8 (-8 %) | 110.1 (-1 %) | cockpit down, water as base |
+| rtbal | 93.8 (-10 %) | 106.7 (-4 %) | cockpit down, water a little down |
 
 Each RT run is steady across its own three shots (rt1's cockpit 102.9, 102.5,
 103.7; rt2's 84.1, 79.5, 83.5), so the gap between rt1 and rt2 is not an
@@ -205,12 +208,13 @@ seat's grey and the hull's inner trim; rt1 keeps them, slightly darker; rt2
 leaves the seat, the cup holder and the engines almost black, with only the
 sunlit gunwale still bright.
 
-**The emulated arm is the tell.** rtsoft1's node test is the same instruction
-emulated, and the live test above shows it agrees with the card bit for bit;
-it keeps base's water and loses 8 % of the cockpit. So the node test is
+**The emulated arm is the tell.** rtsoft1's node test is the same arithmetic
+emulated in DXIL, with its own tests against the reference, and the card
+matches that reference bit for bit (the live test above); it keeps base's
+water and loses 8 % of the cockpit. So the node test is
 not what changes the light - the builder and the light traced against what it
-built are. And the two hardware runs disagree with each other more than either
-disagrees with base.
+built are. One hardware run sits inside base's range and the other is 21 luma
+below it; the two runs differ from each other by 21.
 
 Two runs cannot name why. The memory table is the lead: rt2 turned 15 title
 pages a frame down where rt1 turned 2, on a card 1.8-1.9 GB over its budget in
@@ -220,15 +224,20 @@ different, and what it costs. Captures: `logs/shot-{warm,base1,rt1,rtsoft1,base2
 
 ## The preset
 
-`rx7600-rdna-bestlight` is `rx7600-rdna-quality` plus the three switches and
+`rx7600-rdna-bestlight` is `rx7600-rdna-quality` plus four switches and
 nothing else — the stock GI preset, because the point of this preset is the
-picture the retail game has, not a cheaper one. On the boat save it measured
-6.0-7.1 fps against the quality preset's 8.9-10.9 (24-44 %), 96 MB of BVH
-arenas, and 1.8-1.9 GB over the card's budget: an experiment to look at, not
-the preset to play on.
+picture the retail game has, not a cheaper one: the builder, the hardware node
+test, its 200 s delay, and `VICTORY_AMBIENT_SPECULAR=0` (the flat highlight
+quality adds to surfaces the sun does not light is what the traced light
+replaces). A test pins the environment to exactly quality plus those four. On
+the boat save it measured 6.05-7.10 fps against the base arm's 8.90-10.93
+(24-45 %), 80-96 MB of BVH arenas, and 1.8-1.9 GB over the card's budget: an
+experiment to look at, not the preset to play on. The measured arms ran
+`--preset rx7600-rdna-quality` with a config copy carrying these four switches,
+not the preset by name; the composed environment is pinned by the test.
 
 `VICTORY_RT_PRESET=balanced` (or `performance`) is there for whoever wants the
-frame back more than the last of the light; it measured no faster here (6.0
+frame back more than the last of the light; it measured no faster here (6.05
 fps, inside the spread) but cut the title's RT pages from 636-642 MB to 414,
 which is what an 8 GB card notices. It is deliberately not in the preset.
 

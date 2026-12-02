@@ -519,6 +519,26 @@ class LaunchTests(TempCase):
         self.assertEqual(result.env["VICTORY_TEARING"], "0")
         self.assertEqual(result.env["VICTORY_TEXTURE_BUDGET_MB"], "4608")
 
+    def test_bestlight_is_quality_plus_the_measured_rt_switches(self) -> None:
+        # The preset ships the environment the runs measured (docs/ray-tracing.md):
+        # quality's switches and exactly these four changes - ambient specular
+        # included, because that is what the measured arms ran.
+        from kalaga import presets
+
+        base = presets.environment(presets.get("rx7600-rdna-quality"))
+        light = presets.environment(presets.get("rx7600-rdna-bestlight"))
+        self.assertEqual(base["VICTORY_AMBIENT_SPECULAR"], "1")
+        base = dict(base)
+        base.update(
+            {
+                "VICTORY_BVH_BUILDER": "1",
+                "VICTORY_HW_BVH": "1",
+                "VICTORY_BVH_BUILDER_AFTER": "200",
+                "VICTORY_AMBIENT_SPECULAR": "0",
+            }
+        )
+        self.assertEqual(light, base)
+
     def test_rdna_and_belobug_presets_play_at_real_speed_with_mouse_and_shared_saves(self) -> None:
         cfg, scan, assessment = self._setup()
         for name in ("rx7600-rdna", "rx7600-belobug-quality"):
