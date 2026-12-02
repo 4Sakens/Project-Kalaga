@@ -30,7 +30,10 @@ checked, and each says which.
 3. Don't touch `D:\VIctory` (old fork), the user's real saves in
    `%LOCALAPPDATA%\victory`, or the desktop shortcut.
 4. Patch numbers in `patches/rdna` are shared: check the highest number just
-   before exporting (`git format-patch`).
+   before exporting (`git format-patch`) **and again right before pushing** —
+   on 2026-12-01 three numbers were taken by other chats inside one hour
+   (0153-0155, 0158, 0160), so a file exported against a stale listing lands on
+   a number someone else has claimed.
 5. Push straight to `main` (no pull requests): `git pull --rebase`, then
    `python -m unittest discover -s tests`, then push. If the working tree
    holds another agent's uncommitted edits, commit from a separate worktree

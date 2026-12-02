@@ -94,7 +94,9 @@ launcher's preset does both, and its `--framegen` switch turns it on for any
 preset:
 
 > **Status, 2026-12-01: no generated frame yet.** The port builds, its unit
-> tests pass, and `VICTORY_FSR_4K` alone runs; with `VICTORY_FRAMEGEN=1` on
+> tests pass (the parallel suite is flaky: tests that share the process-wide
+> journals fail in one run and pass alone -- `docs/performance.md`), and
+> `VICTORY_FSR_4K` alone runs; with `VICTORY_FRAMEGEN=1` on
 > top the title presents three frames through FSR's proxy swap chain and then
 > dies before its first upscale. The offset it dies at
 > (`victory-image+0x2215c35`) is now identified: it is the title's **startup

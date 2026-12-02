@@ -1121,11 +1121,14 @@ land after those runs, not in this pass).
 What is settled without the game:
 
 - the patch compiles (`cargo check -p victory-gpu --features diagnostics`, diag
-  build of `victory.exe`), and the suite is 535 passed, 1 failed in one run (537 passed, 0 failed in
-  another: `logs/test-audit7.log`; it is flaky, not red) -- the failure
-  is `timeline::report::tests::real_waits_are_recorded_with_who_ended_them`,
-  which failed on the bare base too (patch 0113) because it asked for a symbol
-  name DbgHelp cannot read from a GNU build; 0161 fixes that -- with 39 ignored;
+  build of `victory.exe`), and the suite is 535 passed, 2 failed in one run, 537 passed, 0 failed in
+  another on the same commit `f87fd7aa` (`logs/test-audit7.log`) -- it is
+  flaky, not red -- the failures are
+  `timeline::report::tests::real_waits_are_recorded_with_who_ended_them` and
+  `watch::tests::a_block_just_written_rests`, both from journals that are one
+  per process; the first failed on the bare base too (patch 0113) because it
+  asked for a symbol name DbgHelp cannot read from a GNU build, and 0161 fixes
+  that -- with 39 ignored;
 - `mod hot_tests` pins the five rules the correctness rests on: the rank by
   bytes read x draws (and that a window filled past the ceiling is never
   picked), the budget line (`window_line` = budget + the cap), promotion once
@@ -1883,7 +1886,7 @@ measured frame generator. 0144 applies clean on 0143; with 0156 and 0161 on
 top, the whole tracked series (135 patch files, highest 0161) applies in order
 on `c0d38c34` with plain `git am --keep-cr`; the log carries the exit status,
 `am exit=0` for all 135 (`logs/series-fgfix5.out`, checked 2026-12-01 22:37). The
-runtime's unit tests are flaky, not red: the same tree gives 535 of 537 on one
+runtime's unit tests are flaky, not red: the same commit `f87fd7aa` gives 535 of 537 on one
 run (`logs/test-fgfix6.log`) and **537 passed, 0 failed, 39 ignored** on another
 (`logs/test-audit7.log`); the failures are journals that are one per process —
 the recorder, the guard and the landed blocks — and each passes alone
