@@ -1095,7 +1095,7 @@ For a verified call the loader, on the title's own thread:
    MXCSR and the arithmetic flags) and snapshots every static read and write
    range at the addresses the entry registers form. Ranges based on `rsp` are
    the function's own frame — the native prologue would overwrite the
-   snapshot, and the recompiled C keeps its frame on the host stack — and are
+   snapshot, and the recompiled C writes its guest frame through the same `rsp` — and are
    not snapshotted;
 2. puts the title's five entry bytes back and calls the original at its own
    address on the title's **own** stack, with the caller's `rsp`: stack
@@ -1104,12 +1104,13 @@ For a verified call the loader, on the title's own thread:
    run sees. The return address at `[rsp]` is swapped for a per-slot 26-byte
    thunk (`push r11; mov r11, slot; jmp [native_stub]`) that hands the slot
    back to Rust; the title's return address is put back immediately;
-3. restores every write range the native run changed — an unchanged range is
-   left alone, and a read range is never written — restores the frame, and runs
-   the recompiled C through the ordinary bridge;
+3. restores every range the native run changed, whatever the table called it —
+   an unchanged range is left alone, and a range wrongly marked read cannot
+   hide a write from the recompiled run — restores the frame, and runs the
+   recompiled C through the ordinary bridge;
 4. compares all fifteen general registers (each `rsp` is checked separately:
    the recompiled side must be back at entry+8), the six arithmetic flags x86
-   actually defines, MXCSR, all sixteen YMM registers and every snapshotted
+   defines and DF, MXCSR, all sixteen YMM registers and every snapshotted
    byte. The first difference disables the function; its entry is left as the
    title's code, so the current call and every later one keep the native
    result, and the report's row says `disabled` with the mismatch's detail.
@@ -1121,6 +1122,14 @@ function called fewer than `N` times reaches `checked` equal to `calls` only
 when every one of its calls arrived on its own. That is a coverage gap, not a
 mismatch, and the reader reports the function as incomplete.
 
+The pair is not atomic against the rest of the title. `contended` counts
+another thread entering the same function; it cannot see a thread writing a
+watched range while the pair runs. Such a write can show as a false mismatch,
+or the restore can put back bytes another thread wrote in between. The
+0-mismatch run is evidence for this title in this window, not a proof that the
+race cannot happen; the guard is the short pair and the function's own ranges,
+not a lock.
+
 The native call runs on the title's stack rather than a copy on purpose.
 0x596110 ends with `add rsp, 0x18; ret`, whose `add` sets PF from the stack
 pointer's low byte: a copy at a different address gives a different flag, and
@@ -1131,7 +1140,7 @@ and returns to Rust. The thunks have a page of their own: the trampoline page
 is sized for the admitted set, and a thunk living among the trampolines would
 be overwritten as soon as the set grew past it.
 
-### The two bugs verify mode found in itself
+### The defects verify mode found in itself
 
 The first was the false PF above, from running the original on a copy of the
 stack. The second was the restore: an early full run verified 0x596110 for 353
@@ -1141,53 +1150,72 @@ calls with no mismatch, then crashed in the restore (the run's log reads
 but that call need only have read it; the verifier wrote the old bytes into a
 page that is read-only in the image, which is a fault whether or not the
 native run had changed them.
-`write_all` now restores only ranges the native run changed, never a read-only
-range, and when a changed write range's page is read-only (the GPU's write
+`write_all` now puts back every range the native run changed, whatever the
+table calls it, and when a changed range's page is read-only (the GPU's write
 watch guards pages this way too) it makes the page writable for exactly the
 copy and puts the old protection back. A unit test writes an unchanged range
 on a read-only page and checks the page is untouched, then a changed one and
 checks both the bytes and the restored protection.
 
+The third defect was found by review after the run: `write_all` put back only
+the ranges the table marked writable. A table that missed a write left the
+native run's bytes in the title's memory for the recompiled run, which could
+read them and agree and hide the difference; on a mismatch, a recompiled write
+to a read-marked range stayed in the title's memory. Patch 0166 puts back
+every changed range and adds a test whose range is read-marked and changes.
+The access bits still decide what is snapshotted and decline a dynamic write.
+The boat run below is on 0166, with the fix: it compared 4,062 pairs with 0
+mismatches and 0 functions disabled, the same result as the 0165 run before it
+(4,063 pairs). The fix's restore of read ranges cost 2.5 s overall, concentrated
+in the function with the most memory to compare (below).
+
 ### The boat run (2026-12-02)
 
 `VICTORY_RECOMP_VERIFY=1000`, `VICTORY_RECOMP_DLL` at the 19-function leaf DLL
 (ABI 2), one launch from boot to Chapter I's boat on the final commit
-(`9ff8fa27`, the diag build patch 0165 is exported from, on the series through
-the writer patch 0164), 600 s and then `kalaga` stops the game, report
-`D:/ZZ-box/logs/recomp-verify.txt`, summarised by `scripts/recompverify.py`:
+(`f5a7d322`, the diag build patch 0166 is exported from, on the series through
+the writer patch 0164 and the verifier 0165), 600 s and then `kalaga` stops the
+game, report `D:/ZZ-box/logs/recomp-verify.txt` (copy
+`logs/recomp-verify-0166.txt`), summarised by `scripts/recompverify.py`:
 
 | function | calls | compared | mismatches | verify time |
 | --- | ---: | ---: | ---: | ---: |
-| `0x7981d0` | 3,490 | 1,000 | 0 | 66.1 ms |
-| `0x596110` | 146,626 | 1,000 | 0 | 7,759.9 ms |
-| `0x4219e40` | 4,260 | 1,000 | 0 | 2,720.7 ms |
-| `0x4e95290` | 680,559 | 1,000 | 0 | 11,991.8 ms |
-| `0x124c260` | 66 | 63 | 0 | 5.3 ms |
-| **all 19** | **835,002** | **4,063** | **0** | **22.54 s** |
+| `0x7981d0` | 3,850 | 1,000 | 0 | 61.1 ms |
+| `0x596110` | 121,947 | 1,000 | 0 | 6,323.2 ms |
+| `0x4219e40` | 4,518 | 1,000 | 0 | 3,194.5 ms |
+| `0x4e95290` | 774,771 | 1,000 | 0 | 15,423.9 ms |
+| `0x124c260` | 66 | 62 | 0 | 4.6 ms |
+| **all 19** | **905,153** | **4,062** | **0** | **25.01 s** |
 
 The other fourteen entries: four were declined for a dynamic write
 (`0x21c3bb0`, `0x332e2f0`, `0x4b99d10`, `0xf9bf10`; the last was entered once
-and verify mode did not compare it; that one call is in the 835,002 total),
+and verify mode did not compare it; that one call is in the 905,153 total),
 and ten admitted functions the window never called. **0 mismatches, 0 functions
 disabled**: on every state it compared, the recompiled C agreed with the title's
 own code — registers, flags, MXCSR, YMM and every snapshotted byte. That is
 evidence on real states, not a proof for all inputs, and no lifter bug surfaced
-in it. The exercise found two defects, both in the verifier: the stack-copy PF
-false mismatch and the read-only restore, above; neither was a lifter bug.
+in it. The runs found two defects, both in the verifier: the stack-copy PF
+false mismatch and the read-only restore, above. A third, the restore skipping
+read-marked ranges, was found by review after them and is patch 0166; none was
+a lifter bug.
 
-`0x124c260` is the one gap: 3 of its 66 calls arrived while another thread was
+`0x124c260` is the one gap: 4 of its 66 calls arrived while another thread was
 inside the same pair, took the ordinary path and were not compared. The
 reader's exit status is therefore 1, its designed signal for a function short
-of its calls; the 4,063 pairs themselves are 0 mismatches. Every other called
-function reached the 1,000 limit.
+of its calls; the 4,062 pairs themselves are 0 mismatches. Every other called
+function reached the 1,000 limit; the 2,743 contended calls on `0x596110` and
+182 on `0x7981d0` are entries around those pairs, and both functions still
+compared 1,000 calls, so neither is short of its limit.
 
-The cost is 22.54 s for 4,063 pairs, **5.55 ms a pair**, 3.8 % of the 600 s
+The cost is 25.01 s for 4,062 pairs, **6.16 ms a pair**, 4.2 % of the 600 s
 launch's wall clock, all of it on the title thread that entered the function.
 It is concentrated in the two functions with the most memory to snapshot and
-compare: `0x4e95290` (11.99 s for 1,000 pairs, five ranges, two dynamic reads)
-and `0x596110` (7.76 s, seven ranges), against `0x7981d0`'s 66 ms and
-`0x124c260`'s 5.3 ms. That is the price of the check, not of playing: with
-`VICTORY_RECOMP_VERIFY` unset the verifier is not configured and no pair runs.
+compare: `0x4e95290` (15.42 s for 1,000 pairs, five ranges, two dynamic reads)
+and `0x596110` (6.32 s, seven ranges), against `0x7981d0`'s 61 ms and
+`0x124c260`'s 4.6 ms. The restore of every changed range in 0166 added 3.4 s
+to `0x4e95290` against the 0165 run's 11.99 s; the total rose 2.47 s. That is
+the price of the check, not of playing: with `VICTORY_RECOMP_VERIFY` unset the
+verifier is not configured and no pair runs.
 
 Provenance: `recomp dll` at the committed recompiler source (`776caad`, branch
 `ranges`) regenerates the run's `dll_functions_00.c`, `dll_table.c`, the
@@ -1196,8 +1224,9 @@ a DLL whose `.text` is identical (SHA-256 `ecf71d1f…`, 0 differing bytes), wit
 only the linker's preferred image base and the absolute pointers that follow it
 different.
 
-An earlier full run on the verifier commit before the rebase (4,071 pairs) also
-read 0 mismatches; the run above is the shipped patch 0165, after the writer
-patch 0164 was applied under it. Both were 600 s launches from boot to the
-boat.
+An earlier run on the shipped 0165 loader (4,063 pairs, 0 mismatches, 22.54 s,
+5.55 ms a pair, `0x124c260` 63 of 66 with 3 contended) and the run on the
+pre-rebase verifier commit (4,071 pairs, 0 mismatches) read the same. The run
+above is the shipped 0166, after the writer 0164 and the verifier 0165 were
+applied under it. All three were 600 s launches from boot to the boat.
 

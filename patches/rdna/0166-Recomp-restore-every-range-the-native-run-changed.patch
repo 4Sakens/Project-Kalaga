@@ -1,0 +1,205 @@
+From f5a7d322c75671b5df7b813e23485fe698faba00 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Wed, 2 Dec 2026 20:13:10 -0500
+Subject: [PATCH] Recomp: restore every range the native run changed
+
+The verifier put back only the ranges the range table marked writable. If the
+table missed a write, the native run's bytes stayed in the title's memory for
+the recompiled run, which could then read them and agree; on a mismatch, a
+recompiled write to a read-marked range stayed behind. A changed range is now
+put back whatever the table says, and a read-marked range that changes is
+tested. The access bits still decide what is snapshotted and decline a
+dynamic write.
+---
+ crates/victory-loader/src/recomp/verify.rs | 81 ++++++++++------------
+ 1 file changed, 38 insertions(+), 43 deletions(-)
+
+diff --git a/crates/victory-loader/src/recomp/verify.rs b/crates/victory-loader/src/recomp/verify.rs
+index 9da1fe1d..caebce0c 100644
+--- a/crates/victory-loader/src/recomp/verify.rs
++++ b/crates/victory-loader/src/recomp/verify.rs
+@@ -17,9 +17,10 @@
+ //! 3. writes the entry's `jmp` back, restores the snapshot, runs the
+ //!    recompiled C through the normal bridge path, and captures the same;
+ //! 4. compares all fifteen general registers (the stack pointer differs by
+-//!    construction: each ran on its own stack, so the recompiled side is
+-//!    checked to be back at its entry pointer), the arithmetic flags, MXCSR,
+-//!    all sixteen YMM registers and every snapshotted byte.
++//!    construction: the native call runs on the title's own stack, and the
++//!    recompiled side is checked to be back at its entry pointer), the
++//!    arithmetic flags and DF, MXCSR, all sixteen YMM registers and every
++//!    snapshotted byte.
+ //!
+ //! Any difference is written to the report with the function, the call
+ //! number, the differing register or bytes and the inputs, and the function is
+@@ -131,12 +132,12 @@ pub(super) fn configure(limit: u32, path: &str) {
+     }
+ }
+ 
+-/// One snapshot: an address, the bytes it held, and whether the function may
+-/// write there (only those are ever put back).
++/// One snapshot: an address and the bytes it held. The table's access bits
++/// decide what is snapshotted and whether a dynamic write declines the
++/// function; they do not decide what is put back after the native run.
+ struct Bytes {
+     addr: usize,
+     data: Vec<u8>,
+-    write: bool,
+ }
+ 
+ /// What the range table resolves to for this call.
+@@ -293,11 +294,7 @@ fn plan(ranges: &[RecompRange], gpr: &[u64; 16], base: usize) -> Plan {
+         unsafe {
+             std::ptr::copy_nonoverlapping(addr as *const u8, data.as_mut_ptr(), size);
+         }
+-        live.push(Bytes {
+-            addr,
+-            data,
+-            write: r.access & RANGE_WRITE != 0,
+-        });
++        live.push(Bytes { addr, data });
+     }
+     Plan { live, skipped }
+ }
+@@ -336,21 +333,19 @@ fn read_all(slots: &[Bytes]) -> Vec<Bytes> {
+             Bytes {
+                 addr: slot.addr,
+                 data,
+-                write: slot.write,
+             }
+         })
+         .collect()
+ }
+ 
+-/// Puts a write range back, and only if the native run changed it. A range the
+-/// table marks read+write may not have been written on this call, and its page
+-/// may be read-only (the title's image, or a page the GPU's write watch has
+-/// guarded): a blind restore would fault on bytes that never moved.
++/// Puts back every range the native run changed. The table's access bit does
++/// not decide this: a range it marks read can still have changed (a wrong
++/// range table is one of the things the comparison should catch), and the
++/// recompiled run must not start from the native run's write. An unchanged
++/// range is left alone, and a read-only page (the title's image, or a page the
++/// GPU's write watch has guarded) is made writable for the copy and put back.
+ fn write_all(slots: &[Bytes]) {
+     for slot in slots {
+-        if !slot.write {
+-            continue;
+-        }
+         // SAFETY: the plan only keeps ranges `accessible` accepted.
+         let unchanged = unsafe {
+             std::slice::from_raw_parts(slot.addr as *const u8, slot.data.len()) == slot.data
+@@ -502,9 +497,9 @@ fn compare_frame(input: &Frame, native: &Frame, recompiled: &Frame, out: &mut Ve
+         "r13", "r14", "r15",
+     ];
+     for i in 0..16 {
+-        // rsp is each run's own stack by construction; the recompiled side is
+-        // checked below against the one thing it must be: the entry pointer
+-        // plus the `ret` that ended the function.
++        // The native call ran on the title's stack; the recompiled side is
++        // checked below against the one thing its guest rsp must be: the entry
++        // pointer plus the `ret` that ended the function.
+         if i == 4 {
+             continue;
+         }
+@@ -516,8 +511,8 @@ fn compare_frame(input: &Frame, native: &Frame, recompiled: &Frame, out: &mut Ve
+         }
+     }
+     // `recomp_ret` pops the sentinel at the entry pointer, so a function that
+-    // balanced its frame leaves rsp at entry+8. A leak or extra pop shows up
+-    // here even though the two runs used different stacks.
++    // balanced its frame leaves its guest rsp at entry+8. A leak or extra pop
++    // shows up here even though only the recompiled run has a guest frame.
+     if recompiled.gpr[4] != input.caller_rsp.wrapping_add(8) {
+         out.push(format!(
+             "reg=rsp expected={:#x} got={:#x}",
+@@ -865,7 +860,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn only_a_changed_write_range_is_put_back() {
++    fn every_changed_range_is_put_back() {
+         use windows_sys::Win32::System::Memory::{
+             MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE,
+             VirtualAlloc, VirtualProtect, VirtualQuery,
+@@ -887,29 +882,19 @@ mod tests {
+             let mut old = 0u32;
+             assert!(VirtualProtect(page as *const _, 0x1000, PAGE_READONLY, &mut old) != 0);
+         }
+-        // A range the table says may be written, but this call left unchanged:
+-        // a read-only page must not be touched for it.
++        // A range this call left unchanged: a read-only page must not be
++        // touched for it.
+         write_all(&[Bytes {
+             addr: page,
+             data: vec![0xaa, 0xbb],
+-            write: true,
+         }]);
+         // SAFETY: our page.
+         unsafe { assert_eq!((page as *const u8).read(), 0xaa, "unchanged: no write") };
+-        // A read-only range is never put back, changed or not.
+-        write_all(&[Bytes {
+-            addr: page,
+-            data: vec![0x11, 0x22],
+-            write: false,
+-        }]);
+-        // SAFETY: our page.
+-        unsafe { assert_eq!((page as *const u8).read(), 0xaa, "reads are not restored") };
+-        // A changed write range is: the page is made writable for exactly the
+-        // copy and put back as it was.
++        // A changed range is put back: the page is made writable for exactly
++        // the copy and put back as it was.
+         write_all(&[Bytes {
+             addr: page,
+             data: vec![0x11, 0x22],
+-            write: true,
+         }]);
+         // SAFETY: our page.
+         unsafe {
+@@ -926,6 +911,20 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_read_marked_range_that_changed_is_put_back() {
++        // [rax], read-only in the table.
++        let mut buffer = vec![0xaau8; 2];
++        let mut gpr = [0u64; 16];
++        gpr[0] = buffer.as_ptr() as u64;
++        let plan = plan(&[range(0, RANGE_BASE_NONE, 1, 2, 1, 0, 0)], &gpr, 0);
++        assert_eq!(plan.live.len(), 1);
++        let before = read_all(&plan.live);
++        buffer[0] = 0x11;
++        write_all(&before);
++        assert_eq!(buffer.as_slice(), &[0xaa, 0xaa], "the native run's write is undone");
++    }
++
+     #[test]
+     fn a_difference_disables_the_function_and_names_it_with_the_inputs() {
+         let state = State::for_entry(0, &[]);
+@@ -948,22 +947,18 @@ mod tests {
+         let live = [Bytes {
+             addr: 0x1000,
+             data: vec![0u8; 4],
+-            write: true,
+         }];
+         let before = vec![Bytes {
+             addr: 0x1000,
+             data: vec![0u8; 4],
+-            write: true,
+         }];
+         let mut native = vec![Bytes {
+             addr: 0x1000,
+             data: vec![0u8; 4],
+-            write: true,
+         }];
+         let mut recompiled = vec![Bytes {
+             addr: 0x1000,
+             data: vec![0u8; 4],
+-            write: true,
+         }];
+         native[0].data[2] = 0xaa;
+         recompiled[0].data[2] = 0xbb;
+-- 
+2.56.0.windows.2
+
