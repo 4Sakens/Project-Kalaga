@@ -1,0 +1,254 @@
+From 6dd9edadb5f66598b5307eaa94b9437cab9264d3 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Wed, 2 Dec 2026 22:09:43 -0500
+Subject: [PATCH] Pipelines: a bad line from before fingerprints gets one more
+ try a run
+
+0163 made a warm-bad.txt line written before fingerprints (no translator and
+driver to pin it on) keep its pipeline out of every run, on the chance that its
+program would crash the compiler again. The line is often only a timeout from
+an older translator (`0743af219ca9056114e8d5aa6f099523 hung for 180 s`, written
+2026-11-28): the retail run then dispatched that pass every frame with
+`refused [compute 39f0...]`, and the JOIN fix that compiles it in 88-149 s
+could never be seen. A bare line is now a hint, tried once per run; a crash or
+timeout writes a line under the current fingerprint, which is skipped as
+before. Pinned lines are unchanged. `victory warm` reads them the same way.
+---
+ apps/victory/src/warm.rs                 |   5 +-
+ crates/victory-gpu/src/pipeline/known.rs |  28 +++---
+ crates/victory-gpu/src/pipeline/make.rs  | 104 ++++++++++++++++++-----
+ 3 files changed, 102 insertions(+), 35 deletions(-)
+
+diff --git a/apps/victory/src/warm.rs b/apps/victory/src/warm.rs
+index 67b5e182..65380802 100644
+--- a/apps/victory/src/warm.rs
++++ b/apps/victory/src/warm.rs
+@@ -52,11 +52,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
+     // (`{fingerprint} {key} ...`: one the compiler died on under another
+     // translator or another driver is tried again; a line from before
+-    // fingerprints has none and stays -- `known::bad_key`.)
++    // fingerprints has none and is only a hint, tried here too -- 0167,
++    // `known::bad_key`.)
+     let bad: HashSet<&str> = bad
+         .lines()
+         .filter(|l| !l.trim_start().starts_with('#'))
+         .filter_map(|l| known::bad_key(l, &fingerprint))
++        .filter(|(_, pinned)| *pinned)
++        .map(|(key, _)| key)
+         .collect();
+     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+     let early: HashSet<&str> = early.lines().collect();
+diff --git a/crates/victory-gpu/src/pipeline/known.rs b/crates/victory-gpu/src/pipeline/known.rs
+index db672ab6..f16a06df 100644
+--- a/crates/victory-gpu/src/pipeline/known.rs
++++ b/crates/victory-gpu/src/pipeline/known.rs
+@@ -259,21 +259,24 @@ pub fn fingerprint() -> String {
+     h.finalize().to_hex()[..16].to_owned()
+ }
+ 
+-/// The key a line of `warm-bad.txt` names, if this translator and driver
+-/// should still skip it.
++/// The key a line of `warm-bad.txt` names, and whether it is pinned to this
++/// translator and driver.
+ ///
+ /// A line written since fingerprints came in is `{fingerprint} {key} …`: one
+ /// from another translator or another driver is tried again (0136). A line
+-/// from before them is `{key} …` and cannot be pinned on another one, so it
+-/// stays, as it did before 0136 — even one whose program has since been seen
+-/// to compile, which a run then dispatches every frame.
+-pub fn bad_key<'a>(line: &'a str, print: &str) -> Option<&'a str> {
++/// from before them is `{key} …` and cannot be pinned on another one: it is
++/// the second (`false`), a hint that the pipeline ended a compiler once, not
++/// a verdict on every run after it. `make` tries such a key once a run (a
++/// program the translator has since been seen to compile is dispatched every
++/// frame, and the ban would hide it forever), and writes a pinned line if it
++/// ends the compiler again.
++pub fn bad_key<'a>(line: &'a str, print: &str) -> Option<(&'a str, bool)> {
+     let (of, rest) = line.split_once(' ')?;
+     if of == print {
+-        return rest.split_whitespace().next();
++        return rest.split_whitespace().next().map(|key| (key, true));
+     }
+     // A key is 16 bytes of hex, a fingerprint 8.
+-    (of.len() == KEY_BYTES * 2 && of.bytes().all(|b| b.is_ascii_hexdigit())).then_some(of)
++    (of.len() == KEY_BYTES * 2 && of.bytes().all(|b| b.is_ascii_hexdigit())).then_some((of, false))
+ }
+ 
+ /// The translations of earlier runs are in `dir` (the pipeline library is
+@@ -595,10 +598,13 @@ mod tests {
+     fn a_bad_line_says_whose_it_is() {
+         let print = "5ced183ab1e0b493";
+         let key = "0743af219ca9056114e8d5aa6f099523";
+-        // From before fingerprints: it stays.
+-        assert_eq!(bad_key(&format!("{key} hung for 180 s"), print), Some(key));
++        // From before fingerprints: a hint, tried again once a run.
++        assert_eq!(bad_key(&format!("{key} hung for 180 s"), print), Some((key, false)));
+         // Since them: kept under this fingerprint, tried again under another.
+-        assert_eq!(bad_key(&format!("{print} {key} ended the compiler in a run"), print), Some(key));
++        assert_eq!(
++            bad_key(&format!("{print} {key} ended the compiler in a run"), print),
++            Some((key, true))
++        );
+         assert_eq!(bad_key(&format!("0000000000000000 {key} hung for 180 s"), print), None);
+         // Nothing a key could be.
+         assert_eq!(bad_key("", print), None);
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index b66b2f84..8f2376a1 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -85,11 +85,18 @@ impl Pending {
+         // crashed under stays inside the call for good (see [`guard_start`]),
+         // and anyone else asking would wait for it forever.
+         if self.made.get().is_none() {
+-            let made = if is_bad_key(&self.key) {
++            let made = if bad_keys(|bad| bad.skips(&self.key)) {
+                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
+                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
+                 None
+             } else {
++                if bad_keys(|bad| bad.retries(&self.key)) {
++                    tracing::info!(
++                        key = self.key,
++                        shaders = ?self.shaders,
++                        "a pipeline skipped since before fingerprints is tried again this run"
++                    );
++                }
+                 let _building = crate::timeline::span("pipeline: build a host pipeline");
+                 let began = Instant::now();
+                 // A panic while building one pipeline must not take its worker
+@@ -119,39 +126,71 @@ impl Pending {
+ /// crashes on.
+ static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
+ 
+-/// The keys of the pipelines the driver's compiler crashed on
+-/// (`warm-bad.txt` beside the pipeline library, `{fingerprint} {key}` and
+-/// then anything; `#` begins a comment), loaded on first use. The fingerprint
+-/// is the translator's and the driver's: a pipeline the compiler died on
+-/// under another one is tried again. A line from before fingerprints has
+-/// none, cannot be pinned on another, and stays (`super::known::bad_key`).
+-/// `VICTORY_WARM_BAD=0` leaves the file unread.
+-static BAD_KEYS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
++/// The pipelines the driver's compiler crashed on, from `warm-bad.txt`
++/// beside the pipeline library (`{fingerprint} {key}` and then anything; `#`
++/// begins a comment), loaded on first use. The fingerprint is the
++/// translator's and the driver's: a pipeline the compiler died on under
++/// another one is tried again. A line from before fingerprints has none and
++/// cannot be pinned on another: it is tried once a run, and a crash writes a
++/// pinned line then. `VICTORY_WARM_BAD=0` leaves the file unread.
++#[derive(Default)]
++struct Bad {
++    /// Pinned to this translator and driver: not made.
++    pinned: std::collections::HashSet<String>,
++    /// From before fingerprints: tried once a run.
++    stale: std::collections::HashSet<String>,
++    /// It ended the compiler in this run: not made again in it.
++    this_run: std::collections::HashSet<String>,
++    /// The stale keys this run has tried (said once).
++    tried: std::collections::HashSet<String>,
++}
++
++impl Bad {
++    /// Whether `key` is left out for the rest of this run.
++    fn skips(&self, key: &str) -> bool {
++        self.pinned.contains(key) || self.this_run.contains(key)
++    }
++
++    /// Whether `key` is tried once this run: a line from before fingerprints.
++    fn retries(&mut self, key: &str) -> bool {
++        self.stale.contains(key) && !self.this_run.contains(key) && self.tried.insert(key.to_owned())
++    }
++
++    /// `key` crashed a compiler: not made again this run, and written down
++    /// under this translator and driver (true if it was not already).
++    fn crashed(&mut self, key: &str) -> bool {
++        self.this_run.insert(key.to_owned());
++        self.pinned.insert(key.to_owned())
++    }
++}
++
++static BAD_KEYS: Mutex<Option<Bad>> = Mutex::new(None);
+ 
+-fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
++fn bad_keys<R>(f: impl FnOnce(&mut Bad) -> R) -> R {
+     let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+     let keys = keys.get_or_insert_with(|| {
++        let mut bad = Bad::default();
+         if std::env::var_os("VICTORY_WARM_BAD").is_some_and(|v| v == "0") {
+-            return Default::default();
++            return bad;
+         }
+         let listed = super::library::folder()
+             .and_then(|d| std::fs::read_to_string(d.join("warm-bad.txt")).ok())
+             .unwrap_or_default();
+         let print = super::known::fingerprint();
+-        listed
+-            .lines()
+-            .filter(|l| !l.trim_start().starts_with('#'))
+-            .filter_map(|l| super::known::bad_key(l, &print))
+-            .map(str::to_owned)
+-            .collect()
++        for line in listed.lines().filter(|l| !l.trim_start().starts_with('#')) {
++            if let Some((key, pinned)) = super::known::bad_key(line, &print) {
++                if pinned {
++                    bad.pinned.insert(key.to_owned());
++                } else {
++                    bad.stale.insert(key.to_owned());
++                }
++            }
++        }
++        bad
+     });
+     f(keys)
+ }
+ 
+-fn is_bad_key(key: &str) -> bool {
+-    bad_keys(|keys| keys.contains(key))
+-}
+-
+ /// Whether the driver's compiler crashes are caught
+ /// (`VICTORY_COMPILER_GUARD=0`: not).
+ fn guard_on() -> bool {
+@@ -313,7 +352,7 @@ fn lost(slot: usize) {
+         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
+         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced"
+     );
+-    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
++    let known = bad_keys(|bad| !bad.crashed(&p.key));
+     if !known && let Some(dir) = super::library::folder() {
+         use std::io::Write;
+         let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-bad.txt"));
+@@ -823,13 +862,32 @@ mod tests {
+     fn a_pipeline_on_the_bad_list_is_not_compiled() {
+         let mut p = Pending::new(Vec::new(), None);
+         p.key = "bad-pipeline-test".to_owned();
+-        bad_keys(|keys| keys.insert(p.key.clone()));
++        bad_keys(|bad| bad.crashed(&p.key));
+         let before = SKIPPED_BAD.load(Ordering::Relaxed);
+         p.make();
+         assert!(matches!(p.made.get(), Some(None)));
+         assert!(SKIPPED_BAD.load(Ordering::Relaxed) > before);
+     }
+ 
++    /// A line from before fingerprints is a hint: tried once a run, and not
++    /// again in it once it has crashed; a pinned one is left out.
++    #[test]
++    fn a_stale_bad_line_is_tried_once_a_run() {
++        let mut bad = Bad::default();
++        bad.stale.insert("stale".into());
++        bad.pinned.insert("pinned".into());
++        assert!(bad.retries("stale"));
++        assert!(!bad.retries("stale"), "said once");
++        assert!(!bad.skips("stale"), "a hint, not a verdict");
++        assert!(bad.skips("pinned"));
++        assert!(!bad.retries("pinned"));
++        // A crash in this run stops it for the rest of the run, and pins it.
++        assert!(bad.crashed("stale"));
++        assert!(bad.skips("stale"));
++        assert!(!bad.retries("stale"));
++        assert!(!bad.crashed("stale"), "already pinned");
++    }
++
+     #[test]
+     fn pending_pipeline_is_recorded_for_the_next_launch() {
+         let mut p = Pending::new(Vec::new(), None);
