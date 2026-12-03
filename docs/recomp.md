@@ -1315,20 +1315,28 @@ This is recorded here as the milestone's open defect, not as a pass:
   `VICTORY_BENCH_EXIT`; the same is true of every *survived* run below, so
   "survived the window" is what those runs measure), so the fault is in the
   recompiled path and not in the title's own startup.
-- The install-count bisection **does not reproduce**. One early pass had
-  `VICTORY_RECOMP_FUNCS=543` hold the window and 544 fault, which named the
-  544th entry, `0x5895ff0`; a 549-RVA list without it survived while 545 entries
-  with it faulted. Re-running those exact cases later, 544 survived twice and
-  545 survived once, so neither the function nor the count is a proven trigger —
-  the crashes are timing-dependent and the named function is **excluded on the
-  strength of one observation, not a proof**. The full 13,501-entry set has
-  faulted in both of its runs, and a 1,000-entry subset faulted once, so the
-  defect is real at scale and not a single-entry story.
+- The install-count bisection **does not reproduce**. In the session, one pass
+  had `VICTORY_RECOMP_FUNCS=543` hold the window and 544 fault, naming the 544th
+  entry of the then-shipped 13,502-entry table, `0x5895ff0`; a 549-RVA list
+  without it survived while 545 entries with it faulted. Those runs' logs were
+  overwritten by later passes, so the faulting halves are **session-only
+  observations**, and re-running the same cases does not confirm them: the
+  retained `run-544b.log` is a 544 run that survived, and the retained
+  `run-545.log` is a 545 run that survived. The named function is therefore
+  **excluded on the strength of one observation, not a proof**, and the 13,502
+  table that ordered it no longer exists to be re-derived. The defect is still
+  real at scale: the retained full-set logs are
+  `victory-20261202-194705.log` (the 13,515-entry DLL, `13502 of 13515 recompiled
+  functions active (13 refused)`, fault 5.0 s after the install) and
+  `victory-20261202-2052.log` (the 13,501-entry DLL, `13501 of 13501 recompiled
+  functions active (0 refused)`, fault 3.7 s after the install), and a 1,000-entry subset also
+  faulted once in the session (that log is session-only too).
 - `0x5895ff0` passes the harness (8 trials, every register and every writable
-  byte against the title's own code), which is the useful part that survives the
-  correction: a 90-byte leaf can be equivalent on random state and still be
-  present when the title faults, so random-input equivalence does not certify an
-  entry for the game. What the next pass needs is a crash dump that names the
+  byte against the title's own code — that result is retained in the harness
+  output quoted above), which is the useful part that survives the correction: a
+  90-byte leaf can be equivalent on random state and still be present when the
+  title faults, so random-input equivalence does not certify an entry for the
+  game. What the next pass needs is a crash dump that names the
   faulting thread's recompiled frame, not another install-count bisection.
 - These runs were launched directly, with the harness `timeout` as the stop,
   while `gameslot.py status` reported the slot free (`holder: free`, `queue:
