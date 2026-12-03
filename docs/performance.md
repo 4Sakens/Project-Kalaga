@@ -1913,7 +1913,7 @@ The trace ran (2026-12-03 02:36) and the rows above are ruled out by it:
   address 0 from its own thread.
 
 The same build with the proxy made and generation off (`VICTORY_FRAMEGEN=0`)
-reached the world at 76 s (its first frame over 500 draws) and ran it clean
+reached the world at 77 s (its first frame over 500 draws) and ran it clean
 for the rest of its booking:
 generation is what stops it, not the proxy. Two waits of ours had hidden where:
 the report of the first steady stretch was made after an
@@ -1926,11 +1926,11 @@ world in its first 80 s; `logs/measure-fgdiag2.log` to `logs/measure-fgdiag5.log
 
 | arm | switches | outcome |
 |---|---|---|
-| default | HUD-less and UI layer both on | stopped at the first generated frame (1765) |
-| c2 | `VICTORY_READ_BACK=0` | stopped at the first generated frame (1794) |
-| d2 | `VICTORY_FRAMEGEN_INPUTS=0` | stopped at the first generated frame (1746) |
-| f1 | `VICTORY_FRAMEGEN_FENCE_WAIT=1` | stopped at the first generated frame (1774) |
-| h2 | `VICTORY_FRAMEGEN_HUDLESS=0` | stopped at the first generated frame (1840) |
+| default | HUD-less and UI layer both on | stopped at the first generated frame (upscale 1763) |
+| c2 | `VICTORY_READ_BACK=0` | stopped at the first generated frame (upscale 1792) |
+| d2 | `VICTORY_FRAMEGEN_INPUTS=0` | stopped at the first generated frame (upscale 1744) |
+| f1 | `VICTORY_FRAMEGEN_FENCE_WAIT=1` | stopped at the first generated frame (upscale 1772) |
+| h2 | `VICTORY_FRAMEGEN_HUDLESS=0` | stopped at the first generated frame (upscale 1838) |
 | h1 | `VICTORY_FRAMEGEN_UI=0` | ran its full 260 s (frame 2057) |
 | e2 | `VICTORY_FRAMEGEN_UI=0 VICTORY_FRAMEGEN_HUDLESS=0` | ran its full 260 s (frame 2193) |
 | e3 | the same | ran its full 300 s (frame 2173) |
