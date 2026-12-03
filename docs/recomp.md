@@ -272,8 +272,8 @@ generated inputs. Two of those eight faulted only because of the harness (the
 entry sat 768 KiB up its 1 MiB stack window, and the argument pointers were
 only 16-byte aligned), which the first report had counted among the seven
 functions it called lifter defects. With the harness and the five lifter
-defects fixed, the same 32 leaves are **27 pass and 5 skips**; the 5 skips are
-access violations in the title's own code (`+0x562e560`, `+0x3a6f2b0`,
+defects fixed, **27 of the 32 pass**; the 5 that still fault are access
+violations in the title's own code (`+0x562e560`, `+0x3a6f2b0`,
 `+0x4268830`, `+0x9b4370`, `+0x9bba70`). The compare-flag row `+0xbe5660` is
 not one of the 32: at 105 bytes it is rank 62 of the 64. Re-run on the
 **top 64** with 8 random trials each (2026-12-02), the same population gives
