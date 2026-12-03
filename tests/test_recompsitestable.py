@@ -84,7 +84,7 @@ class Table(unittest.TestCase):
     def test_the_title_totals_are_the_functions_not_the_file(self):
         code, out = self.run_it()
         self.assertEqual(code, 0)
-        self.assertIn("the title's write-watch functions: 1 rows, 120 faults, 1.2 ms", out)
+        self.assertIn("the title's write-watch functions: 1 function, 120 faults, 1.2 ms", out)
         self.assertIn("top 1: 120 faults, 1.2 ms", out)
 
 

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """The M3 table: the title's top write-watch functions, with bytes and gate.
 
-Reads the attribution file `VICTORY_RECOMP_SITES` writes, the recompiler's leaf
-census (JSON: `leaves` with `rva`, `rejected` with `rva` and `why`) and the
-function bounds it prints (`0xstart..0xend` lines), joins them by RVA, and
-prints the markdown table `docs/recomp.md`'s milestone 3 carries:
+Reads the attribution file `VICTORY_RECOMP_SITES` writes with the same parser
+as `scripts/recompsites.py`, the recompiler's leaf census (JSON: `leaves` with
+`rva`, `rejected` with `rva` and `why`) and the function bounds it prints
+(`0xstart..0xend` lines), joins them by RVA, and prints the markdown table
+`docs/recomp.md`'s milestone 3 carries:
 
     python scripts/recompsitestable.py logs/m3-boat-sites.txt \
         --census D:/tmp/m3-leaves.json --sizes D:/tmp/m3-functions.txt \
@@ -20,39 +21,33 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections import defaultdict
 from pathlib import Path
 
-
-def number(text: str) -> int:
-    return int(text, 16) if text.startswith("0x") else int(text)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from recompsites import parse  # noqa: E402
 
 
 def read_sites(path: Path):
     """(bounded title rows by function start, unbounded totals, other totals)."""
+    functions, _sites, _calls, _header = parse(path)
     rows: dict[int, dict[str, int]] = defaultdict(
-        lambda: {"faults": 0, "ns": 0, "opened": 0, "end": 0}
+        lambda: {"faults": 0, "ns": 0, "opened": 0}
     )
     unbounded = {"faults": 0, "ns": 0, "opened": 0}
     other = {"faults": 0, "ns": 0, "opened": 0}
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        parts = line.split()
-        if not parts or parts[0] != "f":
-            continue
-        begin, end, _rip, faults, ns, opened = (number(value) for value in parts[1:7])
-        module = parts[7] if len(parts) > 7 else "."
+    for (module, begin, end), row in functions.items():
         if module != ".":
-            for key, value in (("faults", faults), ("ns", ns), ("opened", opened)):
-                other[key] += value
-        elif begin:
-            row = rows[begin]
-            row["faults"] += faults
-            row["ns"] += ns
-            row["opened"] += opened
-            row["end"] = max(row["end"], end)
+            target = other
+        elif not end:
+            # A title instruction outside every function: parse keys it by its
+            # own RVA with the end 0.
+            target = unbounded
         else:
-            for key, value in (("faults", faults), ("ns", ns), ("opened", opened)):
-                unbounded[key] += value
+            target = rows[begin]
+        for key in ("faults", "ns", "opened"):
+            target[key] += row[key]
     return rows, unbounded, other
 
 
@@ -94,7 +89,8 @@ def main(argv: list[str] | None = None) -> int:
     total_ns = sum(row["ns"] for row in rows.values())
     ordered = sorted(rows, key=lambda start: rows[start]["ns"], reverse=True)
     top = ordered[: args.top]
-    print(f"the title's write-watch functions: {len(rows):,} rows, {total_faults:,} faults, "
+    what = "function" if len(rows) == 1 else "functions"
+    print(f"the title's write-watch functions: {len(rows):,} {what}, {total_faults:,} faults, "
           f"{total_ns / 1e6:,.1f} ms ({total_ns / 1e6 / args.frames:.2f} ms a frame over "
           f"{args.frames:g} frames)")
     print(f"  top {len(top)}: {sum(rows[s]['faults'] for s in top):,} faults, "

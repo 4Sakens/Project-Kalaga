@@ -791,11 +791,11 @@ below its last one.
 | `+0x3d3c00` | 64 | 49 | 0.1 | 0.7 | 0.00 | 49 | calls out |
 | `+0x125ba0` | 2915 | 60 | 0.1 | 0.7 | 0.00 | 60 | segment-relative memory (TLS) |
 
-None of the table's twenty-nine functions is a leaf: twenty-one call out — a
-recompiled function's `recomp_call` looks its callee up in the DLL's table and
-traps on one that is not there, and M1's runtime has no call bridge yet — four
-take TLS (segment-relative memory), three take an indirect branch, and one
-branches outside its own bounds. The largest title site the table cannot hold
+None of the table's twenty-nine functions is a leaf: twenty-one call out — the
+leaf rule refuses a function whose `recomp_call` would need a callee the DLL
+does not hold, and at M3's build there was no bridge for that — four take TLS
+(segment-relative memory), three take an indirect branch, and one branches
+outside its own bounds. The largest title site the table cannot hold
 is `+0x4e9d821` (1,362 faults, 28.4 ms, 0.07 ms a frame): it lies outside every
 `.pdata` function, so the census has no bounds to classify and the gate column
 cannot say whether it is one; `+0x4f14845` (464 faults, 8.0 ms) is the other
@@ -836,17 +836,19 @@ pools the card has a copy of.
 
 ### The prototype: a store that lands where the runtime owns the bytes
 
-The table's twenty-nine functions hold no leaf, and of the 103 title rows the
-census can join, the leaves the window contains are one: `+0x552cfd0` (326
-bytes), 3 faults in 400 frames, 64.5 µs of own open. It is a record sweep:
-`r8w` is a count, and for each of that many objects at a 0x34-byte stride it
-zeroes a 4-byte field at `+0x30`; for an object whose byte at `+0xd` has bit 0
-set it hashes the 32-bit id at `+0x14`, probes a table at `[rcx+0xb510]` for
-the id and zeroes `+0x30` of the entry it finds; before the loop it copies the
-4-byte global at image `+0xab5d014` into a field at `[rcx+0x131758]`. It faults
-where those objects sit in pool blocks the card has a copy of. Three faults of
-the window's 28,195 is what the leaf gate reaches here, and the prototype is
-measured for what it is.
+The table's twenty-nine functions hold no leaf, and of the 103 title fault
+rows (85 functions) the census can join, the leaves the window contains are
+one: `+0x552cfd0` (326 bytes), 3 faults in 400 frames, 64.5 µs of own open. It
+is a record sweep: `r8w` is a count, and for each of that many objects at a
+0x34-byte stride it zeroes a 4-byte field at `+0x30`; for an object whose byte
+at `+0xd` has bit 0 set it hashes the 32-bit id at `+0x14`, probes a table at
+`[rcx+0xb510]` for it, and uses the matched slot's value as an index into the
+list at `[[image+0xab5d014]+8]`: it zeroes `+0x30` of that object (`+0x3c`
+bytes apart); before the loop it copies the 4-byte global at image
+`+0xab5d014` into a field at `[rcx+0x131758]`. It faults where those objects
+sit in pool blocks the card has a copy of. Three faults of the window's 28,195
+is what the leaf gate reaches here, and the prototype is measured for what it
+is.
 
 The DLL is M1's shape — the bytes at an RVA verified against the known build,
 a 5-byte jump, a trampoline to the bridge — with one difference: its
