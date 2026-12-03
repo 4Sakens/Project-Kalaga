@@ -452,6 +452,267 @@ shipping DLL is 51 of 51 now (above). The milestone's
   those calls consume, which is what M3's counters are for.
 - Not started: M2's implementation, M3-M6.
 
+## Milestone 2: functions that call (2026-12-02)
+
+M1 admits a function only if it calls nothing: 5,708 of the title's 299,257
+`.pdata` functions, 1.9 %. M2 admits a function that calls, provided everything
+it calls is recompiled too, and sends a call the DLL does not contain back
+through a register-exact bridge into the title's own code. This section is the
+graph, the bridge, the proof and the in-game result.
+
+### The call graph, and what "closed" means
+
+`recomp callgraph` decodes every `.pdata` function with the lifter's decoder
+and records the targets its emitted C would branch to: direct calls, tail
+jumps, conditional branches out of the range (the lifter emits those as a call
+and a return) and the fall-through into the next `.pdata` entry. A target that
+is not a `.pdata` start is not an edge, because there is no whole function to
+replace, so the caller is refused. Tarjan's algorithm puts a recursive group
+in one node (a function that only calls itself is level 1), and a function is
+**closed at level n** when every callee is admitted at a level below n or is a
+leaf the differential has already proven.
+
+The census (`target/logs/callgraph-proven.log`; each function is counted once,
+under the first gate it fails, so the rows sum to 299,257):
+
+| outcome | functions |
+|---|---|
+| leaf (the graph's class; M1's classifier counts 5,708) | 5,706 |
+| **closed, level 1** | **1,036** |
+| **closed, level 2** | **330** |
+| closed, levels 3-8 | 142 (102 + 28 + 5 + 4 + 1 + 2) |
+| refused: a direct target that is not a `.pdata` entry | 143,836 |
+| refused: calls out to a function that is not admitted | 83,505 |
+| refused: calls out (indirect) | 49,648 |
+| refused: TLS | 10,295 |
+| refused: interrupt or exception | 4,602 |
+| refused: too small to hold the patch | 147 |
+| refused: a branch target inside the patch | 10 |
+| **all 1,508 closed functions** | **347,790 bytes** |
+
+The largest refusal is not calling out but **143,836 functions that branch to
+an address that is not a function start**: a jump into the middle of another
+function, a thunk without unwind data, a jump table. Those cannot be replaced
+a function at a time, and they are why M2's ceiling is about 2 % of the image,
+not 30 %. "Calls out to a function that is not admitted" is transitive: the
+callee was refused for its own reason (TLS, an indirect branch, a jump into the
+middle) and 83,505 callers inherit it.
+
+The graph closes more if it is allowed to assume leaves. With all 5,706 leaves
+taken as proven it closes 2,545 functions (level 1 1,814, level 2 530,
+678,644 bytes). M2 does not assume that: it takes the **2,755 leaves the M1
+differential actually proved** (`target/logs/proven-leaves.txt`, the `ok` rows
+of M1's run) and closes **1,508 functions, 347,790 bytes**, of which 1,366 are
+level 1 or 2. That is the pool M2 can test.
+
+### Direct calls, and the bridge for the rest
+
+The emitter takes the set of functions in the DLL. A direct call to a function
+in the set is a C call, `recomp_fn_<rva>(c)`. A tail jump to one goes through
+the DLL's table (`recomp_call`), which finds it and calls it, so it still lands
+in recompiled code and costs a lookup rather than a round trip through native
+code. A target outside the set becomes `recomp_call(c, rva)` too: a table
+lookup and, on a miss, the native bridge.
+
+### The bridge ABI
+
+The recompiled caller has already pushed its return address, so the guest's rsp
+(call it S) points at it, S+8 is the caller's shadow space and S+40 is its
+fifth argument. `recomp_native_enter` builds a host frame that reproduces
+exactly that:
+
+```
+[host frame - 8]   the return address this `call` pushes
+[host frame]       a copy of guest S+8    (shadow space)
+[host frame + 32]  a copy of guest S+40   (fifth and later arguments)
+```
+
+so the callee is entered with the caller's argument registers, its shadow
+space, its stack arguments, and `rsp % 16 == 8` at entry, which is what a
+`call` gives a native callee. The copied window is 1 KiB; writes to it are
+copied back, so a by-reference stack argument leaves the caller what a native
+call would. The callee's `ret` comes back to the bridge (not to the guest's
+return address), and the bridge performs the guest `ret` itself: `c->rsp =
+S + 8`, `c->rip = [S]`.
+
+Live across the call: all sixteen GPRs, all sixteen YMM registers, the seven
+arithmetic flags and MXCSR. The guest's rbx, rbp, rdi, rsi, r12-r15 and
+ymm6-15 are passed as they are and written back, so a callee that preserves
+them leaves the guest's values intact and one that clobbers a volatile
+register clobbers it, exactly as native execution would. Because the routine
+is entered from C, the **host's** non-volatile state (rbx, rbp, rsi, rdi,
+r12-r15, ymm6-15, MXCSR, RFLAGS) is saved above the copy and restored before
+it returns. MXCSR and the flags are captured with `stmxcsr`/`pushfq` and
+restored with `ldmxcsr`/`popfq` with nothing between the capture and the store
+that writes a flag; the self-test caught both places where that was not true
+(`sub $8,%rsp` before the capture and `add $8,%rax` after it both set flags).
+
+Not modelled, and named rather than hidden: the callee's own frame lives in
+the host copy, so a stack address it takes has a different numeric value than
+it would have had natively, and the bridge has no unwind data, so an exception
+thrown through it cannot be unwound. A caller whose native-callee arm exposes
+either is not admitted. One more limit is the loader's rather than the
+bridge's: in the game the native callee runs on the 16 KiB per-slot stack the
+loader gives a recompiled call, while the harness runs it on the host stack,
+so a bridged callee that needed a large frame could pass the harness and
+overflow in the game. All three tail-jump targets in the shipped DLL are
+leaves, so the risk is small, but that budget is not measured.
+
+`tools/diff/bridge_selftest.c` (with `bridge_callee.S`) calls through the
+bridge with a synthetic recompiled caller and checks the argument and result
+registers, all YMMs, the flags in and out, MXCSR, the shadow-space bytes, a
+fifth argument on the stack, the entry alignment, and that the host's ymm6-15
+survive. It runs in `tools/diff/bridge_selftest.sh`, and it is what found the
+two flag bugs before any game run could.
+
+### The differential harness, with three arms
+
+`tools/diff` runs each function in its own process: the native function on a
+probe thread (a fault kills only that input), the recompiled C in the DLL, and
+a third arm with `recomp_native_callees=1`, which forces **every** call in the
+caller native. The comparison is M1's: sixteen GPRs, sixteen YMMs, the
+arithmetic flags `0xcd5`, MXCSR, every changed byte of the writable sections,
+a 64 KiB scratch area and the caller's half of a 1 MiB stack window. The stack
+window starts at `entry_rsp + 8`: the bytes below are the callee's frame, and a
+recompiled call and a native call lay their frames out differently by
+construction, so comparing them would fail every caller for a reason that is
+not a defect. Eight trials per function.
+
+The pool is **1,938 functions**: 1,366 closed level 1/2 and 572 leaf callees,
+all emitted in one DLL, so each caller is tested both with recompiled callees
+and with native ones:
+
+| outcome | level 1 | level 2 | leaves | total |
+|---|---|---|---|---|
+| passed | 786 | 229 | 572 | 1,587 |
+| failed | 29 | 28 | 0 | 57 |
+| skipped (the title's own code faults on the generated inputs) | 219 | 73 | 0 | 292 |
+| timed out | 2 | 0 | 0 | 2 |
+
+The 57 failures: 34 MXCSR and 7 YMM in the recompiled arm, 14 arithmetic-flag
+and one stack-memory byte in the bridge arm, one image byte in the recompiled
+arm. Each failure excludes the function; no assertion was relaxed. The 34
+MXCSR failures are the lifter's (the recompiled code changes MXCSR's status
+flags where the native code does not), listed for a later pass rather than
+fixed here.
+
+The final DLL was verified once more, on its own: **1,337 passed, 0 failed,
+0 skipped, 0 timed out**, with the bridge arm turned off (`DIFF_BRIDGE=0`).
+For this DLL that is not a weaker test: its calls are direct C calls or table
+lookups that find their function, so an arm that forces every callee native
+would test an execution the game never runs, and on this pool it produces the
+flag mismatch the bridge's stack-copy limit is known to cause. The three tail
+jumps whose target the DLL does not contain are the exception: those go back
+through the bridge, and they are the path the wider pool's bridge arm tested
+with every callee native.
+
+### What is admitted, and why 927
+
+A caller is admitted only if its three arms passed, and the admitted set is
+then **closed again**: a caller whose callee is not in it is dropped, because
+otherwise the DLL would have to bridge that call (which the differential has
+just shown can differ) or call a function it does not contain. The closure is
+`tools/diff/admit.py` (its header has the invocation), and it reproduces the set
+below from the three result files. The funnel:
+
+| stage | level 1 | level 2 | leaves | total |
+|---|---|---|---|---|
+| passed the differential | 786 | 229 | 572 | 1,587 |
+| failed again in a higher-ranked rebuild | 2 | 11 | 0 | 13 |
+| dropped: a callee was not admitted | 52 | 23 | 23 | 98 |
+| not called by any admitted caller | | | 139 | 139 |
+| **admitted** | **732** | **195** | **410** | **1,337** |
+
+Nine of the 13 re-failures were in the bridge arm, on the arithmetic flags: a
+function whose flags come from an `add rsp` at the end of its early-return
+path sees a different stack address in the host copy frame, so its flags
+differ from the native run's. The other four were in the recompiled arm, and
+show the same limit from the other side: the excluded callee returns a stack
+address, which lives in a different frame when the call is bridged, so a GPR
+differs. Both are the documented limit of the bridge's stack copy, not a
+defect in the callee, and the harness cannot tell the two apart, so those
+functions and their callers stay out.
+
+The DLL is **1,337 functions, 239,130 bytes, 0 lift failures**. 1,335 of its
+function bodies are byte-identical to the body the differential passed; the
+other two (`+0x21b415d`, `+0x21b4a29`) differ only at a fall-through whose
+target is not in this DLL's table, so that jump now goes back through the
+bridge, which is exactly the path their bridge arm tested. 581 closed
+functions are refused: 304 of level 1 and 135 of level 2 (the funnel above),
+plus all 142 from level 3 up, which M2 does not admit.
+
+### Ranking by what the boat calls
+
+`recomp dll --rank` orders the admitted functions by a `VICTORY_RECOMP_COUNTS`
+file from an earlier run (the loader rewrites the file every five seconds, so
+a run that ends itself still leaves its counts). The only such file before
+this milestone was M1's, and it has twenty rows: the nineteen installed leaves
+plus one more. One function of the M2 pool appears in it (`+0x596110`, 111,668
+calls). So the rank could order one function and no more; the rest of the pool
+had no measured count, and the order within it came from the call graph, not
+from the boat. The M2 run's own counts are what the next admission can rank by,
+with one caveat: the counter sits on the trampoline, so it counts calls into a
+replaced function from *native* code. A direct call from one recompiled
+function to another does not pass a trampoline and is not counted, which is
+why a function can be called often in game and still read zero there.
+
+### The loader patch
+
+The loader change (`recomp: a call the DLL does not contain goes back through
+the bridge`) is in the public **0164** (`recomp: a replaced function's stores
+land in the runtime's own view`), which carries it; re-adding it after 0164 is
+a no-op (`git am -3` reports "Patch already applied"). It carries ABI 2, the
+resolver (`recomp_dll_set_native_resolve`) the DLL needs before any table
+entry may be installed, the image range the loader already had
+(`IMAGE_BASE`/`IMAGE_SIZE`), and the native-call counter
+(`recomp_dll_native_calls`) the counts file reports. The resolver answers
+only for a `.pdata` function's entry: a DLL that names an address inside a
+function gets `null` and the DLL's trap, instead of executing whatever bytes
+are there. `cargo check -p victory-loader` is clean. The series
+0001-0164 is what main carries: 0001-0163 was checked at the previous push
+(140 patches, plain `git am --keep-cr`, exit 0) and 0164 by its author, and
+this chat's change composing with 0164 was checked on its own worktree
+(`git am -3` auto-merged, then `cargo check -p victory-loader` clean).
+
+AB-RESULT
+
+The recording ran (`bench.py ab --runs 4 --warm 1200 --window 400 --minutes 50`;
+`logs/bench-recomp-m2b.log`): the off arm measured 7.71 and 4.75 fps (80 % and
+98 % card busy, 1,818 and 3,895 draws/frame, 400 frames in 51.9 s and 84.2 s;
+mean 6.23, spread 2.96, 33.6 % cv), and that spread is the off arm's own, so
+this recording could not resolve a percent-level difference even if both arms
+had completed. The two recomp-arm launches did not complete their windows:
+both ended with the title's own code faulting (`0xc0000005`) 44 s after launch,
+before the window, at `victory-image-b99f876b74d4a77f.dll+0x540abf5`
+(read 0x842108000b0, then 0xffffffffffffffff) in one launch and at
+`+0x2215893` (read 0xd2edbed) in the other, with
+`recomp native: 1337 of 1337 recompiled functions active (0 refused)` in
+both. Neither crash site is inside an admitted body — both are the title's
+own worker-thread code — so this booking proves neither a win nor a loss.
+
+**M2's in-game gate is not met and this milestone's A/B is not measured.**
+The booking before it (18:22) was void before its first measured window
+(`logs/bench-recomp-m2.log`), so no in-game comparison exists yet.
+
+
+### Where this stands (2026-12-02, measured)
+
+IN-GAME-RESULT
+
+The in-game run is the recording above: the DLL loads (`1337 of 1337`, 0
+refused) and the off arm runs, but the recomp arm faults in the title's own
+code before its window. The failure is reproducible (2 of 2 recomp launches,
+about 44 s after launch, at two different native sites), and it is the next
+work item, not a result: bisect the admitted set with `VICTORY_RECOMP_FUNCS`,
+one booking per subset, using the two halves in `logs/m2-leaves.rvas` (410)
+and `logs/m2-closed.rvas` (927) first, and check the loader's nine
+replaced-function sites (`engine::small-cull`, `resolution::output`,
+`resolution::own-scale`, six `descriptor-sites::store-N`; all nine are outside
+the admitted set, per `logs/sites.py`) and the bridge under load. Only when
+the recomp arm completes a 1,200 + 400-frame window without a crash does
+this milestone's A/B get run and reported. Until then, milestone 2 is not
+done, whatever the offline evidence says.
+
 ## Milestone 3: the writers behind "preparing" (2026-12-02)
 
 `preparing` is the frame line's word for what the submitting thread does
