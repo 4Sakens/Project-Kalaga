@@ -450,7 +450,7 @@ shipping DLL is 51 of 51 now (above). The milestone's
   gated on the indirect call table (`recomp closure --imports d3d`). The
   renderer's cost is not in those ten wrappers but in the writers whose memory
   those calls consume, which is what M3's counters are for.
-- Not started: M2's implementation, M3-M6.
+- Not started: M2's in-game gate, M4-M6.
 
 ## Milestone 2: functions that call (2026-12-02)
 
@@ -742,12 +742,22 @@ save copy. Every figure says which window it is.
 
 `scripts/recompsites.py <file> --frames 400 --chain` ranks the window's
 faulting instructions by the own-open time of the function they belong to,
-and prints each function's D3D12.X call sites. The gate column is the
-recompiler's own census (`recomp leaves`: 5,708 leaves of the title's 299,257
-functions) joined to the window by RVA: `leaf`, or the first reason it refuses
-the function.
+prints the module split, and prints each function's D3D12.X call sites. The
+bytes and gate columns come from the recompiler's own census (`recomp leaves`:
+5,708 leaves of the title's 299,257 functions) joined to the same file by RVA
+by `scripts/recompsitestable.py` (committed; it takes the private recompiler's
+census JSON and function-bounds file as arguments, and no title code is in
+either). The gate is `leaf`, or the first reason the census refuses the function.
 
-The window's totals: 28,195 faults, 852.7 ms own open, 70.5 faults and 2.13 ms a frame over 400 frames.
+The window's totals: 28,195 write-watch faults and 852.7 ms of own open over
+400 frames — 70.5 faults and 2.13 ms a frame. They are not all the title's:
+18,879 faults (47.2 a frame, 533.6 ms, **1.33 ms a frame**) are the title's
+functions, 2,493 (44.7 ms) are title instructions outside any `.pdata`
+function, and 6,823 (274.4 ms) are other modules — `VCRUNTIME140.dll` 3,129
+(150.9 ms), an unnamed region 2,600 (107.8 ms), `victory.exe` 758 (10.8 ms)
+and `ucrtbase.dll` 336 (5.0 ms). The table below is the title's top 29 rows,
+18,369 faults and 525.0 ms of the 533.6; the rest of the title's rows fall
+below its last one.
 
 | function | bytes | faults | faults/frame | ms | ms/frame | blocks | gate |
 |---|---|---|---|---|---|---|---|
@@ -781,13 +791,19 @@ The window's totals: 28,195 faults, 852.7 ms own open, 70.5 faults and 2.13 ms a
 | `+0x3d3c00` | 64 | 49 | 0.1 | 0.7 | 0.00 | 49 | calls out |
 | `+0x125ba0` | 2915 | 60 | 0.1 | 0.7 | 0.00 | 60 | segment-relative memory (TLS) |
 
-None of the top thirty is a leaf: twenty-one call out — a recompiled function's
-`recomp_call` looks its callee up in the DLL's table and traps on one that is
-not there, and M1's runtime has no call bridge yet — four take TLS
-(segment-relative memory), three take an indirect branch, and one branches
-outside its own bounds. The D3D12.X table is empty for this window: these
-functions issue no draw or dispatch, and sampling 1 in 16 found no call site
-inside them.
+None of the table's twenty-nine functions is a leaf: twenty-one call out — a
+recompiled function's `recomp_call` looks its callee up in the DLL's table and
+traps on one that is not there, and M1's runtime has no call bridge yet — four
+take TLS (segment-relative memory), three take an indirect branch, and one
+branches outside its own bounds. The largest title site the table cannot hold
+is `+0x4e9d821` (1,362 faults, 28.4 ms, 0.07 ms a frame): it lies outside every
+`.pdata` function, so the census has no bounds to classify and the gate column
+cannot say whether it is one; `+0x4f14845` (464 faults, 8.0 ms) is the other
+large one. None of the table's functions appears in the sampled D3D12.X table —
+no draw, dispatch or `Map` sample has its return address inside them. The
+window's sampled calls belong elsewhere: `Map` 2,407 from
+`+0x5121690`, `Map` 25 from `+0xba3770`, `CreatePlacedResource` 22 from
+`+0x193de10` and 17 from `+0x6dc20`.
 
 ### The top five, in detail
 
@@ -820,29 +836,49 @@ pools the card has a copy of.
 
 ### The prototype: a store that lands where the runtime owns the bytes
 
-The window's top thirty hold no leaf, and the census's leaves that the window
-contains are one: `+0x552cfd0` (326 bytes), 3 faults in 400 frames. It zeroes a
-4-byte field at `+0x30` of two objects and writes a 4-byte counter at a fixed
-offset of the image; it faults because those two objects sit in pool blocks the
-card has a copy of. Three faults of the window's 28,195 is what the leaf gate
-reaches here, and the prototype is measured for what it is.
+The table's twenty-nine functions hold no leaf, and of the 103 title rows the
+census can join, the leaves the window contains are one: `+0x552cfd0` (326
+bytes), 3 faults in 400 frames, 64.5 µs of own open. It is a record sweep:
+`r8w` is a count, and for each of that many objects at a 0x34-byte stride it
+zeroes a 4-byte field at `+0x30`; for an object whose byte at `+0xd` has bit 0
+set it hashes the 32-bit id at `+0x14`, probes a table at `[rcx+0xb510]` for
+the id and zeroes `+0x30` of the entry it finds; before the loop it copies the
+4-byte global at image `+0xab5d014` into a field at `[rcx+0x131758]`. It faults
+where those objects sit in pool blocks the card has a copy of. Three faults of
+the window's 28,195 is what the leaf gate reaches here, and the prototype is
+measured for what it is.
 
 The DLL is M1's shape — the bytes at an RVA verified against the known build,
 a 5-byte jump, a trampoline to the bridge — with one difference: its
 `st8`..`st256` helpers ask a table the runtime installs when it loads the DLL.
-`map(address, len)` answers the runtime's own address of the block's pages
-(`inplace::beside_page`: a view of the same physical section pages, no guard),
-and the store is made there; `wrote(address)` then marks the block exactly as
-the store-beside path does (`BESIDE` set, `PUBLISHED` cleared) so the next
-asking takes it as written. No copy stands between the two addresses: the
-title reads what the writer wrote at its own address, and the frame's copy
-takes the same bytes. That is why the target is that view and not an upload
-buffer of its own — the title reads these bytes back, and a second copy would
-be the runtime's to keep in step.
+`map(address, len)` looks the block up under the runtime's reading lock and
+answers the runtime's own address of its pages (`inplace::beside_page`: a view
+of the same physical section pages, no guard), and the store is made there;
+`wrote(address)` looks again and sets the same two bits the store-beside path
+sets (`BESIDE` set, `PUBLISHED` cleared) so the next asking takes it as
+written. It does not add the store to the block's put share: the store did not
+go through the runtime's put. Every store asks, stack pushes included — in b1
+178,569 stores found no guard (about 582 a call) against 8,415 that did (about
+27 a call), so the hook's asking cost is the loop's title stores, not just the
+watched ones. No copy stands between the two addresses: the view is of the
+same physical pages, so the title's own address shows the writer's bytes, and
+the frame's copy takes them too.
+That is why the target is that view and not an upload buffer of its own — the
+title reads these bytes back, and a second copy would be the runtime's to keep
+in step.
+
+The reading lock covers each look, not the store between them: the address
+`map` answers is a view of a section the runtime keeps for the process, so it
+stays writable after the call returns, but a mapping change in the gap is not
+prevented, and `wrote` then marks the block only if it still has a view. On
+both writer launches the marks equal the stores, which rules out a tell that
+found no view; a remap that landed a new view at the same address between the
+two would still be marked, and nothing here rules that out. A function of this
+shape that spans a remap would need the store and the mark to carry the view.
 
 Where no guard covers the store's block, `map` answers null and the store goes
 where the title has it, as before. The DLL is derived data and is not in the
-repository: the private tree litters the function and links it.
+repository: the private tree lifts the function and links it.
 
 ### The switch, and what the load line says
 
@@ -868,6 +904,12 @@ recompiled writers (VICTORY_RECOMP_WRITERS=1): N stores through a recompiled
 writer (M bytes), X not guarded; Y blocks told as written
 ```
 
+`N` is the stores whose block had a guard (they went to the runtime's view),
+`X` the ones it did not (stored where the title has it); every store of the
+function asks, its stack pushes included, so `N + X` is what the hook cost.
+`Y` is the marks `wrote` made: a store whose block had no view by the tell is
+counted in `N` but not `Y`, and the line names it when it happens.
+
 Before any game run, the ignored integration test maps the real image and
 installs this DLL in-process: it ends `1 of 1 recompiled functions active
 (0 refused)` after checking the entry's bytes, its `jmp` and its trampoline,
@@ -876,35 +918,50 @@ and prints `takes a writer table, off`.
 ### The A/B, one booking
 
 Four launches in one booking, a-b-b-a, each 1,200 warm + 400 measured frames,
-the save copy restored before every launch, only the switch differing:
+the save copy restored before every launch; the writer arms load the DLL with
+the switch on, the off arms load no DLL:
 
-| arm | fps | preparing ms | draws/frame | faults | faults/frame | stores through the writer | blocks told |
+| arm | fps | preparing ms | draws/frame | faults (all modules) | faults/frame | stores through the writer (whole run) | blocks told |
 |---|---|---|---|---|---|---|---|
 | a1 (off) | 8.67 | 19.2 | 2,387 | 31,546 | 78.86 | — | — |
 | b1 (writer) | 14.09 | 10.5 | 1,263 | 15,872 | 39.68 | 8,415 (33,660 bytes) | 8,415 |
 | b2 (writer) | 14.52 | 14.3 | 1,425 | 25,379 | 63.45 | 3,800 (15,200 bytes) | 3,800 |
 | a2 (off) | 10.38 | 22.5 | 2,415 | 32,865 | 82.16 | — | — |
 
+The store counters are cumulative from each launch's start — boot and 1,200
+warm-up frames included — so they are not the window's: in b1 the counter
+moves 8,365 → 8,415 (about 50) from the window's first tick to its last, in
+b2 3,104 (the last tick before the window) → 3,800 (the last inside): 611
+from the first tick inside and 696 at most. That is the same Phase 1 trap in
+the prototype's own evidence, and the whole-run figures stay labelled as
+such.
+
 Read naively the writer arm is half again as fast and opens half the faults. It
 is not a gain: the two arms measured **different scenes** — both writer
 launches settled near 1,300 draws a frame where both off launches and the
 attribution launch settled near 2,400, and all five launches reached the world
-at the same 5,087-5,208 draws. Two things could make that difference: the
-switch changes what the title does (the lifted function's bookkeeping, or the
-block's state after a mapped store), or the switch's frame time puts the
-window in a different phase of the scene's streaming. Four launches cannot
-tell them apart, and on either reading this is not a gain to take: the switch
-stays off, and the difference is a reason to question the hook's bookkeeping
-before another run.
+at the same 5,087-5,208 draws. The contrast is also not the switch alone: the
+writer arms load the DLL and the off arms do not, so the lifted function's own
+code is in the difference too. Three things could make it: the lifted
+function's code, the hook's bookkeeping or the block's state after a mapped
+store, or the window's place in the scene's streaming. Four launches cannot
+tell them apart, and on any reading this is not a gain to take: the switch
+stays off, and the difference is a reason to question the hook or the lifted
+function before another run.
 
 What the booking does prove is the mechanism. b1's counters end at 8,415
 stores through the recompiled writer (33,660 bytes) with 8,415 blocks told as
 written, b2's at 3,800 (15,200 bytes); `map` answers an address only when a
-guard covers the store's range, so every one of those stores would have
-faulted. Neither writer launch's attribution file holds one fault at the
-function's instructions, while the off arm's window holds 31,546 and 32,865
-faults elsewhere. The prototype stopped its block's faults; the frame does not
-show it, and the scene disagrees.
+guard covers the store's range, so every one of those stores was in a guarded
+block when it looked — the condition under which the title's own store faults
+or finds the block already open. The like-for-like window evidence is the function itself: the off
+arms' windows hold 11 and 14 faults at its store instruction (`+0x552d005`,
+238.1 and 265.3 µs); neither writer arm holds one. Those are the only faults
+in the booking that both off launches met at the function, and the writer
+launches met none. The rest of the window's faults differ with the scene (31,546
+and 32,865 in the off arms against 15,872 and 25,379 in the writer arms). The
+prototype stopped its block's faults; the frame does not show it, and the
+scene disagrees.
 
 **The verdict: not proven, not taken.** The switch is off by default and no
 preset sets it.
@@ -913,26 +970,33 @@ preset sets it.
 
 - **In the game.** Both writer launches loaded the DLL and used it:
   `recomp native: 1 of 1 recompiled functions active (0 refused): 0x552cfd0`,
-  `takes a writer table, on`, and 8,415 and 3,800 stores through it, every one
-  on a guarded block and every one told back to its block.
+  `takes a writer table, on`, and 8,415 and 3,800 stores through it in the
+  whole runs (about 50 and 696 in the measured windows), every one on a
+  guarded block and every one told back to its block.
 - **The A/B.** Four launches, a-b-b-a, one booking: the writer arm reads
   14.09/14.52 fps and 10.5/14.3 ms preparing against the off arm's 8.67/10.38
   and 19.2/22.5 — and the off arm's windows hold 2,387/2,415 draws against
-  the writer's 1,263/1,425. The arms measured different scenes, so no fps or
-  preparing claim survives; **not proven, and the difference is a red flag**
-  for the hook's bookkeeping rather than a win.
-- **What the watch costs here.** 28,195 faults in the 400-frame attribution
-  window, 70.5 a frame, 852.7 ms of own open — **2.13 ms of a 17.0 ms
-  preparing** (12.5 %), at 2,519 draws on the retail preset. The frame line's
-  38-155 ms belongs to the quality preset's bigger frames; on this scene the
-  watch is not what the frame spends its preparing on.
-- **Why the prototype could not move it.** The window's top thirty are all
-  outside the leaf gate: 21 call out, 4 take TLS, 3 take an indirect branch,
-  1 branches outside its bounds. The one leaf the window contains
-  (`+0x552cfd0`) faulted 3 times in 400 frames. A frame-visible replacement
-  needs the call bridge M2 is for — the runtime's `recomp_call` traps on a
-  callee the DLL does not hold — and the biggest writers (`+0x188430`,
-  `+0x2474a90`) take an indirect branch as well.
+  the writer's 1,263/1,425. The arms measured different scenes and differ by
+  the DLL as well as the switch, so no fps or preparing claim survives; **not
+  proven, and the difference is a red flag** for the hook or the lifted
+  function rather than a win.
+- **What the watch costs here.** The title's functions make 18,879 faults in
+  the 400-frame attribution window, 47.2 a frame, 533.6 ms of own open —
+  **1.33 ms of a 17.0 ms preparing** (7.8 %), at 2,519 draws on the retail
+  preset. With the title instructions outside any function (2,493 faults,
+  44.7 ms) and the other modules' faults (6,823, 274.4 ms) the file's whole
+  852.7 ms is 2.13 ms of the 17.0 (12.5 %). The frame line's 43-155 ms belongs
+  to the quality preset's bigger frames; on this scene the watch is not what
+  the frame spends its preparing on.
+- **Why the prototype could not move it.** The table's twenty-nine functions
+  are all outside the leaf gate: 21 call out, 4 take TLS, 3 take an indirect
+  branch, 1 branches outside its bounds. The one leaf the census can join to
+  the window (`+0x552cfd0`) faulted 3 times in 400 frames, and the largest
+  site it cannot join (`+0x4e9d821`, 28.4 ms) has no `.pdata` bounds to
+  classify. A frame-visible replacement
+  needed the call bridge M2 set out to build — M3's build had none, so
+  `recomp_call` trapped on a callee the DLL did not hold — and the biggest
+  writers (`+0x188430`, `+0x2474a90`) take an indirect branch as well.
 - **What M3 leaves for M2/M4.** The allocator's record writer `+0x188430` is
   the largest single own-open in the window (0.51 ms a frame), and the record
   builders `+0x4e9d290`/`+0x4e9b480` follow; all three are direct-call

@@ -2673,9 +2673,10 @@ series' remaining excess in per-pixel work). What is left is the title's own wor
 conditional: on a cache with no legacy line a fresh install still makes the program and
 still pays for it — the pass the play build silently skipped, not slow code; and the tip with 0163 runs **8.7** against the play's **8.4** (stage 12).
 
-**The series' numbering moved while this was written:** `patches/rdna` holds **140
-patches through 0163** (0153-0160 landed from other chats; 0161 is the frame generation
-chat's timeline patch, 0162 the recomp patch `docs/recomp.md` describes, and 0163 is this
-section's fix), so the next free number is **0164**. `D:/rdna-regress-tip` holds 0001-0152 (129
+**The series' numbering moved while this was written:** `patches/rdna` holds **142
+patches through 0165** (0153-0160 landed from other chats; 0161 is the frame generation
+chat's timeline patch, 0162 the recomp patch `docs/recomp.md` describes, 0163 is this
+section's fix, 0164 the recomp layer's writer patch, and 0165 the in-game verifier), so
+the next free number is **0166**. `D:/rdna-regress-tip` holds 0001-0152 (129
 patches, applies clean, never built); `D:/VIctory-RDNA-samebuild2` is through 0151 (128)
 and is what stages 2, 3 and 5 measured.

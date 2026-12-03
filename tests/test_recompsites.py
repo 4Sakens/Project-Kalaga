@@ -77,9 +77,29 @@ class Reader(unittest.TestCase):
         code, out = self.read(SITES, "--frames", "120")
         self.assertEqual(code, 0)
         self.assertIn("victory-image-cb71456919aada87.dll+0x1c96b", out)
-        self.assertIn("the title's write-watch faults: 113,277", out)
+        self.assertIn("the window's write-watch faults: 113,277", out)
         # 1,501.75 ms of it outside every title image over 120 frames.
         self.assertIn("12.51", out)
+
+    def test_the_totals_say_which_faults_are_the_title_functions(self):
+        code, out = self.read(SITES)
+        self.assertEqual(code, 0)
+        # 13,037 in the title's one function; 100,240 in the other module.
+        self.assertIn("of it: the title's functions 13,037 (1,047.3 ms)", out)
+        self.assertIn("title instructions outside a function 0 (0.0 ms)", out)
+        self.assertIn("other modules 100,240", out)
+
+    def test_a_title_instruction_outside_a_function_is_not_named_as_one(self):
+        text = SITES + "f 0 0 0x4e9d821 5 5000 5 . 0x4e9d821\n"
+        functions, _, _, _ = recompsites.parse(_write(text))
+        key = next(k for k in functions if k[0] == "." and not k[2])
+        self.assertEqual(recompsites.label(key), "-+0x4e9d821 (outside a function)")
+        self.assertIsNone(recompsites.describe(key)["start"])
+        self.assertFalse(recompsites.describe(key)["bounded"])
+        code, out = self.read(text)
+        self.assertEqual(code, 0)
+        self.assertIn("-+0x4e9d821 (outside a function)", out)
+        self.assertIn("title instructions outside a function 5 (0.0 ms)", out)
 
     def test_the_chain_names_the_calls_a_function_makes(self):
         functions, _, calls, _ = recompsites.parse(_write(SITES))
@@ -106,6 +126,7 @@ class Reader(unittest.TestCase):
         self.assertTrue(all("chain" in row for row in data["functions"]))
         by_label = {row["label"]: row for row in data["functions"]}
         self.assertEqual(by_label["-+0x188430"]["chain"], [{"api": "Map", "samples": 64}])
+        self.assertTrue(by_label["-+0x188430"]["bounded"])
 
     def test_an_empty_file_is_an_error_not_an_empty_table(self):
         code, out = self.read("# nothing yet\n")

@@ -1,4 +1,4 @@
-From 4e244a88b572250a3eb852db24087a7d5b72cab6 Mon Sep 17 00:00:00 2001
+From e900eda528300c3533f0d9b50f494f7a9f53ab54 Mon Sep 17 00:00:00 2001
 From: Project Kalaga <kalaga@localhost>
 Date: Wed, 2 Dec 2026 17:08:31 -0500
 Subject: [PATCH] Recomp: a replaced function's stores land in the runtime's
@@ -29,11 +29,11 @@ Co-Authored-By: Codebuff <noreply@codebuff.com>
  apps/victory/src/run.rs                    |   4 +
  crates/victory-gpu/src/copystat.rs         |   4 +
  crates/victory-gpu/src/lib.rs              |   4 +
- crates/victory-gpu/src/recomp_writer.rs    | 138 +++++++++++++++++++++
- crates/victory-gpu/src/watch.rs            |  43 +++++++
+ crates/victory-gpu/src/recomp_writer.rs    | 158 +++++++++++++++++++++
+ crates/victory-gpu/src/watch.rs            |  53 +++++++
  crates/victory-hle/src/lib.rs              |   5 +
- crates/victory-loader/src/recomp/native.rs |  28 +++++
- 7 files changed, 226 insertions(+)
+ crates/victory-loader/src/recomp/native.rs |  28 ++++
+ 7 files changed, 256 insertions(+)
  create mode 100644 crates/victory-gpu/src/recomp_writer.rs
 
 diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
@@ -90,10 +90,10 @@ index f764fe76..47a3d3cb 100644
      title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
 diff --git a/crates/victory-gpu/src/recomp_writer.rs b/crates/victory-gpu/src/recomp_writer.rs
 new file mode 100644
-index 00000000..461a40a3
+index 00000000..edf11a3c
 --- /dev/null
 +++ b/crates/victory-gpu/src/recomp_writer.rs
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,158 @@
 +//! Recompiled writers: a replaced title function's stores land where the
 +//! runtime wants them (`VICTORY_RECOMP_WRITERS=1`, off by default;
 +//! `docs/recomp.md`, milestone 3).
@@ -145,12 +145,14 @@ index 00000000..461a40a3
 +    wrote,
 +};
 +
-+/// Stores asked about, their bytes, the ones no guard covered, and the ones
-+/// told as written.
++/// Stores a guarded block took, their bytes, the ones no guard covered, the
++/// ones told as written, and the ones whose block had no view by the time the
++/// tell came (a mapping change between `map` and `wrote`).
 +static ASKED: AtomicU64 = AtomicU64::new(0);
 +static BYTES: AtomicU64 = AtomicU64::new(0);
 +static PLAIN: AtomicU64 = AtomicU64::new(0);
 +static TOLD: AtomicU64 = AtomicU64::new(0);
++static MISSED: AtomicU64 = AtomicU64::new(0);
 +
 +/// Whether recompiled writers are on: `VICTORY_RECOMP_WRITERS=1` (off
 +/// otherwise, including `0`). Read once: every store of a replaced function
@@ -195,21 +197,32 @@ index 00000000..461a40a3
 +    if !on() {
 +        return;
 +    }
-+    crate::watch::writer_wrote(address as usize);
-+    TOLD.fetch_add(1, Relaxed);
++    if crate::watch::writer_wrote(address as usize) {
++        TOLD.fetch_add(1, Relaxed);
++    } else {
++        MISSED.fetch_add(1, Relaxed);
++    }
 +}
 +
-+/// One line for the log: what the writers did since the start.
++/// One line for the log: what the writers did since the start. `ASKED` is the
++/// stores a guarded block took and `PLAIN` the ones it did not (every store of
++/// the lifted function asks, its stack pushes too); a store that was mapped
++/// but whose block had no view by the tell is in neither count, so the line
++/// names it when it happens.
 +pub(crate) fn report() -> String {
 +    if !on() {
 +        return "off (VICTORY_RECOMP_WRITERS=1 turns them on)".to_owned();
 +    }
 +    format!(
-+        "{} stores through a recompiled writer ({} bytes), {} not guarded; {} blocks told as written",
++        "{} stores through a recompiled writer ({} bytes), {} not guarded; {} blocks told as written{}",
 +        ASKED.load(Relaxed),
 +        BYTES.load(Relaxed),
 +        PLAIN.load(Relaxed),
-+        TOLD.load(Relaxed)
++        TOLD.load(Relaxed),
++        match MISSED.load(Relaxed) {
++            0 => String::new(),
++            missed => format!(" (and {missed} tell(s) found no view of the block)"),
++        }
 +    )
 +}
 +
@@ -231,12 +244,19 @@ index 00000000..461a40a3
 +        // the store goes to the address the title gave, and nothing is marked.
 +        assert!(crate::watch::writer_beside(0x7000_0000_0000, 4).is_none());
 +    }
++
++    #[test]
++    fn nothing_guarded_is_not_told_as_written() {
++        // The tell says so, so the report counts a mark only when there was a
++        // block to mark.
++        assert!(!crate::watch::writer_wrote(0x7000_0000_0000));
++    }
 +}
 diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
-index cc99f499..0789de89 100644
+index cc99f499..ec31d625 100644
 --- a/crates/victory-gpu/src/watch.rs
 +++ b/crates/victory-gpu/src/watch.rs
-@@ -2166,6 +2166,49 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) ->
+@@ -2166,6 +2166,59 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) ->
      Beside::Done
  }
  
@@ -246,6 +266,12 @@ index cc99f499..0789de89 100644
 +/// the range, or the block has no other view: then the writer stores it where
 +/// the title has it, as before. The caller stores, then calls
 +/// [`writer_wrote`].
++///
++/// The reading lock is held for the look only: the store is the caller's, made
++/// after this returns, at a view of a section the runtime keeps for the
++/// process, so the address stays writable. A mapping change between the look
++/// and the store is not prevented; [`writer_wrote`] looks again and marks
++/// nothing if the block has lost its view.
 +pub(crate) fn writer_beside(at: usize, len: usize) -> Option<usize> {
 +    let block = at / BLOCK;
 +    let len = len.max(1);
@@ -265,15 +291,18 @@ index cc99f499..0789de89 100644
 +}
 +
 +/// A recompiled writer stored at `at`: its block's bytes are in at every view
-+/// of its page, so the next asking takes it as written, exactly as
-+/// [`put_beside`] leaves a block it has written.
-+pub(crate) fn writer_wrote(at: usize) {
++/// of its page, so the next asking takes it as written — the same two bits
++/// [`put_beside`] leaves, but not the block's put share, because the store did
++/// not go through the runtime's put. `false` when the block has no view now (a
++/// mapping change between the writer's `map` and its store): then nothing is
++/// marked, and the caller does not count it as told.
++pub(crate) fn writer_wrote(at: usize) -> bool {
 +    let block = at / BLOCK;
 +    let Some(_reading) = title_memory_reading_now() else {
-+        return;
++        return false;
 +    };
 +    let Some((_, shown)) = crate::inplace::beside_page(block * BLOCK) else {
-+        return;
++        return false;
 +    };
 +    for view in shown.iter().filter(|&&view| view != 0) {
 +        BESIDE.set(view / BLOCK);
@@ -281,6 +310,7 @@ index cc99f499..0789de89 100644
 +    for view in shown.iter().filter(|&&view| view != 0) {
 +        PUBLISHED.clear(view / BLOCK);
 +    }
++    true
 +}
 +
  /// A faulting store of the title's leaves `block` as it is: whether it may be

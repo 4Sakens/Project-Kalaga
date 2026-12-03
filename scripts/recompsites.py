@@ -16,12 +16,16 @@ What the file holds, one line each:
 
 The write-watch handler sees the faulting instruction's address; the loader
 installed the title image's function bounds from its exception directory
-(`.pdata`), so every fault is already grouped by function.  A fault from
-another module (the title's own DLLs, the runtime itself) has no function in
-the title's `.pdata`: it is grouped by its module and offset, never merged into
-one bucket.  `--frames` turns the own-open nanoseconds into milliseconds a
-frame (the benchmark window's frame count), which is the figure that compares
-with the frame line's "preparing".
+(`.pdata`), so every fault is already grouped by function.  A title
+instruction outside every function (`.pdata` does not cover it) is grouped by
+its own RVA and named as outside a function, never merged into a function
+starting there.  A fault from another module (the title's own DLLs, the
+runtime itself) has no function in the title's `.pdata`: it is grouped by its
+module and offset, never merged into one bucket.  The totals say which of the
+three the faults are: the title's functions, title instructions outside a
+function, and other modules.  `--frames` turns the own-open nanoseconds into
+milliseconds a frame (the benchmark window's frame count), which is the figure
+that compares with the frame line's "preparing".
 """
 
 from __future__ import annotations
@@ -70,14 +74,17 @@ def parse(path: Path):
 
 
 def label(key: tuple) -> str:
-    module, a, _b = key
-    return f"{'-' if module == '.' else module}+{a:#x}" if a else f"{module}+?{_b:#x}"
+    module, a, b = key
+    if module == "." and a:
+        return f"-+{a:#x}" + (" (outside a function)" if not b else "")
+    return f"{module}+{a:#x}" if a else f"{module}+?{b:#x}"
 
 
 def describe(key: tuple) -> dict:
     module, a, b = key
-    return {"module": module, "start": a if module == "." and a else None,
-            "end": b if module == "." and a else None,
+    bounded = module == "." and b != 0
+    return {"module": module, "start": a if bounded else None,
+            "end": b if bounded else None, "bounded": bounded,
             "label": label(key)}
 
 
@@ -142,12 +149,20 @@ def main(argv: list[str] | None = None) -> int:
     total_ns = sum(row["ns"] for row in functions.values())
     total_faults = sum(row["faults"] for row in functions.values())
     total_opened = sum(row["opened"] for row in functions.values())
+    bounded = [(k, r) for k, r in functions.items() if k[0] == "." and k[2]]
+    outside = [(k, r) for k, r in functions.items() if k[0] == "." and not k[2]]
+    modules = [(k, r) for k, r in functions.items() if k[0] != "."]
     print(f"attribution file {args.file}")
     for line in header.splitlines():
         print(f"  {line.lstrip('# ').rstrip()}")
-    print(f"\nthe title's write-watch faults: {total_faults:,} in {len(sites):,} instructions, "
+    print(f"\nthe window's write-watch faults: {total_faults:,} in {len(sites):,} instructions, "
           f"{total_opened:,} blocks opened, {total_ns / 1e6:,.1f} ms opening (this thread's own work)"
           + (f" ({per_frame(total_ns):.2f} ms a frame over {args.frames:g} frames)" if per_frame else ""))
+    print(f"  of it: the title's functions {sum(r['faults'] for _, r in bounded):,} "
+          f"({sum(r['ns'] for _, r in bounded) / 1e6:,.1f} ms); title instructions outside a function "
+          f"{sum(r['faults'] for _, r in outside):,} ({sum(r['ns'] for _, r in outside) / 1e6:,.1f} ms); "
+          f"other modules {sum(r['faults'] for _, r in modules):,} "
+          f"({sum(r['ns'] for _, r in modules) / 1e6:,.1f} ms)")
     print("\nby function (its own open time; the blocks its faults opened; its instructions):")
     print(f"  {'function':>26} {'faults':>9} {'opened':>9} {'ms':>9} {'sites':>5}"
           + (f" {'ms/frame':>9}" if per_frame else ""))
