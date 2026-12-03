@@ -266,11 +266,16 @@ branches out, 349 for interrupts, 187 too small, 18 with no return and 5 whose
 branch target is inside the patch.
 
 Of the 32 smallest vector leaves first tested (36-92 bytes; `--top 32` orders
-by size, and a leaf must be 32-4096 bytes), 19 passed and 13 were excluded: 8
-faulted in the title's own code on the generated inputs (`+0x562e560`,
-`+0x3a6f2b0`, `+0x4268830`, `+0x9b4370`, `+0x9bba70`), 2 were the harness's
-stack window and pointer alignment, 5 were lifter defects and 1 was the
-compare flag model (`+0xbe5660`). Re-run on the
+by size, and a leaf must be 32-4096 bytes), 19 passed and 13 were excluded: 5
+were lifter defects and 8 were rows where the native function faulted on the
+generated inputs. Two of those eight faulted only because of the harness (the
+entry sat 768 KiB up its 1 MiB stack window, and the argument pointers were
+only 16-byte aligned), which the first report had counted among the seven
+functions it called lifter defects. With the harness and the five lifter
+defects fixed, the same 32 leaves are **27 pass and 5 skips**; the 5 skips are
+access violations in the title's own code (`+0x562e560`, `+0x3a6f2b0`,
+`+0x4268830`, `+0x9b4370`, `+0x9bba70`). The compare-flag row `+0xbe5660` is
+not one of the 32: at 105 bytes it is rank 62 of the 64. Re-run on the
 **top 64** with 8 random trials each (2026-12-02), the same population gives
 **51 pass and 13 skips**: the 13
 skips are access violations in the title's own code on the generated inputs
@@ -328,7 +333,7 @@ Failure kinds: YMM 464, MXCSR 187, GPR 34, crash 29, flags 22, memory 9.
 **The fixes, on the first 1,500 entries.** 717 pass, 193 fail, 528 skip, 62
 timeout - 78.8 % strict, 94.1 % value-correct - with 24 fail->ok, 10
 fail->timeout and no regressions. The 32 smallest vector leaves go from 19/5/8
-to 20/4/8 as above.
+to 20/4/8 with those four fixes, and to 27/0/5 with the full set (above).
 
 **The fixed full population** (four fixes in the DLL). 2,755 pass, 679 fail,
 2,191 skip, 83 timeout - **80.2 % strict, 93.7 % value-correct** (463
@@ -422,18 +427,19 @@ speed claim**.
 - **And it could not have shown one.** 547,531 calls in a launch that ran
   1,200 warm + 400 measured frames (and its boot) is about 340 calls a frame;
   each replaced entry is a handful of instructions, so even at a deliberately
-  high 1 µs a call that is 0.34 ms of a 204 ms frame, 0.17 %. M1 replaces
-  nineteen of the title's smallest vector leaves and keeps its own promise —
-  it proves the path, not a gain. A measurable number needs more admitted
-  functions, which is M2's job.
+  high 1 µs a call that is 0.34 ms of a 204 ms frame, 0.17 %. The 19-leaf run
+  behind those call counts replaces nineteen of the title's smallest vector
+  leaves and keeps its own promise — it proves the path, not a gain. A
+  measurable number needs more admitted functions, which is M2's job.
 - **Why there was no tape.** The recorded tape is frame-indexed from its own
   launch: replayed on a different save it sends the camera elsewhere, and the
   first attempt measured 474 draws/frame and was void. `bench.py --input` is
   optional now (`docs/performance.md`, "When there is no tape").
 - **Equivalence** is the differential harness: eight random trials per
   function, comparing all registers, all YMM state, the arithmetic flags,
-  MXCSR and every changed byte of memory — 19 of 19 then; the top 64 with the
-shipping DLL is 51 of 51 now (above). The milestone's
+  MXCSR and every changed byte of memory — 19 of 19 then; the 64-leaf
+  measurement is 51 pass and 13 native-input skips, and the 51-leaf shipping
+  DLL is 51 of 51 now (above). The milestone's
   "equivalence mode on the same inputs for K frames" *in the game* is
   substituted by that; it is a substitution and is named as one.
 - **Where M2 starts, measured offline.** The leaf gate is what bounds M1 —
