@@ -37,7 +37,7 @@ RESIDENCY = re.compile(
     r"budget (?P<budget>\d+) MB, in use (?P<used>\d+) MB \((?P<side>over|under) by (?P<over>\d+) MB"
 )
 CLASS = re.compile(
-    r"^(?P<name>[a-z][a-z ]*?) (?P<mb>\d+) MB \((?P<owner>.+?), (?P<touch>[\d.]+) a frame, "
+    r"^(?P<name>[A-Za-z][A-Za-z ]*?) (?P<mb>\d+) MB \((?P<owner>.+?), (?P<touch>[\d.]+) a frame, "
     r"(?P<bytes>[\d.]+) MB a frame, in (?P<share>\d+) % of them\)"
     r"(?: \((?P<empty>\d+) MB of them in no texel\))?$"
 )

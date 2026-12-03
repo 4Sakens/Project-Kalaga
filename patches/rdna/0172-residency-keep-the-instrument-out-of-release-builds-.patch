@@ -1,0 +1,246 @@
+From b0d49cb384e276de0b6ff11fc172d5f47876cfa5 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Thu, 3 Dec 2026 08:04:18 -0500
+Subject: [PATCH] residency: keep the instrument out of release builds, and its
+ share over the run
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The touch and event hooks checked a OnceLock instead of the const
+`metered()`, so every call site remained a call in a release build, and the
+three sites that format a message built the string first. They now return on
+`metered()` (a const false in release), and those call sites check it before
+formatting. The instrument costs nothing when it is off.
+
+The frames line's "share of those frames' time" divided the hitches by the
+last 8,192 frames while the hitches were the whole run's; past 8,192 frames
+the share could pass 100 %. A run-wide total is kept and used instead.
+
+A touch between two presents now counts for the frame being built (the next
+one presented), and the inventory labels the descriptors row as the PC's
+memory it is, not the card's.
+
+No measured behaviour changes: the 0171 A/B's runs are shorter than the kept
+window, and the counters and labels only affect the lines.
+
+🤖 Generated with Codebuff
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+ crates/victory-gpu/src/copystat.rs      |  2 +-
+ crates/victory-gpu/src/host.rs          | 20 +++++++------
+ crates/victory-gpu/src/pipeline/make.rs |  2 +-
+ crates/victory-gpu/src/reslog.rs        | 38 ++++++++++++++++++-------
+ crates/victory-gpu/src/vram.rs          | 20 +++++++------
+ 5 files changed, 51 insertions(+), 31 deletions(-)
+
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+index 10b9d843..8ede3d5f 100644
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -852,7 +852,7 @@ fn log_inventory() {
+         one(crate::reslog::Class::Buffers, copies_on_card, "ours"),
+         one(crate::reslog::Class::Snapshots, snapshots, "ours, in the PC's memory"),
+         one(crate::reslog::Class::Pool, staging, "ours, staging"),
+-        one(crate::reslog::Class::Descriptors, views, "ours"),
++        one(crate::reslog::Class::Descriptors, views, "ours, in the PC's memory"),
+         one(crate::reslog::Class::Windows, windows_on_card, "ours"),
+         one(crate::reslog::Class::Bvh, bvh, "the title's"),
+         mb(rest),
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index a4f00b72..a0fc3dcb 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -11016,15 +11016,17 @@ impl Host {
+                         p.composer = None;
+                     }
+                     (p.width, p.height, p.format) = (width, height, format);
+-                    crate::reslog::event_text(
+-                        crate::reslog::Class::Swapchain,
+-                        u64::from(width) * u64::from(height) * 4 * 3,
+-                        format!("buffers made again for {width}x{height}"),
+-                    );
+-                    crate::reslog::touch(
+-                        crate::reslog::Class::Swapchain,
+-                        u64::from(width) * u64::from(height) * 4 * 3,
+-                    );
++                    if crate::reslog::metered() {
++                        crate::reslog::event_text(
++                            crate::reslog::Class::Swapchain,
++                            u64::from(width) * u64::from(height) * 4 * 3,
++                            format!("buffers made again for {width}x{height}"),
++                        );
++                        crate::reslog::touch(
++                            crate::reslog::Class::Swapchain,
++                            u64::from(width) * u64::from(height) * 4 * 3,
++                        );
++                    }
+                     tracing::info!(
+                         width,
+                         height,
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index fffdea4d..534d6a5f 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -109,7 +109,7 @@ impl Pending {
+                 // A host pipeline is the driver's compiler's work, and one of
+                 // them can hold a frame for a second or more: a residency
+                 // event, so a hitch can say a pipeline was made in it.
+-                if took >= std::time::Duration::from_millis(50) {
++                if crate::reslog::metered() && took >= std::time::Duration::from_millis(50) {
+                     crate::reslog::touch(crate::reslog::Class::Pipelines, 0);
+                     crate::reslog::event_text(
+                         crate::reslog::Class::Pipelines,
+diff --git a/crates/victory-gpu/src/reslog.rs b/crates/victory-gpu/src/reslog.rs
+index 60304692..1acf7c1e 100644
+--- a/crates/victory-gpu/src/reslog.rs
++++ b/crates/victory-gpu/src/reslog.rs
+@@ -23,9 +23,9 @@
+ //!   guesswork (`scripts/resinventory.py` reads the lines).
+ //!
+ //! On in diagnostics builds; `VICTORY_RESIDENCY_LOG=0` turns the event ring
+-//! off and `VICTORY_HITCH_MS=0` the frame record, and in release builds both
+-//! are off (the first check in each entry point returns). A hook costs one
+-//! branch when it is off.
++//! off and `VICTORY_HITCH_MS=0` the frame record. In release builds the hooks
++//! compile out ([`metered`] is a const false), so a release build pays nothing
++//! for them.
+ 
+ use std::collections::VecDeque;
+ use std::sync::Mutex;
+@@ -181,6 +181,9 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
+ /// Also says the class was touched in this frame, so a class the frame
+ /// reaches every frame can be told from one it reaches once a minute.
+ pub(crate) fn touch(class: Class, bytes: u64) {
++    if !metered() {
++        return;
++    }
+     if !on() {
+         return;
+     }
+@@ -189,7 +192,9 @@ pub(crate) fn touch(class: Class, bytes: u64) {
+     if bytes > 0 {
+         TOUCH_BYTES[i].fetch_add(bytes, Ordering::Relaxed);
+     }
+-    let frame = FRAME.load(Ordering::Relaxed);
++    // The frame being built: FRAME counts the frames presented, and a touch
++    // between two presents belongs to the next one.
++    let frame = FRAME.load(Ordering::Relaxed) + 1;
+     if TOUCH_FRAME[i].swap(frame, Ordering::Relaxed) != frame {
+         TOUCHED_FRAMES[i].fetch_add(1, Ordering::Relaxed);
+     }
+@@ -199,13 +204,16 @@ pub(crate) fn touch(class: Class, bytes: u64) {
+ /// (0 if none), and why. Kept in a ring of [`KEPT_EVENTS`] for the hitch
+ /// lines; [`touch`] is called beside it by the callers that have a size.
+ pub(crate) fn event(class: Class, bytes: u64, what: &'static str) {
+-    if on() {
++    if metered() && on() {
+         event_text(class, bytes, what.to_owned());
+     }
+ }
+ 
+ /// [`event`] with a text made for it (the budget's move, a resize).
+ pub(crate) fn event_text(class: Class, bytes: u64, what: String) {
++    if !metered() {
++        return;
++    }
+     if !on() {
+         return;
+     }
+@@ -232,6 +240,9 @@ struct FrameLog {
+     frames: u64,
+     hitches: u64,
+     hitch_ms: u64,
++    /// Every world frame's interval, for the hitches' share of the run (the
++    /// percentiles keep only the last [`KEPT_FRAMES`], the hitches are all).
++    total_ms: u64,
+     longest: u64,
+     /// Hitches with at least one residency event in the frame, and the
+     /// events in all hitches by class.
+@@ -244,6 +255,7 @@ static FRAMES: Mutex<FrameLog> = Mutex::new(FrameLog {
+     frames: 0,
+     hitches: 0,
+     hitch_ms: 0,
++    total_ms: 0,
+     longest: 0,
+     hitches_with_event: 0,
+     events_by_class: [0; CLASSES],
+@@ -286,6 +298,7 @@ pub(crate) fn presented() {
+         log.times.pop_front();
+     }
+     log.times.push_back(ms);
++    log.total_ms += ms;
+     log.longest = log.longest.max(ms);
+     if !over {
+         return;
+@@ -339,6 +352,8 @@ pub(crate) struct Summary {
+     /// Frames over the threshold, and the milliseconds in them.
+     pub hitches: u64,
+     pub hitch_ms: u64,
++    /// Every world frame's interval, for the hitches' share of the run.
++    pub total_ms: u64,
+     /// Hitches with a residency event in the frame, and the events in all
+     /// hitches, by class.
+     pub hitches_with_event: u64,
+@@ -371,6 +386,7 @@ pub(crate) fn summary() -> Option<Summary> {
+         longest: log.longest,
+         hitches: log.hitches,
+         hitch_ms: log.hitch_ms,
++        total_ms: log.total_ms,
+         hitches_with_event: log.hitches_with_event,
+         events_by_class: log.events_by_class,
+     })
+@@ -413,13 +429,13 @@ pub(crate) fn line() {
+         .filter(|class| summary.events_by_class[class.index()] > 0)
+         .map(|class| format!("{} {}", class.name(), summary.events_by_class[class.index()]))
+         .collect();
+-    // Of all the frames kept, the share of the time spent in hitches: the
+-    // frames' milliseconds that were hitches over all of them.
+-    let kept_ms: u64 = {
+-        let log = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+-        log.times.iter().sum()
++    // Of all the world's frames, the share of the time spent in hitches: the
++    // hitches are the run's, and their milliseconds over every world frame's.
++    let share = if summary.total_ms > 0 {
++        summary.hitch_ms as f64 * 100.0 / summary.total_ms as f64
++    } else {
++        0.0
+     };
+-    let share = if kept_ms > 0 { summary.hitch_ms as f64 * 100.0 / kept_ms as f64 } else { 0.0 };
+     tracing::info!(
+         "frames: {} in the world, the last {} at p50 {:.1} ms, p99 {:.1} ms, p99.9 {:.1} ms, the longest {:.1} ms; {} over {} ms ({:.1} s in them, {:.1} % of those frames' time); {} of the hitches had a residency event in the frame{}",
+         summary.frames,
+diff --git a/crates/victory-gpu/src/vram.rs b/crates/victory-gpu/src/vram.rs
+index 3fa08054..d4acdbd1 100644
+--- a/crates/victory-gpu/src/vram.rs
++++ b/crates/victory-gpu/src/vram.rs
+@@ -210,15 +210,17 @@ fn apply(budget: u64) {
+     }
+     // A move of the budget is a residency event of its own: past it the
+     // system pages, and every number this module sizes moves with it.
+-    crate::reslog::touch(crate::reslog::Class::Budget, 0);
+-    crate::reslog::event_text(
+-        crate::reslog::Class::Budget,
+-        0,
+-        match last {
+-            0 => format!("the card's budget first read at {} MB", budget >> 20),
+-            _ => format!("the card's budget {} -> {} MB", last >> 20, budget >> 20),
+-        },
+-    );
++    if crate::reslog::metered() {
++        crate::reslog::touch(crate::reslog::Class::Budget, 0);
++        crate::reslog::event_text(
++            crate::reslog::Class::Budget,
++            0,
++            match last {
++                0 => format!("the card's budget first read at {} MB", budget >> 20),
++                _ => format!("the card's budget {} -> {} MB", last >> 20, budget >> 20),
++            },
++        );
++    }
+     let policy = Policy::of(tier, budget);
+     TEXTURE_ROOM_PERCENT.store(policy.texture_room_percent, Relaxed);
+     TARGETS_ROOM.store(policy.targets_room, Relaxed);
+-- 
+2.56.0.windows.2
+

@@ -2874,7 +2874,7 @@ indirect execution, which the measured build did not.
   ones and the rest are diluted by the window. A warm-up (`world + N` frames)
   would sharpen the intermittent rows and is not in this switch yet.
 
-## The boat's residency, by class, and the frames that waited (rdna 0171, 2026-12-03)
+## The boat's residency, by class, and the frames that waited (rdna 0171/0172, 2026-12-03)
 
 At Chapter I's boat the retail preset's measured launches ran **505-719 MB over**
 the RX 7600's budget, and the world's p99 was **365-751 ms**. The sections above
@@ -2890,8 +2890,8 @@ is over its budget**.
 
 `crates/victory-gpu/src/reslog.rs` keeps the three things the log did not have,
 diagnostics-only (`VICTORY_RESIDENCY_LOG=0` turns the ring and the touches off,
-`VICTORY_HITCH_MS=0` the frame record; a release build compiles the measurement
-out at its first branch):
+`VICTORY_HITCH_MS=0` the frame record; in a release build the hooks compile out,
+because `metered()` is a const false):
 
 - **Touches**, once per class, written where the runtime gives card memory or
   takes it back: `host::resident` (a resource or heap mapped in, sized by
@@ -2908,8 +2908,9 @@ out at its first branch):
   since the frame before it, in order and with their sizes.
 - **The inventory**, printed with the memory line every 5 s: each class's MB,
   whether it is ours or the title's, the touches a frame, the MB a frame and the
-  share of presented frames that reached it; the block memory with no texel in
-  it; the total against the budget; and how many cold copies the run has cut.
+  share of presented frames (menus included) that reached it; the block memory
+  with no texel in it; the total against the budget; and how many cold copies
+  the run has cut.
 
 `scripts/resinventory.py` reads those lines — the inventory as a table, the
 hitches with their events, and the classes the events fall in — and
@@ -2937,16 +2938,19 @@ binary logged the same memory without those counters.
 | card buffers | 702 | ours | 0.00 | 0 % |
 | snapshots | 7 | ours (PC memory) | 0.68 | 27 % |
 | texture blocks, staging | 308 | ours (PC memory) | 0.03 (the class's) | 2 % |
-| descriptors | 134 | ours | 0.00 | 0 % |
+| descriptors | 134 | ours (PC memory) | 0.00 | 0 % |
 | windows | 80 | ours | 0.00 | 0 % |
+| BVH arenas | 80 | the title's (final build's line) | 0.00 | 0 % |
 | swap chain, pipelines, placed | 1151 | the title's | - | - |
 | **total** | **6922** | of a 6346 MB budget | | **over by 576 MB** |
 
-The card total is DXGI's local use; the rows in the PC's memory (the host
-copies of the title's textures, the staging blocks and the snapshots) are
-outside it, and the descriptors are inside the 1151 MB row. The classes that
-are the card's add up: 2268 + 2640 + 702 + 80 (windows) + 80 (BVH arenas,
-not listed above) + 1151 = 6921 of the 6922 MB.
+The card total is DXGI's local use. The rows in the PC's memory (the host
+copies of the title's textures, the staging blocks, the snapshots and the
+descriptors, which are the view table's own memory) are outside it; the card's
+descriptor heaps are inside the 1151 MB row. The classes that are the card's
+add up: 2268 + 2640 + 702 + 80 (windows) + 80 (BVH arenas) + 1151 = 6921 of
+the 6922 MB. The inventory's "a frame" is every presented frame (the menus
+included); the hitch table's frames are the world's, over 1,500 draws.
 
 Three numbers stand out:
 
@@ -2965,15 +2969,15 @@ Three numbers stand out:
 
 ### What is ours and what is the title's
 
-Of the card's 6922 MB, **1151 MB is the title's own** (swap chain, pipelines
-and memory the title placed itself) and **80 MB is the BVH arenas**; everything
-else is memory the runtime holds for the title: 2268 MB of render-target copies,
-2640 MB of texture blocks, 702 MB of card buffers and 80 MB of windows, with the
-134 MB of descriptors inside the title's share by the line's own arithmetic.
+Of the card's 6922 MB, **1151 MB is the title's own** (swap chain, pipelines,
+the card's descriptor heaps and memory the title placed itself) and **80 MB is
+the BVH arenas**; everything else is memory the runtime holds for the title:
+2268 MB of render-target copies, 2640 MB of texture blocks, 702 MB of card
+buffers and 80 MB of windows.
 
 The host side is ours alone and is not in that total: 1274 MB of host copies of
-the title's pixels, 308 MB of staging blocks and 7 MB of snapshots, in the PC's
-memory. Correlating with `docs/performance.md`'s earlier sections: these are
+the title's pixels, 308 MB of staging blocks, 134 MB of descriptor views and
+7 MB of snapshots, 1723 MB in the PC's memory. Correlating with `docs/performance.md`'s earlier sections: these are
 the same copies 0137's target census counted (it saw 3,028 MB on its build; this
 one holds 2,268 MB), and the block memory is the pool 0135 measured. Neither
 class is a leak the frame grows: the touches say they are made while the boat
@@ -3048,7 +3052,8 @@ Means: retail **12.26 fps**, p99 464 ms, p99.9 1,232 ms, 142.2 hitches;
 fix **11.92 fps**, p99 591 ms, p99.9 1,393 ms, 178.8 hitches. The fix is
 **-0.34 fps (-2.8 %), p99 +127 ms, p99.9 +162 ms, +36.5 hitches, +66 MB over**.
 
-The pairs, in the order they were run:
+The pairs, by run number (the launch order was base1, fix1, fix2, base2,
+base3, fix3, fix4, base4):
 
 | pair | fps | p99 | hitches | MB over |
 |---|---|---|---|---|
@@ -3065,8 +3070,11 @@ mean block memory rises from 2640 to 2736 MB and the block memory with no texel
 in it from 1366 to 1470 MB. The cut levels come out of blocks that the pool
 still holds whole, so the freed texels become empty block memory, not free
 memory; the overrun is +66 MB on average, and three of the four pairs are
-worse. The extra texture events in 18 fix hitches are the cuts landing in the
-frame.
+worse. Of the 18 fix hitches with a texture event, 15 carry a cold cut and 3 a host
+copy made. Enabled, the switch holds a returning texture at its small level
+while the card is still over budget — at this boat, always — so it can trade
+visible texture detail for room; no picture check was made with it on, and it
+stays off.
 
 **Not taken: `VICTORY_COLD_MIPS` stays off (0) and no preset changes.** The
 instrument ships; the lever it tested does not, because a pool that returns
@@ -3086,6 +3094,11 @@ move.
   512-event frame is 13-16 s of the 51-99 s in hitches. The next instrument
   should split `new memory` by resource kind and size, and the next fix should
   batch or defer creation across frames, not shrink residency.
+- **The instrument's own windows:** 0172 makes the touch counters and the
+  frame record compile out of release builds and puts the hitches' share over
+  every world frame of the run; before it the share was over the last 8,192
+  frames while the hitches were the whole run's. These runs are shorter than
+  that, so the figures here are the same either way.
 - **The numbers to watch** (all in the 5 s line now): the blocks with no texel
   (1366 MB), the card's use against its budget (+576 MB), the frames over 200 ms
   (142 a 400 s run) and the share of the world's time in them (18-32 %).

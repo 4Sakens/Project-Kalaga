@@ -75,6 +75,10 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(got["classes"][0]["touch"], 1.40)
         self.assertEqual(got["classes"][0]["mb_a_frame"], 8.5)
         self.assertEqual(got["classes"][0]["share"], 60)
+        # A class with capitals is still a class: the BVH arenas.
+        self.assertIn("BVH arenas", names)
+        bvh = next(entry for entry in got["classes"] if entry["name"] == "BVH arenas")
+        self.assertEqual((bvh["mb"], bvh["owner"], bvh["touch"]), (0, "the title's", 0.0))
         # The block line's empty part is kept apart from its size.
         blocks = next(entry for entry in got["classes"] if entry["name"] == "texture blocks")
         self.assertEqual(blocks["empty_mb"], 892)
