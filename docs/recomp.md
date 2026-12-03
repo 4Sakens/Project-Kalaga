@@ -670,7 +670,9 @@ only for a `.pdata` function's entry: a DLL that names an address inside a
 function gets `null` and the DLL's trap, instead of executing whatever bytes
 are there. `cargo check -p victory-loader` is clean. The series
 0001-0164 applies plain on the pinned base `c0d38c34` (141 patches, plain
-`git am --keep-cr`, exit 0, rechecked 2026-12-02 in a scratch worktree), and
+`git am --keep-cr`, exit 0, rechecked 2026-12-02 in a scratch worktree;
+another chat's in-game differential verifier landed as 0165 after this
+chat's push), and
 this chat's change composing with 0164 was checked on top of that
 (`git am -3` auto-merged, then `cargo check -p victory-loader` clean).
 
@@ -690,18 +692,16 @@ before the window, at `victory-image-b99f876b74d4a77f.dll+0x540abf5`
 both. Neither crash site is inside an admitted body — both are the title's
 own worker-thread code — so this booking proves neither a win nor a loss.
 
-**M2's in-game gate is not met and this milestone's A/B is not measured.**
 The booking before it (18:22) was void before its first measured window
 (`logs/bench-recomp-m2.log`), so no in-game comparison exists yet.
 
-
 ### The in-game gate (2026-12-02)
 
-The gate is the booking above: the DLL loads (`1337 of 1337`, 0 refused) and
-the off arm runs, but the recomp arm faults in the title's own worker code
-before its window, reproducibly (2 of 2 recomp launches, two different native
-sites; neither is inside an admitted body). It is the next work item, not a
-result: bisect the admitted set with `VICTORY_RECOMP_FUNCS`,
+**M2's in-game gate is not met and this milestone's A/B is not measured.**
+The gate is the booking above: the DLL loads and the off arm runs, but the
+recomp arm faults in the title's own worker code before its window,
+reproducibly, at native sites outside the admitted set. It is the next work
+item, not a result: bisect the admitted set with `VICTORY_RECOMP_FUNCS`,
 one booking per subset, using the two halves in `logs/m2-leaves.rvas` (410)
 and `logs/m2-closed.rvas` (927) first, and check the loader's nine
 replaced-function sites (`engine::small-cull`, `resolution::output`,
