@@ -698,10 +698,8 @@ The booking before it (18:22) was void before its first measured window
 ### The in-game gate (2026-12-02)
 
 **M2's in-game gate is not met and this milestone's A/B is not measured.**
-The gate is the booking above: the DLL loads and the off arm runs, but the
-recomp arm faults in the title's own worker code before its window,
-reproducibly, at native sites outside the admitted set. It is the next work
-item, not a result: bisect the admitted set with `VICTORY_RECOMP_FUNCS`,
+The gate is the booking above. It is the next work item, not a result:
+bisect the admitted set with `VICTORY_RECOMP_FUNCS`,
 one booking per subset, using the two halves in `logs/m2-leaves.rvas` (410)
 and `logs/m2-closed.rvas` (927) first, and check the loader's nine
 replaced-function sites (`engine::small-cull`, `resolution::output`,
