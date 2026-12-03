@@ -1,0 +1,64 @@
+From 650cd6a9aa6e74c14464df71f2a349f44a82b249 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Wed, 2 Dec 2026 21:05:00 -0500
+Subject: [PATCH] Recomp: grow the trampoline page to hold the full admitted set
+
+The classifier now admits 13,516 functions (was 5,654), but the bridge's
+trampoline page is one 64 KiB allocation: 3,840 slots of 16 bytes and the
+bridge pointer in the last 4 KiB.  Past that the install loop had no bound at
+all, so the 3,841st entry wrote beyond the page.
+
+The page is 256 KiB now: 16,128 slots and the bridge pointer still in the last
+4 KiB, with the bound the old page never needed, and the search step and the
+allocation are the page size rather than a hard-coded 64 KiB, so VirtualAlloc
+refuses a range that is only partly free instead of the search landing on a
+half-used page.
+
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+diff --git a/crates/victory-loader/src/recomp/native.rs b/crates/victory-loader/src/recomp/native.rs
+--- a/crates/victory-loader/src/recomp/native.rs
++++ b/crates/victory-loader/src/recomp/native.rs
+@@ -802,7 +802,12 @@ mod win {
+ 
+     /// A page of trampolines within `jmp rel32` of the image, or `None`.
++    ///
++    /// 256 KiB holds 16,128 trampolines, enough for the whole admitted set,
++    /// with the bridge pointer in the last 4 KiB (`PAGE_SIZE - 0x1000`).
++    const PAGE_SIZE: usize = 0x40000;
++
+     fn near_page(base: usize) -> Option<usize> {
+-        let step = 0x1_0000usize;
++        let step = PAGE_SIZE;
+         // Search outward from the image in both directions, 64 KiB at a time,
+         // stopping at the 2 GiB reach of a rel32 from either edge.
+         for i in 1..=(0x7000_0000 / step) {
+@@ -822,7 +827,7 @@ mod win {
+                 let at = unsafe {
+                     VirtualAlloc(
+                         candidate as *const _,
+-                        0x1_0000,
++                        PAGE_SIZE,
+                         MEM_COMMIT | MEM_RESERVE,
+                         PAGE_EXECUTE_READWRITE,
+                     )
+@@ -922,4 +927,8 @@ mod win {
+                 refused += 1;
+                 continue;
+             }
++            if entries.len() >= (PAGE_SIZE - 0x1000) / 16 {
++                refused += 1;
++                continue;
++            }
+             let trampoline = page + entries.len() * 16;
+@@ -934,7 +943,7 @@ mod win {
+             // The bridge lives in victory.exe, which ASLR puts far outside the
+             // 2 GiB a rel32 reaches, so the jump goes through a pointer in this
+             // page instead — and it touches no guest register on the way.
+-            let bridge_slot = page + 0xF000;
++            let bridge_slot = page + PAGE_SIZE - 0x1000;
+             let disp = bridge_slot as i64 - (trampoline + 11) as i64;
+             // SAFETY: our own executable page, one 16-byte slot per entry and
+             // an 8-byte pointer at the page's top.
+-- 
+2.43.0

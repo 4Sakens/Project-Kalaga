@@ -1052,3 +1052,285 @@ pre-rebase verifier commit (4,071 pairs, 0 mismatches) read the same. The run
 above is the shipped 0166, after the writer 0164 and the verifier 0165 were
 applied under it. All three were 600 s launches from boot to the boat.
 
+## Milestone 2b: the big DLL, every refusal reason, TLS and jump tables (2026-12-03)
+
+M1's classifier stopped at a function's first refusal, which made its report
+look like ten independent gates. It was not: 6,324 functions were counted "for
+TLS", 2,209 "for indirect branches", 2,136 "for branches out of the function"
+and 349 "for interrupts", but most of those were also calling out — a refusal
+that none of the four numbers could show, because the first reason a function
+happened to hit won. The classifier now collects *every* reason
+(`leaves::reject_reasons`, `refuses`, `Verdict::{Admitted,Refused}`), and
+`recomp leaves` prints both the census and the overlap between the gates
+(`Census`, `Overlap`, `print_overlap`); `recomp leaves --why <rva>` prints one
+function's whole verdict, its recovered tables and its disassembly.
+
+### The census: all 299,257 `.pdata` functions
+
+The counts below are the gates as they stood **before** any of them was opened —
+the same numbers the tool's `overlap:` block prints — so that each gate's own
+weight is visible. `recomp leaves` prints a `reason:` block too, and that one is
+the *current* rules (with branches out and indirect branches admitted through
+the lookup): 57,659 branch-out, 37,165 indirect call, 12,600 TLS, 6,950
+indirect branch. The differences are exactly the sets the newly opened gates
+admitted (branches out 59,492 → 57,659, indirect branches 7,701 → 6,950, TLS
+12,615 → 12,600, indirect calls 44,541 → 37,165 — some functions have two of
+them, which is why the four differences do not add up to 7,862); the overlap
+table is the one to quote for "what this gate costs".
+
+| gate | functions failing it | failing only it | admitted if opened alone |
+| --- | ---: | ---: | ---: |
+| calls out | 285,059 | 180,969 | — |
+| branches outside the function | 59,492 | 377 | 6,031 |
+| indirect call | 44,541 | 5,354 | 11,008 |
+| segment-relative memory (TLS) | 12,615 | 5 | 5,659 |
+| indirect branch | 7,701 | 99 | 5,753 |
+| interrupt or exception | 6,750 | 41 | — |
+| no return | 1,183 | 3 | — |
+| `.pdata` unwind handler (SEH) | 1,111 | 54 | — |
+| too small to hold the patch | 187 | 0 | — |
+| a branch target inside the patch | 17 | 5 | — |
+
+The third column is the point of the exercise: only 5 functions are refused
+*solely* by TLS, 99 solely by an indirect branch, 377 solely by a branch out,
+5 solely by an indirect call and 54 solely by an unwind handler. The fourth
+column is what a single gate buys on top of the old rules (the old 5,654 plus
+that gate alone).
+
+By number of reasons, the 293,603 refused functions are: 181,072 with one,
+88,015 with two, 15,133 with three, 1,427 with four, 92 with five and 2 with
+six. The most common pairs are calls-out + branch-out (55,320), calls-out +
+indirect call (27,329) and indirect call + branch-out (6,769) — exactly the
+overlaps the first-reason report hid.
+
+**Opening every gate admits 13,516 of 299,257 (4.5 %), up from 5,654** (the
+5,708 M1 leaves less the 54 that have a `.pdata` unwind handler; M1's own
+census line prints 5,654 under the current rules). 5,835 of the new functions
+need one gate; **2,027 need two or more**, which is why a per-gate count could
+never be added up. Of the 13,516, 15 use a segment register, 751 take an
+indirect branch, 1,833 branch out of themselves and 97 carry a recovered jump
+table.
+
+### TLS: `gs:[0x58]`, the TEB, and the title's own block
+
+The emitted code turns a segment-relative memory operand into
+`recomp_gs_base() + disp`; `recomp_gs_base()` (`runtime/recomp_runtime.c`)
+returns the current thread's TEB through `gs:0x30`. Nothing else is modelled:
+the title's MSVC TLS pattern is `mov rax, gs:[0x58]` (the TEB's
+`ThreadLocalStoragePointer`) followed by its own index and offset arithmetic,
+and the recompiled code executes that arithmetic against the same TEB the
+native code would have used. So a recompiled function and the title's own
+function read the same per-thread block, and two threads read two different
+blocks — the loader's threads already work this way, and the DLL does not need
+a TLS copy of its own.
+
+That is the model; the harness proves it. `tools/diff`'s `tls` mode reads the
+image's PE TLS directory (index, template, zero fill), installs a block in the
+calling thread's TEB slot and runs the native function and the recompiled C on
+identical state, comparing the block's bytes along with every register and the
+rest of memory; it then repeats the whole comparison on a second thread with
+its own block and checks the first thread's block did not change. Of the 15
+TLS functions the census admits, **7 pass 8 trials on both threads**
+(`0x137310`, `0x221af30`, `0x221aff0`, `0x221b050`, `0x4fc3a00`, `0x555b060`,
+`0x55aa250`), 7 are outside the harness's input domain (the title's own
+function faults on random registers, the same "skipped" class as M1's 2,191),
+and 1 (`0xf56460`) is a genuine recompiler mismatch — YMM0 differs on trial 0 —
+so it is **not shipped**. The classifier still admits it: the gate is static,
+and the harness is what decides what goes in the DLL.
+
+### Jump tables: recovered from `.rdata`, emitted as a switch
+
+`leaves::recover_tables` recognises MSVC's switch shape: a bound (`cmp idx, N`
+with a following `ja`, or `and idx, mask`), a table address (`lea base,
+[rip+table]`, both the RIP-relative and the plain 32-bit absolute form), a
+sign-extended 4-byte load indexed by the same register (`movsxd r, [base +
+idx*4]`) and the table base added back (`add r, base`) before `jmp r`. Entries
+are read from the image and kept only when they land in code; when the bound is
+not visible before the load, the table's own contents bound it (the first entry
+that is not a code address ends it). The image yields **97 tables in 97
+functions**; 0x4ffbe80's is 4 entries at `0x67707a4` and passes 8 trials.
+
+The emitter uses a recovered table for the case labels of the indirect jump and
+falls back to every instruction boundary in the function when there is none.
+The switch is on the *target address* (`switch (t - image)`), not on the index,
+so an extra or missing entry can only send a target to `recomp_dispatch`, never
+to the wrong label.
+
+### The lookup: one path for tail calls, indirect jumps and indirect calls
+
+Opening those gates needs somewhere for the branch to go, so the emitter sends
+all three shapes through one call, `recomp_dispatch(c, target)`:
+
+- **A branch out of the function** (tail call, shared epilogue) sets `c->rip`
+  and calls `recomp_dispatch`, then returns. The callee's `ret` pops this
+  function's caller's return address, so control unwinds exactly as the native
+  tail call would have.
+- **An indirect jump** keeps its in-function cases as a `switch` (from the
+  recovered table, or every instruction boundary) and sends the default to
+  `recomp_dispatch`.
+- **An indirect call** pushes the return address, calls `recomp_dispatch`, and
+  then checks `c->rip` against the return site: if the callee tail-called out,
+  this frame returns instead of continuing at the wrong place. Direct calls get
+  the same check.
+
+`recomp_dispatch` looks the target up three ways, in order: a module the loader
+registered (cross-module), the DLL's own `(rva, fn)` table (`recomp_dll_entries`,
+binary search), and finally the title's own code. The last is
+`recomp_native.S`: it saves the host's eight callee-saved registers (rbx, rbp,
+rdi, rsi, r12-r15 — rdi and rsi are callee-saved on Win64) and stack pointer,
+puts a resume label where the guest's return address is, loads every guest
+register out of the `Ctx` — all sixteen GPRs, all sixteen 256-bit vector
+registers and MXCSR — and jumps. The title's function runs on the title's
+stack; its `ret` lands on the resume label.
+
+That resume path is written to leave the title's stack **exactly** as the
+title's own `call`/`ret` would: the only guest byte it may touch is the return
+address slot, which it uses as its one word of scratch and which the caller
+restores afterwards. It writes each return register (rflags included, decoded
+into the `Ctx`'s flag bytes) straight into the `Ctx`, using the `Ctx` itself as
+its frame, so no guest stack is dirtied and the harness's byte-for-byte stack
+comparison holds. `Ctx.r[4]` is pre-set to the value the guest's `ret` leaves,
+so the resume needs no stack arithmetic.
+
+The resume path has to find the `Ctx` on a stack it may not touch, and it must
+not use the TEB's `ArbitraryUserPointer` (`gs:0x28`) to do it: that field is
+reserved for the *application*, and during a native fallback the application is
+the title, which is free to keep its own per-thread data there while its code
+runs — writing the `Ctx` into it would hand the title a pointer instead of its
+own data for the length of every fallback. So the DLL allocates one TLS index
+of its own at first use and `recomp_native_jump` stores the `Ctx` in it with
+`TlsSetValue`, which also guarantees that this thread's TEB has a thread-local
+array; the assembly reads the slot back through `gs:0x58` (`ThreadLocalStoragePointer`)
+and the C pair restores the previous value when the call returns, so nesting
+and two threads inside a fallback at once both work. The `__thread` route MinGW
+generates is emulated TLS, which calls back into the CRT and cannot be used
+before any C frame exists. The DLL exports
+`recomp_dll_native_calls` (ABI 2) so a run can report how often the fallback was
+taken, and accepts `recomp_dll_set_native_resolve` for the loader's own bridge.
+The trampoline has no `.pdata` of its own, so an exception that unwinds through
+a native fallback cannot be walked by the Windows unwinder; the SEH gate above
+keeps recompiled functions that raise out, and this is the stated limit of the
+bridge rather than a claim about it.
+
+That admits 1,833 tail-calling and 751 indirect-branch functions — 2,584
+functions that could not have been leaves before — and 44,541 indirect calls
+inside otherwise admissible functions now resolve instead of refusing.
+
+The harness can enter the title's code two new ways. `dispatch` mode names a
+function the DLL does **not** contain, so the only way in is the runtime's own
+lookup and its native trampoline; it compares the full register file, flags,
+MXCSR, the 256-bit vector registers and every writable byte against the
+harness's own native call. 17 of 40 randomly picked refused functions pass 8
+trials each that way; the other 23 are outside the harness's input domain (they
+call into import thunks the harness does not patch, so the title's own code
+faults on the same registers — the same class as the TLS functions above).
+`dispatch-native` runs the title's code and compares nothing: it is how the
+inputs a refused function is given are checked to be ones the title itself
+accepts (no `SIGSEGV` in the title's own code) before `dispatch` mode claims a
+failure is the recompiler's.
+
+### SEH: which functions have a handler, and why they stay refused
+
+`Pe::unwind_handlers` reads the third field of every `.pdata` entry, which is
+the exception handler's RVA when the function has one (zero otherwise, with the
+flags' low three bits saying what kind). 1,111 functions have one; 54 of them
+are otherwise admissible — they are exactly the difference between M1's 5,708
+leaves and the 5,654 the current rules admit. `recomp leaves --why <rva>`
+prints `handlers: true` and the census counts them as "unwinds (SEH)".
+
+They stay refused. A handler can run on any faulting instruction in the
+function (or below it, for a frame-based handler), so "the unwind never runs"
+is a claim about every input and every callee, and the image's C++ exception
+tables plus the guest's dispatcher are outside what this classifier can see.
+The rule is the same as M1's; what is new is that the report names the
+functions and the count instead of hiding them behind a single "SEH" refusal.
+
+The native trampoline is a second reason to keep the rule: `recomp_native.S`
+has no `.pdata` of its own, so an exception that unwinds through a native
+fallback cannot be walked by the Windows unwinder (it sees a bare code address
+and treats the frame as a leaf). A recompiled function that throws is therefore
+still out, and a *native* callee that throws inside a fallback is outside what
+this milestone models at all — the SEH gate keeps the first case out, and the
+second is a limitation of the bridge, stated here rather than assumed away.
+
+### The bigger DLL, and the loader page it needs
+
+`recomp dll --top 20000 --max-bytes 1000000 --min-bytes 16 --any` emits the
+admitted set as 68 C partitions (3,442,912 bytes of the image's code). Two
+classes are left out of the DLL that actually ships, and both are named here
+rather than discovered by a crash:
+
+- `0xf56460`, the TLS function the harness found a YMM0 defect in (above).
+- `0x5895ff0`, a 90-byte leaf that passes the harness (8 trials, every register
+  and every writable byte) but **crashes the title** when its entry is patched:
+  installing the 544 entries the DLL lists before it runs the 30-second
+  benchmark window unchanged, and adding this one crashes within seconds. The
+  same is true of the whole 256-byte neighbourhood around it — 0x5895ff0 is the
+  one entry whose installation flips the run — so it is excluded by RVA and the
+  defect is a known, named gap in this milestone rather than a silent one.
+
+The loader refuses a DLL entry whose bytes no longer hash to what the
+recompiler recorded, so that a DLL can never patch a different build of the
+title. Its own rewrites count: it writes the image's `_tls_index` before
+installing (every function that reads that index changes) and its `jmp rel32`
+patches change any *other* function whose range contains that entry. In this
+image that is 13 functions — the 7 TLS accessors plus 6 overlapping entries —
+so the DLL that is actually installed skips them as well. The command is one
+`--skip` with the comma-separated list (`0xf56460`, `0x5895ff0` and the 13):
+
+```
+recomp dll … --any --skip 0xf56460,0x5895ff0,0x137310,0xa38bd0,0x2570630,\
+0x221aff0,0x221af30,0x55db934,0x221b050,0x4fc3a00,0x55aa250,0x555b060,\
+0x37a50,0x4f88620,0x65fd0
+```
+
+That ships **13,501 functions**, and the run reports
+`13,501 of 13,501 recompiled functions active (0 refused)`. The 13 loader-refused
+functions run on the title's own code through the loader's trampolines, which is
+exactly where the loader's build check wants them; the harness above is what
+proves their recompiled versions are right.
+
+The loader's trampoline page was 64 KiB, which caps it at 3,840 entries; 13,501
+trampolines need 211 KiB. Patch 0165 grows the page to 256 KiB (16,128 slots,
+the bridge pointer staying in the last 4 KiB), and `near_page` now allocates
+the whole page at once, so a range that is only partly free is refused by
+`VirtualAlloc` rather than half-used.
+
+### The game run
+
+The DLL above was installed in the title with `VICTORY_RECOMP_FUNCS=all` and the
+loader reports `13,501 of 13,501 recompiled functions active (0 refused)`: no
+entry failed the `.pdata` check, the byte hash, the 2 GiB reach or the page
+bound, and no entry was left alone. **The run then faults within about five
+seconds, in the middle of shader translation.** This is recorded here as the
+milestone's open defect, not as a pass:
+
+- The same binary with no recompiled DLL at all holds the 30-second benchmark
+  window and exits on `VICTORY_BENCH_EXIT`, so the fault is in the recompiled
+  path and not in the title's own startup.
+- Installing fewer functions moves or removes it. `VICTORY_RECOMP_FUNCS=543`
+  holds the window; 544 faults. The 544th entry is `0x5895ff0`, which is why it
+  is excluded here, but the full 13,501-entry set faults too: there is at least
+  one more function with the same kind of defect. A 549-RVA list without
+  `0x5895ff0` survives while 545 entries with it fault, so the exclusion is
+  justified by the bisection and not by hope.
+- The harness passes `0x5895ff0` (8 trials, every register and every writable
+  byte against the title's own code), which is the useful part of the finding:
+  a 90-byte leaf can be equivalent on random state and still break the title
+  when its entry is patched, so the harness's random-input equivalence is not
+  enough to certify an entry for the game. Whatever the remaining function is,
+  it is the same class of gap, and finding it means the same bisection with the
+  next name in it.
+
+The same DLL is what the earlier audit's finding was about: the trampoline
+publishes the `Ctx` in the TEB's `ArbitraryUserPointer` for the length of a
+native fallback. That field is documented as reserved for the application, and
+this image's `.text` contains **no `gs:[0x28]` access at all** (`logs/scan_gs.py`
+walks every section and finds none), so the window costs the title nothing here;
+for a title that does use it, the field is saved and restored around each
+fallback and the window would have to be reconsidered. Two alternatives were
+built and rejected on evidence rather than taste: a `__thread` variable (MinGW
+lowers it to emulated TLS, which needs a CRT frame the resume path does not
+have) and a `TlsAlloc` slot read through `gs:0x58` (a micro-test shows
+`TlsSetValue` fails for threads that existed before the DLL was loaded — the
+main thread is one — so the resume path would read a stale slot).
