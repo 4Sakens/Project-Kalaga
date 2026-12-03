@@ -1,0 +1,1033 @@
+From ca83d7b582ba3036a0c09df77d8ef2bdac54ad88 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Thu, 3 Dec 2026 07:47:50 -0500
+Subject: [PATCH] residency: what each class holds and touches, and the frames
+ that waited
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The 5 s memory line said what each class of card memory holds; nothing said
+how often a frame reaches it, or what was happening in the frames that
+waited. reslog.rs (diagnostics builds only) now counts a touch per class at
+every place the runtime gives card memory or takes it back, keeps the world's
+present intervals (p50/p99/p99.9, the longest, the frames over 200 ms), and
+logs each hitch with the residency events since the frame before it. copystat
+prints the inventory every 5 s; scripts/resinventory.py and
+tests/test_resinventory.py read and check those lines.
+
+It also adds VICTORY_COLD_MIPS (off by default): while the card is over its
+budget, an idle host copy of a title texture is cut to its small level and
+kept small until there is room. Measured at Chapter I's boat in one booking,
+four launches a side: 12.26 -> 11.92 fps (-2.8 %), p99 464 -> 591 ms, hitches
+142 -> 179, over budget +576 -> +642 MB; the cuts fire (159-315 a run,
+76-110 MB) but the pool returns blocks only when whole-empty, so the freed
+texels become empty block memory (1366 -> 1470 MB), not card memory. Not
+taken: the switch stays 0 and no preset changes.
+
+The inventory's denominator now counts every presented frame even when the
+frame record is off (VICTORY_HITCH_MS=0), so its rates are not divided by one.
+
+Docs: performance.md "The boat's residency, by class, and the frames that
+waited"; the agent-handoff row.
+
+🤖 Generated with Codebuff
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+ crates/victory-gpu/src/copystat.rs        |  63 +++
+ crates/victory-gpu/src/descriptor/host.rs |   1 +
+ crates/victory-gpu/src/draw.rs            |   5 +-
+ crates/victory-gpu/src/host.rs            |  34 ++
+ crates/victory-gpu/src/lib.rs             |   2 +
+ crates/victory-gpu/src/pipeline/make.rs   |  14 +-
+ crates/victory-gpu/src/pool.rs            |   4 +
+ crates/victory-gpu/src/reslog.rs          | 485 ++++++++++++++++++++++
+ crates/victory-gpu/src/resource.rs        | 162 ++++++++
+ crates/victory-gpu/src/shadow.rs          |   5 +
+ crates/victory-gpu/src/vram.rs            |  11 +
+ 11 files changed, 783 insertions(+), 3 deletions(-)
+ create mode 100644 crates/victory-gpu/src/reslog.rs
+
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+index ab8c70cf..10b9d843 100644
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -803,6 +803,68 @@ fn log_memory_map() {
+     );
+ }
+ 
++/// The inventory `docs/performance.md` reads: what each class of memory
++/// holds, whether it is ours or the title's, and how often the frames reach
++/// it (`crate::reslog`'s touches: a host copy made, a block cut or given
++/// back, a snapshot taken, a buffer copied, a pipeline made). Printed with
++/// the memory line; the touch counts are since the start, divided by the
++/// frames presented, and of those frames the share that touched the class.
++fn log_inventory() {
++    use std::sync::atomic::Ordering::Relaxed;
++    let mb = |v: u64| v as f64 / (1 << 20) as f64;
++    let card = crate::host::host()
++        .and_then(|h| h.video_memory())
++        .unwrap_or_default();
++    let pool = crate::pool::memory();
++    let staged = crate::texture::memory();
++    let copies = crate::shadow::memory();
++    let targets = crate::resource::targets_census()[1];
++    let copies_on_card = crate::shadow::card_copy_bytes();
++    let windows_on_card = crate::shadow::window_card_bytes();
++    let bvh = crate::shadow::vram_breakdown()[1];
++    let views = crate::descriptor::views_kept()[2];
++    // The blocks are the pool's, in MB; the staging is the pool's (MB) plus
++    // the live copies' bytes.
++    let blocks = pool[0] << 20;
++    let empty = blocks.saturating_sub(crate::pool::texture_held());
++    let staging = (pool[1] << 20) + staged[1];
++    let snapshots = copies[5];
++    let frames = crate::reslog::frames().max(1);
++    let one = |class: crate::reslog::Class, bytes: u64, owner: &str| {
++        let touched = crate::reslog::touched(class);
++        format!(
++            "{} {:.0} MB ({owner}, {:.2} a frame, {:.1} MB a frame, in {:.0} % of them)",
++            class.name(),
++            mb(bytes),
++            touched.count as f64 / frames as f64,
++            mb(touched.bytes) / frames as f64,
++            touched.frames as f64 * 100.0 / frames as f64,
++        )
++    };
++    let rest = card[1].saturating_sub(blocks + targets + copies_on_card + windows_on_card + bvh);
++    let cold = [0, 1].map(|i| crate::resource::COLD[i].load(Relaxed));
++    tracing::info!(
++        "residency inventory (ours or the title's, MB on the card, touches a frame and the frames that had one): {}; {}; {} ({:.0} MB of them in no texel); {}; {}; {}; {}; {}; {}; swap chain, pipelines and the title's own placed memory {:.0} MB; total {:.0} MB of a {:.0} MB budget ({} by {:.0} MB); {} cold host copies cut to their small levels ({} MB) since the start",
++        one(crate::reslog::Class::Targets, targets, "ours, the title's targets"),
++        one(crate::reslog::Class::Textures, crate::resource::KINDS[1].load(Relaxed), "ours, the title's pixels"),
++        one(crate::reslog::Class::Pool, blocks, "ours"),
++        mb(empty),
++        one(crate::reslog::Class::Buffers, copies_on_card, "ours"),
++        one(crate::reslog::Class::Snapshots, snapshots, "ours, in the PC's memory"),
++        one(crate::reslog::Class::Pool, staging, "ours, staging"),
++        one(crate::reslog::Class::Descriptors, views, "ours"),
++        one(crate::reslog::Class::Windows, windows_on_card, "ours"),
++        one(crate::reslog::Class::Bvh, bvh, "the title's"),
++        mb(rest),
++        mb(card[1]),
++        mb(card[0]),
++        if card[1] > card[0] { "over" } else { "under" },
++        mb(card[1].abs_diff(card[0])),
++        cold[0],
++        cold[1] >> 20,
++    );
++}
++
+ /// Logs where the memory is: the process and the PC, then what this crate
+ /// holds by kind (alive now), then the host buffers made since the start.
+ fn log_memory() {
+@@ -1615,6 +1677,7 @@ pub(crate) fn log(frames: f64) {
+     #[cfg(feature = "diagnostics")]
+     crate::shadow::snapshot_line(frames);
+     log_memory();
++    log_inventory();
+     #[cfg(feature = "diagnostics")]
+     crate::watch::alone_line(frames);
+     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index cfcfa5d1..06ac68ae 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -683,6 +683,7 @@ static REUPLOAD: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+ /// The host copy of the placed texture at `start` is to be made again and
+ /// uploaded: its slots are due at the next texture pass.
+ pub(crate) fn reupload(start: u64) {
++    crate::reslog::touch(crate::reslog::Class::Descriptors, 0);
+     REUPLOAD.lock().unwrap_or_else(|e| e.into_inner()).push(start);
+ }
+ 
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 692e9439..61c30f72 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -2871,9 +2871,10 @@ impl State {
+         // With room again, the textures made small for want of it get their
+         // levels, a part each pass (`resource::grow_small`; their copies are
+         // made at the next pass).
+-        if room {
++        let grow = crate::resource::may_grow(memory);
++        if room && grow {
+             crate::resource::grow_small(SMALL_GROW);
+-        } else if let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
++        } else if grow && let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
+             // No room on the card, but blocks of the texture pool that are
+             // already the card's stand partly free: copies grown there take
+             // no more of it, and the small ones they replace go back there.
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 3c87a85d..a4f00b72 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -448,6 +448,23 @@ fn prioritise(device: &ID3D12Device, object: &impl Interface) {
+ /// It is given its residency priority first ([`prioritise`]).
+ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+     prioritise(device, object);
++    // What this costs the card, for the memory line's inventory and the
++    // hitch lines: a resource's allocation, or a heap's own bytes. Measured
++    // in diagnostics builds only, so a release build pays nothing for it.
++    let bytes = if !crate::reslog::metered() {
++        0
++    } else if let Ok(resource) = object.cast::<ID3D12Resource>() {
++        // SAFETY: a live resource.
++        let desc = unsafe { resource.GetDesc() };
++        crate::reslog::resource_bytes(device, &desc)
++    } else if let Ok(heap) = object.cast::<ID3D12Heap>() {
++        // SAFETY: a live heap.
++        unsafe { heap.GetDesc() }.SizeInBytes
++    } else {
++        0
++    };
++    crate::reslog::touch(crate::reslog::Class::New, bytes);
++    crate::reslog::event(crate::reslog::Class::New, bytes, "made resident");
+     if !wait_resident() {
+         return Ok(());
+     }
+@@ -677,6 +694,9 @@ fn sweep() {
+     // The emptiest block of textures, drained into the free pieces of the
+     // others while the card is over its budget (`VICTORY_TEXTURE_REPACK`).
+     crate::resource::repack();
++    // And the cold copies' small levels given back, while it is over its
++    // budget (`VICTORY_COLD_MIPS`): the room the next frames ask for.
++    crate::resource::cold_mips();
+ }
+ 
+ /// The number of the newest submission begun, and of the newest of which all
+@@ -10454,6 +10474,10 @@ impl Meter {
+         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
+         #[cfg(feature = "diagnostics")]
+         crate::copystat::presented();
++        // The frame's interval, the run's percentiles, and a line for every
++        // frame over `VICTORY_HITCH_MS` with the residency events in it.
++        #[cfg(feature = "diagnostics")]
++        crate::reslog::presented();
+         self.frames += 1;
+         self.report_frames += 1;
+         #[cfg(feature = "diagnostics")]
+@@ -10842,6 +10866,7 @@ impl Meter {
+                     );
+                     traffic::line(copy_stats_frames);
+                     crate::copystat::log(copy_stats_frames);
++                    crate::reslog::line();
+                     // The recomp layer's attribution, for the run's report
+                     // (`VICTORY_RECOMP_SITES`, docs/recomp.md).
+                     crate::sites::write_if_asked();
+@@ -10991,6 +11016,15 @@ impl Host {
+                         p.composer = None;
+                     }
+                     (p.width, p.height, p.format) = (width, height, format);
++                    crate::reslog::event_text(
++                        crate::reslog::Class::Swapchain,
++                        u64::from(width) * u64::from(height) * 4 * 3,
++                        format!("buffers made again for {width}x{height}"),
++                    );
++                    crate::reslog::touch(
++                        crate::reslog::Class::Swapchain,
++                        u64::from(width) * u64::from(height) * 4 * 3,
++                    );
+                     tracing::info!(
+                         width,
+                         height,
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index f764fe76..c68bfa74 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -96,6 +96,8 @@ pub mod queue;
+ pub mod replay;
+ #[cfg(windows)]
+ mod residency;
++#[cfg(windows)]
++mod reslog;
+ pub mod resource;
+ pub mod root;
+ #[cfg(windows)]
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index b66b2f84..fffdea4d 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -104,7 +104,19 @@ impl Pending {
+                         None
+                     }
+                 };
+-                super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
++                let took = began.elapsed();
++                super::library::note_time(&self.key, took.as_millis() as u64);
++                // A host pipeline is the driver's compiler's work, and one of
++                // them can hold a frame for a second or more: a residency
++                // event, so a hitch can say a pipeline was made in it.
++                if took >= std::time::Duration::from_millis(50) {
++                    crate::reslog::touch(crate::reslog::Class::Pipelines, 0);
++                    crate::reslog::event_text(
++                        crate::reslog::Class::Pipelines,
++                        0,
++                        format!("a host pipeline made in {} ms", took.as_millis()),
++                    );
++                }
+                 made
+             };
+             let _ = self.made.set(made);
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index a6e34115..6712a4f7 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -416,6 +416,8 @@ impl<B: Clone> Pool<B> {
+     }
+ 
+     fn add(&mut self, memory: B, made: u64) -> usize {
++        crate::reslog::touch(crate::reslog::Class::Pool, BLOCK);
++        crate::reslog::event(crate::reslog::Class::Pool, BLOCK, "a block made");
+         let i = match self.blocks.iter().position(Option::is_none) {
+             Some(i) => i,
+             None => {
+@@ -469,6 +471,8 @@ impl<B: Clone> Pool<B> {
+                     spare += 1;
+                     if spare > most {
+                         *block = None;
++                        crate::reslog::touch(crate::reslog::Class::Pool, BLOCK);
++                        crate::reslog::event(crate::reslog::Class::Pool, BLOCK, "a block let go");
+                         dropped |= self.draining == Some(i);
+                     }
+                 }
+diff --git a/crates/victory-gpu/src/reslog.rs b/crates/victory-gpu/src/reslog.rs
+new file mode 100644
+index 00000000..60304692
+--- /dev/null
++++ b/crates/victory-gpu/src/reslog.rs
+@@ -0,0 +1,485 @@
++//! Residency by class, the frames that waited, and what landed on them.
++//!
++//! The 5 s memory line (`copystat`) says what each class of card memory
++//! *holds*; this module says how often a frame reaches it, and which frames
++//! waited while the card gained or lost memory. Three things are kept:
++//!
++//! - **Touches.** Every place that gives the card memory, or takes some back,
++//!   says so once ([`touch`]): a texture's host copy made, a block of texture
++//!   memory cut or given back, a snapshot taken, a title buffer copied to the
++//!   card, a pipeline made, the budget moving. A class that holds 2.8 GB and
++//!   is touched 1,400 times a frame is the frame's own work; one that holds
++//!   300 MB and is touched twice a frame is ours to size. The memory line
++//!   reads these ([`touched`]).
++//! - **The frames.** Present intervals of the frames that drew a world (at
++//!   least `VICTORY_WORLD_DRAWS` draws, 1500 by default: the menus run at
++//!   30 fps and would flatten every figure): p50, p99, p99.9 and the longest
++//!   of the last [`KEPT_FRAMES`] frames, and how many of them were over
++//!   `VICTORY_HITCH_MS` (200 ms by default): a hitch is a frame over that.
++//! - **What landed on a hitch.** A frame over the threshold is logged with
++//!   the residency events since the frame before it ([`presented`]), so a log
++//!   lines a 900 ms frame up with the block that was made, the budget that
++//!   moved or the snapshot that was taken in it, by timestamp, instead of by
++//!   guesswork (`scripts/resinventory.py` reads the lines).
++//!
++//! On in diagnostics builds; `VICTORY_RESIDENCY_LOG=0` turns the event ring
++//! off and `VICTORY_HITCH_MS=0` the frame record, and in release builds both
++//! are off (the first check in each entry point returns). A hook costs one
++//! branch when it is off.
++
++use std::collections::VecDeque;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++/// The classes of memory a run's log accounts for.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Class {
++    /// Memory made resident: a resource or heap the system maps into the
++    /// card's address space (`host::resident`).
++    New = 0,
++    /// Host copies the host renders to or writes: render targets, depth,
++    /// unordered-access memory (`resource::targets_census`).
++    Targets,
++    /// Host copies of textures the title fills (`resource::KINDS`).
++    Textures,
++    /// Copies of title buffers on the card (`shadow::card_copy_bytes`).
++    Buffers,
++    /// Blocks of texture memory and their staging (`pool::memory`).
++    Pool,
++    /// Snapshot buffers kept for what shaders wrote (`shadow`).
++    Snapshots,
++    /// Descriptor views and the heaps behind them.
++    Descriptors,
++    /// Pipelines and the pipeline library.
++    Pipelines,
++    /// Windows outside buffers, on the card or in the PC's memory.
++    Windows,
++    /// The card's local budget moving (DXGI's, as `vram` reads it).
++    Budget,
++    /// The swap chain's buffers made again.
++    Swapchain,
++    /// The BVH arenas (`shadow::vram_breakdown`).
++    Bvh,
++}
++
++/// How many classes there are.
++pub(crate) const CLASSES: usize = 12;
++
++impl Class {
++    /// The class's name in a log line.
++    pub(crate) fn name(self) -> &'static str {
++        match self {
++            Class::New => "new memory",
++            Class::Targets => "render targets",
++            Class::Textures => "textures",
++            Class::Buffers => "card buffers",
++            Class::Pool => "texture blocks",
++            Class::Snapshots => "snapshots",
++            Class::Descriptors => "descriptors",
++            Class::Pipelines => "pipelines",
++            Class::Windows => "windows",
++            Class::Budget => "budget",
++            Class::Swapchain => "swap chain",
++            Class::Bvh => "BVH arenas",
++        }
++    }
++
++    fn index(self) -> usize {
++        self as usize
++    }
++
++    /// The classes in the order the memory line lists them.
++    pub(crate) const ALL: [Class; CLASSES] = [
++        Class::Targets,
++        Class::Textures,
++        Class::Buffers,
++        Class::Pool,
++        Class::Snapshots,
++        Class::Descriptors,
++        Class::Pipelines,
++        Class::Windows,
++        Class::Bvh,
++        Class::Swapchain,
++        Class::New,
++        Class::Budget,
++    ];
++}
++
++/// Whether this build keeps the inventory at all (diagnostics builds): a
++/// caller that has to measure something to report it (a resource's allocation,
++/// a `GetDesc`) checks this first, so a release build does no work for it.
++pub(crate) const fn metered() -> bool {
++    cfg!(feature = "diagnostics")
++}
++
++/// Whether the event ring and the touch counters are on: on in diagnostics
++/// builds, off in release ones, and `VICTORY_RESIDENCY_LOG=0` turns it off.
++fn on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        cfg!(feature = "diagnostics")
++            && std::env::var_os("VICTORY_RESIDENCY_LOG").is_none_or(|v| v != "0")
++    })
++}
++
++/// The frame time from which a frame counts as a hitch: `VICTORY_HITCH_MS`,
++/// 200 by default; 0 turns the frame record off.
++fn hitch_ms() -> u64 {
++    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MS.get_or_init(|| {
++        std::env::var("VICTORY_HITCH_MS")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(200)
++    })
++}
++
++/// The draws a frame needs to count as a frame of the world:
++/// `VICTORY_WORLD_DRAWS`, 1500 by default; 0 keeps every frame.
++fn world_draws() -> u64 {
++    static DRAWS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *DRAWS.get_or_init(|| {
++        std::env::var("VICTORY_WORLD_DRAWS")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(1_500)
++    })
++}
++
++/// The present intervals kept for the percentiles: at the boat's 7 fps some
++/// nineteen minutes, longer than a measured run.
++const KEPT_FRAMES: usize = 8_192;
++
++/// The events kept: a burst of block makings and a budget move, in order.
++const KEPT_EVENTS: usize = 512;
++
++/// One thing that happened to the card's memory, with the time it happened.
++#[derive(Clone, Debug)]
++pub(crate) struct Event {
++    /// Microseconds since the runtime's first call (`host::now_us`).
++    pub at_us: u64,
++    pub class: Class,
++    pub bytes: u64,
++    pub what: String,
++}
++
++static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
++
++/// Since the start: touches of each class, and the bytes they moved (0 for
++/// the ones that move none, like a pipeline). The memory line divides them by
++/// [`frames`].
++static TOUCHES: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
++static TOUCH_BYTES: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
++/// The last frame each class was touched in, and in how many frames it was.
++static TOUCH_FRAME: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
++static TOUCHED_FRAMES: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
++
++/// The frames presented since the start, for [`TOUCHED_FRAMES`].
++static FRAME: AtomicU64 = AtomicU64::new(0);
++
++/// Counts one touch of `class`, which moved `bytes` (0 if it moved none).
++/// Also says the class was touched in this frame, so a class the frame
++/// reaches every frame can be told from one it reaches once a minute.
++pub(crate) fn touch(class: Class, bytes: u64) {
++    if !on() {
++        return;
++    }
++    let i = class.index();
++    TOUCHES[i].fetch_add(1, Ordering::Relaxed);
++    if bytes > 0 {
++        TOUCH_BYTES[i].fetch_add(bytes, Ordering::Relaxed);
++    }
++    let frame = FRAME.load(Ordering::Relaxed);
++    if TOUCH_FRAME[i].swap(frame, Ordering::Relaxed) != frame {
++        TOUCHED_FRAMES[i].fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++/// Records a residency event: what happened, to which class, how many bytes
++/// (0 if none), and why. Kept in a ring of [`KEPT_EVENTS`] for the hitch
++/// lines; [`touch`] is called beside it by the callers that have a size.
++pub(crate) fn event(class: Class, bytes: u64, what: &'static str) {
++    if on() {
++        event_text(class, bytes, what.to_owned());
++    }
++}
++
++/// [`event`] with a text made for it (the budget's move, a resize).
++pub(crate) fn event_text(class: Class, bytes: u64, what: String) {
++    if !on() {
++        return;
++    }
++    let at_us = crate::host::now_us();
++    let mut events = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
++    if events.len() == KEPT_EVENTS {
++        events.pop_front();
++    }
++    events.push_back(Event { at_us, class, bytes, what });
++}
++
++/// The events after `since_us` (the frame before a hitch), oldest first.
++fn events_since(since_us: u64) -> Vec<Event> {
++    let events = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
++    events.iter().filter(|e| e.at_us > since_us).cloned().collect()
++}
++
++/// The present intervals of the frames, and the hitches among them.
++#[derive(Default)]
++struct FrameLog {
++    /// The last [`KEPT_FRAMES`] present intervals, in milliseconds.
++    times: VecDeque<u64>,
++    /// Frames presented, hitches, the milliseconds in them, and the longest.
++    frames: u64,
++    hitches: u64,
++    hitch_ms: u64,
++    longest: u64,
++    /// Hitches with at least one residency event in the frame, and the
++    /// events in all hitches by class.
++    hitches_with_event: u64,
++    events_by_class: [u64; CLASSES],
++}
++
++static FRAMES: Mutex<FrameLog> = Mutex::new(FrameLog {
++    times: VecDeque::new(),
++    frames: 0,
++    hitches: 0,
++    hitch_ms: 0,
++    longest: 0,
++    hitches_with_event: 0,
++    events_by_class: [0; CLASSES],
++});
++
++/// When the frame before the last one was presented ([`crate::host::now_us`]).
++static LAST_PRESENT: AtomicU64 = AtomicU64::new(0);
++
++/// The draws counter at the last present, for the next frame's own count
++/// (`crate::draw::drawn`).
++static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
++
++/// A frame was presented: records its interval, and logs a hitch with the
++/// residency events since the frame before it. Called where the meter counts
++/// a presented frame (`host::Meter::frame`), diagnostics builds only.
++pub(crate) fn presented() {
++    if !metered() {
++        return;
++    }
++    // Count every presented frame, even with the frame record off
++    // (`VICTORY_HITCH_MS=0`): the inventory's rates are over these frames,
++    // and a count of one would report every touch as happening every frame.
++    let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
++    if !on() || hitch_ms() == 0 {
++        return;
++    }
++    let now = crate::host::now_us();
++    let drawn = crate::draw::drawn();
++    let last = LAST_PRESENT.swap(now, Ordering::Relaxed);
++    let draws = drawn.saturating_sub(LAST_DRAWN.swap(drawn, Ordering::Relaxed));
++    // The first frame has no interval, and a menu's frame is not the world's.
++    if last == 0 || draws < world_draws() {
++        return;
++    }
++    let ms = now.saturating_sub(last) / 1000;
++    let over = ms >= hitch_ms();
++    let mut log = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
++    log.frames += 1;
++    if log.times.len() == KEPT_FRAMES {
++        log.times.pop_front();
++    }
++    log.times.push_back(ms);
++    log.longest = log.longest.max(ms);
++    if !over {
++        return;
++    }
++    log.hitches += 1;
++    log.hitch_ms += ms;
++    let events = events_since(last);
++    for event in &events {
++        log.events_by_class[event.class.index()] += 1;
++    }
++    if !events.is_empty() {
++        log.hitches_with_event += 1;
++    }
++    drop(log);
++    // What the frame waited with, named in the order they happened.
++    let named: Vec<String> = events
++        .iter()
++        .take(6)
++        .map(|event| {
++            if event.bytes > 0 {
++                format!(
++                    "{} +{:.1} MB ({})",
++                    event.class.name(),
++                    event.bytes as f64 / (1 << 20) as f64,
++                    event.what
++                )
++            } else {
++                format!("{} ({})", event.class.name(), event.what)
++            }
++        })
++        .collect();
++    // No tracing fields: they follow the message in a console's colour codes,
++    // and the line already names the frame, the wait and the count.
++    tracing::warn!(
++        "hitch: frame {frame} waited {ms} ms; since the frame before: {} residency events: {}{}",
++        events.len(),
++        named.join("; "),
++        if events.len() > named.len() { "; ..." } else { "" }
++    );
++}
++
++/// The frames' figures: percentiles, the longest, and the hitches.
++pub(crate) struct Summary {
++    pub frames: u64,
++    /// Frames the percentiles are over (the last [`KEPT_FRAMES`] at most).
++    pub kept: u64,
++    pub p50: u64,
++    pub p99: u64,
++    pub p999: u64,
++    pub longest: u64,
++    /// Frames over the threshold, and the milliseconds in them.
++    pub hitches: u64,
++    pub hitch_ms: u64,
++    /// Hitches with a residency event in the frame, and the events in all
++    /// hitches, by class.
++    pub hitches_with_event: u64,
++    pub events_by_class: [u64; CLASSES],
++}
++
++/// The value at `rank`/`basis` of `sorted` (nearest rank, at least 1).
++fn percentile(sorted: &[u64], rank: u64, basis: u64) -> u64 {
++    if sorted.is_empty() {
++        return 0;
++    }
++    let at = (sorted.len() as u64 * rank).div_ceil(basis).max(1);
++    sorted[(at - 1) as usize]
++}
++
++/// The frames recorded so far ([`presented`]), or `None` before any.
++pub(crate) fn summary() -> Option<Summary> {
++    let log = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
++    if log.times.is_empty() {
++        return None;
++    }
++    let mut sorted: Vec<u64> = log.times.iter().copied().collect();
++    sorted.sort_unstable();
++    Some(Summary {
++        frames: log.frames,
++        kept: sorted.len() as u64,
++        p50: percentile(&sorted, 50, 100),
++        p99: percentile(&sorted, 99, 100),
++        p999: percentile(&sorted, 999, 1000),
++        longest: log.longest,
++        hitches: log.hitches,
++        hitch_ms: log.hitch_ms,
++        hitches_with_event: log.hitches_with_event,
++        events_by_class: log.events_by_class,
++    })
++}
++
++/// One class's touches since the start: how many, of which bytes, and in how
++/// many frames.
++#[derive(Clone, Copy, Default)]
++pub(crate) struct Touched {
++    pub count: u64,
++    pub bytes: u64,
++    pub frames: u64,
++}
++
++/// The touches of `class` since the start (the memory line divides them by
++/// [`frames`] itself).
++pub(crate) fn touched(class: Class) -> Touched {
++    let i = class.index();
++    Touched {
++        count: TOUCHES[i].load(Ordering::Relaxed),
++        bytes: TOUCH_BYTES[i].load(Ordering::Relaxed),
++        frames: TOUCHED_FRAMES[i].load(Ordering::Relaxed),
++    }
++}
++
++/// The frames presented since the start (what [`Touched`]'s `frames` are of).
++pub(crate) fn frames() -> u64 {
++    FRAME.load(Ordering::Relaxed)
++}
++
++/// The frames line: percentiles, the longest, and the hitches with what
++/// landed on them. Printed every 5 s with the memory line.
++pub(crate) fn line() {
++    if !on() || hitch_ms() == 0 {
++        return;
++    }
++    let Some(summary) = summary() else { return };
++    let by_class: Vec<String> = Class::ALL
++        .iter()
++        .filter(|class| summary.events_by_class[class.index()] > 0)
++        .map(|class| format!("{} {}", class.name(), summary.events_by_class[class.index()]))
++        .collect();
++    // Of all the frames kept, the share of the time spent in hitches: the
++    // frames' milliseconds that were hitches over all of them.
++    let kept_ms: u64 = {
++        let log = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
++        log.times.iter().sum()
++    };
++    let share = if kept_ms > 0 { summary.hitch_ms as f64 * 100.0 / kept_ms as f64 } else { 0.0 };
++    tracing::info!(
++        "frames: {} in the world, the last {} at p50 {:.1} ms, p99 {:.1} ms, p99.9 {:.1} ms, the longest {:.1} ms; {} over {} ms ({:.1} s in them, {:.1} % of those frames' time); {} of the hitches had a residency event in the frame{}",
++        summary.frames,
++        summary.kept,
++        summary.p50 as f64,
++        summary.p99 as f64,
++        summary.p999 as f64,
++        summary.longest as f64,
++        summary.hitches,
++        hitch_ms(),
++        summary.hitch_ms as f64 / 1000.0,
++        share,
++        summary.hitches_with_event,
++        if by_class.is_empty() { String::new() } else { format!(" ({})", by_class.join(", ")) },
++    );
++}
++
++/// The bytes a resource of `desc` takes on the card, as the device allocates
++/// it: for a residency event's size.
++pub(crate) fn resource_bytes(
++    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
++    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
++) -> u64 {
++    // SAFETY: a live device and a description of a resource it made.
++    let info = unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(desc)) };
++    info.SizeInBytes
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn percentiles_take_the_nearest_rank() {
++        let sorted: Vec<u64> = (1..=100).collect();
++        assert_eq!(percentile(&sorted, 50, 100), 50);
++        assert_eq!(percentile(&sorted, 99, 100), 99);
++        assert_eq!(percentile(&sorted, 999, 1000), 100);
++        assert_eq!(percentile(&sorted, 100, 100), 100);
++        // One frame: every percentile is it.
++        assert_eq!(percentile(&[7], 999, 1000), 7);
++        // Empty: none.
++        assert_eq!(percentile(&[], 99, 100), 0);
++        // Ten frames: the ninth is p90, the tenth p99.9.
++        let ten: Vec<u64> = (1..=10).collect();
++        assert_eq!(percentile(&ten, 90, 100), 9);
++        assert_eq!(percentile(&ten, 999, 1000), 10);
++    }
++
++    #[test]
++    fn every_class_has_a_name_and_an_index_of_its_own() {
++        // `Class::ALL` lists every class once, and each index is its own
++        // slot in the arrays the counters live in.
++        let mut seen = [false; CLASSES];
++        for class in Class::ALL {
++            assert!(!class.name().is_empty());
++            assert!(!seen[class.index()], "{} listed twice", class.name());
++            seen[class.index()] = true;
++        }
++        assert!(seen.iter().all(|&s| s), "a class is missing from ALL");
++    }
++
++}
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 475bd194..106e7ba4 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1800,6 +1800,156 @@ const REPACK_MOST: u64 = 16 << 20;
+ #[cfg(windows)]
+ pub(crate) static REPACKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+ 
++/// Whether cold host copies are cut down to their small levels while the
++/// card is over its budget (`VICTORY_COLD_MIPS=1`; off by default).
++#[cfg(windows)]
++fn cold_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("VICTORY_COLD_MIPS").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// How long a texture nothing has used is cold, in milliseconds
++/// (`VICTORY_COLD_MS`, 2,000: four frames at the boat's 7 fps, as `repack`'s
++/// own idle test).
++#[cfg(windows)]
++fn cold_idle_ms() -> u64 {
++    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MS.get_or_init(|| {
++        std::env::var("VICTORY_COLD_MS")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(2_000)
++    })
++}
++
++/// The bytes of host copies one [`cold_mips`] cuts down at most
++/// (`VICTORY_COLD_MOST_MB`, 64: a block's worth a second).
++#[cfg(windows)]
++fn cold_most() -> u64 {
++    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MOST.get_or_init(|| {
++        std::env::var("VICTORY_COLD_MOST_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(64)
++            << 20
++    })
++}
++
++/// Since the start: host copies cut down to their small levels by
++/// [`cold_mips`], and the bytes they gave back.
++#[cfg(windows)]
++pub(crate) static COLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++
++/// While the card is over its budget, host copies of textures nothing has
++/// used for [`cold_idle_ms`] are cut down to their small levels
++/// (`VICTORY_COLD_MIPS=1`; off by default), so the block memory they hold is
++/// free for the textures the frames that follow ask for, and a block that
++/// empties goes back to the system ([`crate::pool`]).
++///
++/// This is what a streamer does behind the camera, and it is the counterpart
++/// of the texture queue's own small copies ([`make_small`]): a copy made
++/// small for want of room waits for `grow_small`; one cut down here does the
++/// same ([`want_level`] records the level its next view asks for and keeps
++/// the small copy), so a cold texture that comes back is grown when the card
++/// has room, not before ([`may_grow`]). Only the title's own pixels go: a
++/// copy the host wrote (a render target) is never cut, and one a list or a
++/// slot still holds is skipped (`references`), as in [`repack`].
++#[cfg(windows)]
++pub(crate) fn cold_mips() {
++    use std::sync::atomic::Ordering::Relaxed;
++    if !cold_on() {
++        return;
++    }
++    let memory = crate::host::host().and_then(|h| h.video_memory());
++    // Only while the card is over its budget: below it nothing is given up,
++    // and a card that never goes over never cuts a copy.
++    if !memory.is_some_and(|[budget, used, ..]| used > budget) {
++        return;
++    }
++    let idle_ms = cold_idle_ms();
++    let most = cold_most();
++    let base_most = small_copy_most();
++    let mut shrunk = 0u64;
++    let mut bytes = 0u64;
++    {
++        let all = textures();
++        for &at in all.iter() {
++            if bytes >= most {
++                break;
++            }
++            // SAFETY: in the table, under its lock: a texture leaves it
++            // before it is freed (`Drop for Resource`).
++            let r = unsafe { &*(at as *const Resource) };
++            if !fills(&r.desc) || !r.host.placed.load(Relaxed) || r.host.small.load(Relaxed) != 0 {
++                continue;
++            }
++            let used = r.host.used.load(Relaxed);
++            if used == 0 || !crate::host::long_ago(used, idle_ms, 4) {
++                continue;
++            }
++            // A render target's pixels exist in its host copy alone: only a
++            // texture the title fills is made again from its memory.
++            if crate::texture::host_wrote(at) {
++                continue;
++            }
++            let base = small_base(&r.desc, base_most);
++            if base == 0 {
++                continue;
++            }
++            let Ok(mut made) = r.host.made.try_lock() else { continue };
++            let Some((host, _)) = made.as_ref() else { continue };
++            if host.base == 0 || host.base >= base {
++                continue;
++            }
++            // A list that recorded it holds a reference: not cut under it.
++            if crate::host::references(&host.texture) != 1 || host.card_bytes() == 0 {
++                continue;
++            }
++            bytes += host.card_bytes();
++            crate::texture::unstage(at as This);
++            // From `base` on at the next pass (`made`: `base.max(small)`),
++            // and no view of it replaces that copy before [`may_grow`].
++            r.host.small.store(base, Relaxed);
++            r.host.wanted.store(u32::MAX, Relaxed);
++            r.host.grown.store(true, Relaxed);
++            // On the list `grow_small` walks, so a cold texture that comes
++            // back gets its levels again once the card is under its budget.
++            SMALL.lock().unwrap_or_else(|e| e.into_inner()).push(at);
++            if let Some(old) = made.take() {
++                REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
++            }
++            drop(made);
++            // Its slots are due at the next texture pass, which makes the
++            // small copy and shows it once its upload has run.
++            crate::descriptor::host::reupload(r.data() as u64);
++            shrunk += 1;
++        }
++    }
++    if shrunk > 0 {
++        let n = COLD[0].fetch_add(shrunk, Relaxed) + shrunk;
++        COLD[1].fetch_add(bytes, Relaxed);
++        crate::reslog::touch(crate::reslog::Class::Textures, bytes);
++        crate::reslog::event(crate::reslog::Class::Textures, bytes, "cold host copies cut to their small levels");
++        crate::host::trail(|| {
++            format!(
++                "cold mips: {shrunk} idle host copies ({} MB) cut to their small levels, {n} since the start",
++                bytes >> 20
++            )
++        });
++    }
++}
++
++/// Whether host copies made small may grow back now: always, except while
++/// the card is over its budget and [`cold_mips`] is on — then the room the
++/// cold copies gave back goes to the textures the next frames ask for, not
++/// back to the ones nothing has used (which grow when the card is under its
++/// budget again).
++#[cfg(windows)]
++pub(crate) fn may_grow(memory: Option<[u64; 4]>) -> bool {
++    !cold_on() || !memory.is_some_and(|[budget, used, ..]| used > budget)
++}
++
+ /// [`textures`], or None while another thread holds the table.
+ #[cfg(windows)]
+ fn textures_now() -> Option<std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>>> {
+@@ -2121,6 +2271,18 @@ fn hosted(this: This, make: bool) -> Option<Made> {
+             KINDS[5].fetch_add(host.bytes, Relaxed);
+         }
+         KINDS[6].fetch_add(1, Relaxed);
++        // A copy the host renders to (render target, depth, UAV) is the
++        // targets' churn; one of the title's own pixels is the textures'.
++        // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | _DEPTH_STENCIL | _UNORDERED_ACCESS.
++        let class = if host.flags() & 0x7 != 0 {
++            crate::reslog::Class::Targets
++        } else {
++            crate::reslog::Class::Textures
++        };
++        crate::reslog::touch(class, host.bytes);
++        if host.bytes >= 8 << 20 {
++            crate::reslog::event(class, host.bytes, "a host copy made");
++        }
+         *made = Some((std::sync::Arc::new(host), twin));
+         // Slots the title wrote with views of it while it had no host copy
+         // are made before the next submission runs.
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index 13214058..89cefe6d 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -400,6 +400,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
+     }
+     let (buffer, _) = host.shared_buffer(size)?;
+     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
++    crate::reslog::touch(crate::reslog::Class::Buffers, size);
+     Some(buffer)
+ }
+ 
+@@ -517,6 +518,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
+     }
+     let (buffer, _) = host.shared_buffer(size)?;
+     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
++    crate::reslog::touch(crate::reslog::Class::Windows, size);
+     Some(buffer)
+ }
+ 
+@@ -1786,6 +1788,7 @@ static POOL_USED: AtomicU64 = AtomicU64::new(0);
+ /// for the big heap's, which then got another, until eight of them were
+ /// reserved (1.4 GB in run 24).
+ fn pooled(n: usize) -> Vec<u8> {
++    crate::reslog::touch(crate::reslog::Class::Snapshots, n as u64);
+     let reused = {
+         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+         POOL_USED.store(crate::host::moment(), Ordering::Relaxed);
+@@ -1815,6 +1818,7 @@ fn snapshots_kept() -> usize {
+ /// bytes in all.
+ fn give_back(v: Vec<u8>) {
+     const KEPT: usize = 512 << 20;
++    crate::reslog::touch(crate::reslog::Class::Snapshots, v.capacity() as u64);
+     let count = snapshots_kept();
+     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+     POOL_USED.store(crate::host::moment(), Ordering::Relaxed);
+@@ -6565,6 +6569,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+     let buffer = match on_card {
+         Some(buffer) => {
+             BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
++            crate::reslog::touch(crate::reslog::Class::Bvh, len);
+             buffer
+         }
+         None => host.shared_buffer(len)?.0,
+diff --git a/crates/victory-gpu/src/vram.rs b/crates/victory-gpu/src/vram.rs
+index b99c848c..3fa08054 100644
+--- a/crates/victory-gpu/src/vram.rs
++++ b/crates/victory-gpu/src/vram.rs
+@@ -208,6 +208,17 @@ fn apply(budget: u64) {
+     if last != 0 && budget.abs_diff(last) < 128 * MIB {
+         return;
+     }
++    // A move of the budget is a residency event of its own: past it the
++    // system pages, and every number this module sizes moves with it.
++    crate::reslog::touch(crate::reslog::Class::Budget, 0);
++    crate::reslog::event_text(
++        crate::reslog::Class::Budget,
++        0,
++        match last {
++            0 => format!("the card's budget first read at {} MB", budget >> 20),
++            _ => format!("the card's budget {} -> {} MB", last >> 20, budget >> 20),
++        },
++    );
+     let policy = Policy::of(tier, budget);
+     TEXTURE_ROOM_PERCENT.store(policy.texture_room_percent, Relaxed);
+     TARGETS_ROOM.store(policy.targets_room, Relaxed);
+-- 
+2.56.0.windows.2
+
