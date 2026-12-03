@@ -633,11 +633,11 @@ differs. Both are the documented limit of the bridge's stack copy, not a
 defect in the callee, and the harness cannot tell the two apart, so those
 functions and their callers stay out.
 
-The DLL is **1,337 functions, 239,130 bytes, 0 lift failures**. 1,335 of its
-function bodies are byte-identical to the body the differential passed; the
-other two (`+0x21b415d`, `+0x21b4a29`) differ only at a fall-through whose
-target is not in this DLL's table, so that jump now goes back through the
-bridge, which is exactly the path their bridge arm tested. 581 closed
+The DLL is **1,337 function bodies, 239,130 body bytes** (the file is
+1,657,846 B), **0 lift failures**. The body hashes are identical to the
+package's `m2-closed` bodies (1,337 same, 0 different; `logs/body-diff.txt`,
+from the `dll_table.c` row hashes), so the closure filter changed which
+functions are admitted, not how any admitted body lifts. 581 closed
 functions are refused: 304 of level 1 and 135 of level 2 (the funnel above),
 plus all 142 from level 3 up, which M2 does not admit.
 
@@ -669,12 +669,12 @@ entry may be installed, the image range the loader already had
 only for a `.pdata` function's entry: a DLL that names an address inside a
 function gets `null` and the DLL's trap, instead of executing whatever bytes
 are there. `cargo check -p victory-loader` is clean. The series
-0001-0164 is what main carries: 0001-0163 was checked at the previous push
-(140 patches, plain `git am --keep-cr`, exit 0) and 0164 by its author, and
-this chat's change composing with 0164 was checked on its own worktree
+0001-0164 applies plain on the pinned base `c0d38c34` (141 patches, plain
+`git am --keep-cr`, exit 0, rechecked 2026-12-02 in a scratch worktree), and
+this chat's change composing with 0164 was checked on top of that
 (`git am -3` auto-merged, then `cargo check -p victory-loader` clean).
 
-AB-RESULT
+### The A/B booking (2026-12-02)
 
 The recording ran (`bench.py ab --runs 4 --warm 1200 --window 400 --minutes 50`;
 `logs/bench-recomp-m2b.log`): the off arm measured 7.71 and 4.75 fps (80 % and
@@ -695,15 +695,13 @@ The booking before it (18:22) was void before its first measured window
 (`logs/bench-recomp-m2.log`), so no in-game comparison exists yet.
 
 
-### Where this stands (2026-12-02, measured)
+### The in-game gate (2026-12-02)
 
-IN-GAME-RESULT
-
-The in-game run is the recording above: the DLL loads (`1337 of 1337`, 0
-refused) and the off arm runs, but the recomp arm faults in the title's own
-code before its window. The failure is reproducible (2 of 2 recomp launches,
-about 44 s after launch, at two different native sites), and it is the next
-work item, not a result: bisect the admitted set with `VICTORY_RECOMP_FUNCS`,
+The gate is the booking above: the DLL loads (`1337 of 1337`, 0 refused) and
+the off arm runs, but the recomp arm faults in the title's own worker code
+before its window, reproducibly (2 of 2 recomp launches, two different native
+sites; neither is inside an admitted body). It is the next work item, not a
+result: bisect the admitted set with `VICTORY_RECOMP_FUNCS`,
 one booking per subset, using the two halves in `logs/m2-leaves.rvas` (410)
 and `logs/m2-closed.rvas` (927) first, and check the loader's nine
 replaced-function sites (`engine::small-cull`, `resolution::output`,
