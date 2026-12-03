@@ -1541,7 +1541,7 @@ stack", which the ring already records.
 
 This pass has a dump and a trail from a real fault (3.0 s in), one lifter bug
 named and fixed generally, a mismatch table from the in-game verifier on a set
-nearly three times Milestone 2's, and **no crash-free window for that set**:
+45 % larger than Milestone 2's (1,938 against 1,337), and **no crash-free window for that set**:
 the run died at 43 s, before the 1,200 + 400 frame window. The three
 mismatches above are the next functions to read; the AF-only one is probably a
 comparison artifact, the other two are not.
