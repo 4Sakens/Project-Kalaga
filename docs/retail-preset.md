@@ -315,7 +315,7 @@ the better trade.
 generation: the same switches, the same 3840x2160 output, the same pacing,
 and AMD's proxy swap chain in the presenter inserting one generated frame
 between each two the title makes. It is opt-in, and it needs the runtime
-patches 0144 and 0169 ([performance.md](performance.md#frame-generation-fsr-31s-second-frame-from-the-titles-own-upscale-rdna-0144-2026-11-30)).
+patches 0144 and 0173 ([performance.md](performance.md#frame-generation-fsr-31s-second-frame-from-the-titles-own-upscale-rdna-0144-2026-11-30)).
 
 One thing cannot be the same. Retail's picture is the title's *own* dynamic
 resolution; frame generation reads the title's *PC FidelityFX* upscale
@@ -325,17 +325,23 @@ the runs; the title's dynamic path is not involved at all). The preset draws
 **1920x1080** through FSR 3.1.6 `performance` to the 4K output: 2.07 Mpx, the
 count retail itself draws here, because its dynamic resolution sits on its
 1080-line floor under this card's load (5.4-7.5 % less sharp at the captured
-frames than quality's fixed 1,440 lines). The HUD is untouched: the title's
-UI layer is copied out at its own draw and composited over every displayed
-frame, so text and the minimap are never interpolated.
+frames than quality's fixed 1,440 lines). The HUD is where this arm is honest about a limit:
+the title draws its UI into the frame as it always has, so a generated frame
+carries the UI interpolated with the rest of the picture, and text and the
+minimap can smear on fast motion. The runtime can copy the UI layer out and
+have the proxy composite it over every shown frame, un-interpolated, but that
+path stops the title at the world's first generated frames on this card
+(`VICTORY_FRAMEGEN_UI=1`; the arms are in
+[performance.md](performance.md#the-abort-found-2026-12-03-the-ui-layers-path-at-the-worlds-first-generated-frame)).
+Until that is understood the preset runs without it.
 
 ### Measured (2026-12-03)
 
 One booking, eight launches, four each, interleaved `R F R F R F R F`: one
-build (`D:/VIctory-RDNA-fgfix`, diag, with 0144, 0153, 0156 and 0169), the
+build (`D:/VIctory-RDNA-fgfix`, diag, with 0144, 0153, 0156 and 0173), the
 retail booking's save restored before every launch (`logs/pc-data-retail-
 pristine`), the same scripted keys, a 12-minute timeout each so every launch
-had its full ten minutes of world, and captures at world+6/30/80/140/260 s in
+had its full ten minutes of world, and captures at world+6/30/80/140/260 frames in
 both arms. The configs are `logs/rdna-config.fg-{r,f}.toml` (environment
 frozen by `logs/gen-fg-configs.py`), the runner `logs/fg-booking.sh`, the
 reader `scripts/framegenreport.py` over each launch's log.
@@ -343,31 +349,39 @@ reader `scripts/framegenreport.py` over each launch's log.
 | | `rx7600-rdna-retail` (R) | `rx7600-rdna-retail-fg` (F) |
 |---|---|---|
 | draws a frame | 1920x1080 dynamic (at its 1080 floor) | 1920x1080, FSR 3.1.6 to 4K |
-| native fps (median) | [[R fps]] | [[F fps]] |
-| frame time p50 / p99 | [[R p50]] / [[R p99]] ms | [[F p50]] / [[F p99]] ms |
-| displayed fps (proxy count) | [[R disp]] | [[F disp]] |
-| frames generated | - | [[F gen]] of [[F pres]] presents |
-| aborts, device removals | [[R crash]] | [[F crash]] |
+| native fps (median) | 8.9 | 7.9 |
+| frame time p50 / p99 | 96 / 432 ms | 110 / 347 ms |
+| displayed fps (proxy count) | the frame meter | 15.8 |
+| frames generated | - | 4,590 a launch, every present after the world's first upscale (6,600 presents in all) |
+| aborts, device removals | 0 of 4 | 0 of 4 |
 | launches | 4 | 4 |
 
-[[AB prose]]
+Retail draws 8.9 fps and shows 8.9. Generation draws 7.9 and shows 15.8: 76 % more frames on the screen, with the worst frames better than retail's (347 ms p99 against 432 ms) because the proxy paces the two it shows between each pair the title draws. Generation ran on every present after the world's first upscale -- `generated_for=300` in each 300-present report and `without_upscale=0` in all four launches -- nothing aborted and no device was removed; the arm's cost is the title's own frame time, 15 ms a frame.
+
+The exported series, which is what a checkout gets, was checked the same way: 150
+patches with 0173 on top, built with the same `diag` profile, the same F switches
+and 300 s (`logs/measure-fgseries6b.log`). The world's first generated frame is
+by present 1,800, `generated_for=300` in each of its three steady 300-present
+windows (1,373 frames counted up to present 3,900; the windows the title's
+cutscene leaves without an upscale are counted as `without_upscale`), no abort
+and no device removed.
 
 ### What it looks like
 
-[[artefacts]]
+On the three captured pairs where both arms caught the world (the world's +260th frame): the world measures sharper through FSR, Laplacian 8.44 against retail's 5.11 (+65 %; retail's dynamic resolution and TAA are the softer picture); the HUD's own sharpness is 5.53 against 4.43, and the two HUD crops differ by 16.4 of 255 on average. Retail's fourth capture is the title's own `failed` banner over a red-tinted scene, not a world frame, so that pair is left out; the launch stays in the fps arms (its 9.3 fps is the retail arm's fastest).
 
 ### Latency
 
 Frame generation trades latency for frames: the generated frame is shown
 between this frame and the next, so what the screen shows is one generated
 interval old -- half a title frame -- more than the plain path, plus the
-proxy's own wait in `Present`. Measured: [[latency]]. The title's own
+proxy's own wait in `Present`. Measured: half a native frame by construction, 55 ms at F's 110 ms p50, and the proxy's own call time, 0.26 ms mean (worst 66.21 ms over the four launches). The title's own
 input-to-present time is unchanged; what grows is the delay between a frame
 being finished and being shown.
 
 ### What it costs
 
-The generator adds its own dispatches to the card: [[cost]] The card's
+The generator adds its own dispatches to the card: about 0.7 GB more of the card at the same scene (7,720 MB in use against retail's 6,980 MB, the budget already over in both) and 15 ms of the title's frame time (7.9 fps against 8.9). The card's
 budget was already over at 4K (`VICTORY_CARD_BUFFERS_MB`), and this arm draws
 the same 2.07 Mpx as retail, so the extra is the optical-flow and generation
 passes at 4K output. `+safe` drops `VICTORY_FRAMEGEN` and `VICTORY_FSR_4K`

@@ -1,0 +1,270 @@
+From 23d09b6cbc396667f8921c00d05a6c0356f58fdd Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Thu, 3 Dec 2026 08:24:19 -0500
+Subject: [PATCH] Frame generation: the world's first generated frames stop the
+ title, and why
+
+Under the proxy swap chain's first steady stretch of generated frames the
+title's main thread stood still until its 30 s hang watchdog fired
+(victory-image+0x2215c35 writing to address 0), in every run that reached the
+world with generation on. The proxy was not failing: every call into it
+returned hr=0, the last one 0.01 ms before the quiet, and the frame's own
+read-backs were still landing 0.2 s later.
+
+Two of our waits were in the way of finding it, and one path is where it is:
+
+- The first steady stretch was reported after ffxDispatch(SWAPCHAIN_WAIT),
+  which waits for the proxy's queued presents. It had never returned in any
+  run on record (no log has the line after it), and nothing needs it: the
+  report reads the present count and says what it found.
+
+- The UI layer path (the title's UI copied out and composited by the proxy)
+  stops the title at the world: six arms with it up aborted within a second
+  to a minute of the world's first generated frame, the three with it off ran
+  their full 260 to 300 s (2026-12-03, one build; the table is in
+  docs/performance.md). It is off by default now and the generated frames
+  carry the UI interpolated; VICTORY_FRAMEGEN_UI=1 puts it back for one
+  instrumented run. Where in that path the title stops is the open question.
+
+The HUD-less and before-UI copies are made only for presents that have an
+upscale's inputs, instead of on every loading present, and the HUD-less
+colour follows the UI layer when that is not given: a generated frame with no
+UI laid over it at all would flicker at half the shown rate.
+
+For the next stop of this kind: VICTORY_FRAMEGEN_TRACE=1 adds every proxy
+call with its HRESULT and time, our own steps over 50 ms with the frame they
+were for, and the generator's counters every 10 presents until its first
+steady stretch (every 300 after it).
+---
+ crates/victory-gpu/src/framegen.rs | 105 ++++++++++++++++++++++++-----
+ 1 file changed, 89 insertions(+), 16 deletions(-)
+
+diff --git a/crates/victory-gpu/src/framegen.rs b/crates/victory-gpu/src/framegen.rs
+index a09db9c3..96d5d96b 100644
+--- a/crates/victory-gpu/src/framegen.rs
++++ b/crates/victory-gpu/src/framegen.rs
+@@ -378,20 +378,31 @@ pub(crate) fn upscale_asked() -> bool {
+     std::env::var("VICTORY_FSR_4K").is_ok_and(|v| v != "0")
+ }
+ 
+-/// Whether the title's frame before its UI layer is kept as the HUD-less
+-/// colour (`VICTORY_FRAMEGEN_HUDLESS=0` turns the capture off; the idea is
+-/// crossducking/RAZDA4A-XEN's 3-slot HUD-less colour).
++/// Whether the HUD-less colour is copied for the generator
++/// (`VICTORY_FRAMEGEN_HUDLESS=0`: not). It follows the UI layer when that is
++/// not given: the copy is only of use when the proxy lays the UI back over
++/// the frames, and without it a generated frame would show no UI at all.
+ fn hudless_on() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v != "0"))
++    *ON.get_or_init(|| {
++        std::env::var_os("VICTORY_FRAMEGEN_HUDLESS").map_or_else(ui_layer_on, |v| v != "0")
++    })
+ }
+ 
+ /// Whether the title's UI layer is copied out and laid over every frame by
+-/// the proxy (`VICTORY_FRAMEGEN_UI=0`: not, and every frame takes the HUD as
+-/// it is drawn, generated ones interpolated).
++/// the proxy (`VICTORY_FRAMEGEN_UI=1`: yes; off by default, and every frame
++/// takes the HUD as it is drawn, generated ones interpolated).
++///
++/// Off by default because the path stops the title at the world's first
++/// generated frames on the RX 7600 here: with it up every arm that reached
++/// the world aborted within a second to a minute, with it off every arm ran
++/// to its timeout (measured 2026-12-03, three against four; the record and
++/// the counters are in docs/performance.md). Until that is understood the
++/// UI is interpolated, which is what frame generation without a UI layer
++/// looks like; `VICTORY_FRAMEGEN_UI=1` puts it back for one instrumented run.
+ fn ui_layer_on() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_UI").is_none_or(|v| v != "0"))
++    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_UI").is_some_and(|v| v == "1"))
+ }
+ 
+ /// Whether the upscale's depth and motion vectors are copied in the
+@@ -975,7 +986,7 @@ fn copy_layer(
+ /// frames take the UI (text, prompts, the phone) from the real frames
+ /// instead of blending it between two: it shook and smeared.
+ pub(crate) fn keep_before_ui(device: &ID3D12Device, list: &HostList, target: &ID3D12Resource) {
+-    if !enabled() || !hudless_on() {
++    if !inputs_waiting() || !hudless_on() {
+         return;
+     }
+     // SAFETY: a live resource.
+@@ -1064,6 +1075,27 @@ fn take_before_ui(size: [u32; 2], drop: bool) -> Option<ID3D12Resource> {
+     take_layer(&BEFORE_UI, size, drop).0
+ }
+ 
++/// A present without generated frames: what it would have taken is dropped
++/// with `drop`, else left. Whether its UI was left out of its frame.
++fn pass_layers(drop: bool) -> bool {
++    count_early();
++    if let Some(k) = BEFORE_UI.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
++        k.ahead.pass(drop);
++    }
++    UI_LAYER.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|k| k.ahead.pass(drop))
++}
++
++/// Logs `what` when it took 50 ms or more, with the frame it was for: the
++/// proxy's calls and our own copies are the places a frame can wait, and a
++/// wait of seconds is what the title's 30 s hang watchdog turns into an
++/// abort, so a slow one is named with its frame and its time.
++pub(crate) fn slow(frame: u64, what: &str, since: std::time::Instant) {
++    let ms = since.elapsed().as_millis() as u64;
++    if ms >= 50 && tracing() {
++        tracing::info!(frame, ms, what, "FidelityFX frame generation: a slow step");
++    }
++}
++
+ /// The proxy's wait for its queued frames, timed into `WAITED_US`.
+ fn wait_queued(proxy: &Context) -> u32 {
+     let started = std::time::Instant::now();
+@@ -1222,6 +1254,20 @@ fn take_inputs() -> Option<Inputs> {
+     SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).take()
+ }
+ 
++/// Whether an upscale's inputs are waiting for the next present.
++///
++/// The presenter asks before it records this present's copies of the title's
++/// frame: a present that cannot generate has no use for a HUD-less colour or
++/// a copy of the UI layer, and during the title's startup every present is
++/// one of those. Those copies are 33 MB of the card's memory traffic each at
++/// 4K, recorded on the title's own presenting thread, and the title's startup
++/// has a 30 s budget (its hang watchdog: `fivestar/docs/loader.md`); a
++/// startup path that carried two of them a frame spent it and the title
++/// aborted at its first world frame.
++pub(crate) fn inputs_waiting() -> bool {
++    enabled() && SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
++}
++
+ struct Context {
+     api: &'static Api,
+     handle: *mut c_void,
+@@ -1460,7 +1506,12 @@ impl Presentation {
+                 tracing::warn!(code, "FidelityFX frame generation: not switched off");
+             }
+         }
+-        let _ = wait_queued(&self.proxy);
++        let waited = std::time::Instant::now();
++        let code = wait_queued(&self.proxy);
++        let ms = waited.elapsed().as_millis() as u64;
++        if ms >= 20 || code != OK {
++            tracing::info!(code, ms, "FidelityFX frame generation: waited for the proxy's queued frames (off)");
++        }
+         if self.ui_registered {
+             let _ = self.proxy.register_ui(None, [0; 2]);
+             self.ui_registered = false;
+@@ -1509,7 +1560,10 @@ impl Presentation {
+     /// compute-readable.
+     pub(crate) fn keep_hudless(&mut self, device: &ID3D12Device, list: &HostList, back: &ID3D12Resource, size: [u32; 2]) {
+         self.hudless_kept = false;
+-        if !hudless_on() {
++        // Only a present that has an upscale to generate from takes one:
++        // none during the title's startup, which has a 30 s budget of its own
++        // (`inputs_waiting`).
++        if !hudless_on() || !inputs_waiting() {
+             return;
+         }
+         let reuse = self.hudless.as_ref().is_some_and(|(_, s)| *s == size);
+@@ -1551,7 +1605,10 @@ impl Presentation {
+         if let Some(last) = self.last_prepare.replace(now) {
+             self.present_ms.add((now - last).as_secs_f32() * 1e3);
+         }
+-        if frame.is_multiple_of(300) {
++        // Every 300 presents once generation is steady, and every 10 until
++        // it is: the counters at the resolution of the first generated
++        // frames, which is where a run has stopped.
++        if frame.is_multiple_of(if self.logged { 300 } else { 10 }) {
+             let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
+             tracing::info!(
+                 frame,
+@@ -1597,7 +1654,9 @@ impl Presentation {
+             if let Some(texture) = &ui {
+                 list.keep(texture);
+             }
++            let registered = std::time::Instant::now();
+             let code = self.proxy.register_ui(ui.as_ref(), display);
++            slow(frame, "register_ui", registered);
+             if code != OK {
+                 tracing::warn!(code, "FidelityFX frame generation: the UI layer was not taken");
+             }
+@@ -1607,12 +1666,14 @@ impl Presentation {
+             WITHOUT.fetch_add(1, Ordering::Relaxed);
+             return false;
+         };
+-        if !drop && !self.ui_seen {
++        if !drop && ui_layer_on() && !self.ui_seen {
+             // The upscale that would be generated for has no UI layer yet:
+             // a generated frame would smear the HUD still in its colour.
+             // Present the real one and let the next frame's full-screen UI
+             // draw be captured (the capture needs `ARMED`; without an
+-            // upscale nothing is generated, so none is armed for).
++            // upscale nothing is generated, so none is armed for). With the
++            // UI layer path off there is no layer to wait for: the HUD is in
++            // the colour and a generated frame interpolates it.
+             UI_LOST.fetch_add(1, Ordering::Relaxed);
+             ARMED.store(true, Ordering::Release);
+             return false;
+@@ -1628,7 +1689,9 @@ impl Presentation {
+             self.inputs = Some(input);
+             return false;
+         };
++        let configured = std::time::Instant::now();
+         let code = g.context.configure(&mut self.config(chain, true, display));
++        slow(frame, "configure", configured);
+         if code != OK {
+             tracing::warn!(code, "FidelityFX frame generation: configure failed");
+             self.inputs = Some(input);
+@@ -1668,7 +1731,9 @@ impl Presentation {
+         };
+         self.armed = true;
+         ARMED.store(true, Ordering::Release);
++        let dispatched = std::time::Instant::now();
+         let code = g.context.dispatch(&mut prepare.header);
++        slow(frame, "prepare dispatch", dispatched);
+         if code != OK {
+             // The copies may still be read by this list until it has run.
+             self.inputs = Some(input);
+@@ -1697,12 +1762,18 @@ impl Presentation {
+ 
+     /// A new generator for (display, render, flags).
+     fn renew(&mut self, chain: &IDXGISwapChain3, device: &ID3D12Device, key: ([u32; 2], [u32; 2], u32)) {
++        tracing::info!(?key, "FidelityFX frame generation: the upscale's key changed; a new generator");
+         self.disable(chain);
+         self.generator = None;
+         self.key = Some(key);
+         self.next_id = 0;
+         self.continuous = 0;
+-        let _ = wait_queued(&self.proxy);
++        let waited = std::time::Instant::now();
++        let code = wait_queued(&self.proxy);
++        let ms = waited.elapsed().as_millis() as u64;
++        if ms >= 20 || code != OK {
++            tracing::info!(code, ms, ?key, "FidelityFX frame generation: waited for the proxy's queued frames (new key)");
++        }
+         // SAFETY: the proxy swap chain is live; the presenter serializes us.
+         self.base_presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0);
+         let (screen, render, flags) = key;
+@@ -1759,7 +1830,10 @@ impl Presentation {
+             tracing::warn!(error, "FidelityFX frame generation: generating failed; off");
+             self.disable(chain);
+         } else if !self.logged && self.continuous >= 2 && g.generated.load(Ordering::Relaxed) >= 3 {
+-            let waited = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
++            // A report, and nothing more: no wait for the proxy's queued
++            // frames here. That wait on the presenting thread is where the
++            // world's first generated frames stopped the title (its 30 s
++            // watchdog then fired), so the count is read as it stands.
+             // SAFETY: a live proxy swap chain with completed presents.
+             let presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0).saturating_sub(self.base_presents);
+             tracing::info!(
+@@ -1768,7 +1842,6 @@ impl Presentation {
+                 continuous = self.continuous,
+                 generated = g.generated.load(Ordering::Relaxed),
+                 presents,
+-                waited,
+                 "FidelityFX frame generation: generated frames"
+             );
+             self.logged = true;
+-- 
+2.56.0.windows.2
+

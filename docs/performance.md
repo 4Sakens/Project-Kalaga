@@ -1660,10 +1660,11 @@ The runtime has an opt-in path for a generated frame between the ones the
 title makes (`VICTORY_FRAMEGEN=1`, off by default). AMD's FidelityFX frame
 generation runs as a proxy swap chain in the presenter: the title still
 renders, streams and reacts at its own rate, and the screen receives two
-frames for each one it makes. The title used to abort under it, at its startup
-hang watchdog, before any frame was generated; that is fixed ("The abort,
-fixed: the proxy's loading presents waited a refresh each" below), and the
-preset that uses it is `rx7600-rdna-retail-fg` ([retail-preset.md](retail-preset.md)).
+frames for each one it makes. The title used to abort under it, at its own
+startup hang watchdog, once generation had produced its first frames; what
+stops it is found below ("The abort, found"), and the preset that uses it,
+`rx7600-rdna-retail-fg`, runs without the one path that still stops it
+([retail-preset.md](retail-preset.md)).
 
 ### What it needs, and why the switches travel together
 
@@ -1705,32 +1706,34 @@ says "FSR 3.1 by itself on cards that are not RX 9000").
   `ffxCreateContext`'s frame-generation swap chain on
   `amd_fidelityfx_framegeneration_dx12.dll`, configures the generator's
   3.1.7 provider, and presents through it: `Present(1, 0)` on a present that
-  was given a frame to generate, `Present(0, DXGI_PRESENT_ALLOW_TEARING)` on
-  one that was not (the title's loading screens and every present before its
-  first upscale), which is what keeps the startup as fast as the plain path
-  ("The abort, fixed" below). Its `Present` is where FSR inserts the
+  was given a frame to generate, and the title's own flags on one that was not
+  (the loading screens and every present before its first upscale). Its
+  `Present` is where FSR inserts the
 generated frame and paces both.
-- **The HUD is never interpolated.** The title lays its interface over the
-  frame in one full-screen premultiplied layer (`HostPipeline::over`, a
-  three-vertex draw). At that draw the target as it is *before* it is copied
-  as the HUD-less colour, the layer is copied to an RGBA8 texture, the draw
-  is left out of the frame, and the layer goes to the proxy
-  (`RegisterUiResource`) to be composited over both the real and the
-  generated frame. Subtitles, the minimap, health and menus are meant to
-  reach every displayed frame as the title drew them; no frame has been
-  displayed yet, so this is the design, not an observation. A present that
-  cannot generate still registers the layer, so its HUD is not lost either.
-- **The frame before the UI is the generated frame's colour.** The presenter
-  also keeps the back buffer before its own diagnostics panel is drawn
-  (`VICTORY_FRAMEGEN_HUDLESS=0` turns both off), so that panel is not
-  blended between two frames either; while frames are being generated the
-  panel is left off.
+- **The HUD: interpolated by default, composited on request.** The title lays
+  its interface over the frame in one full-screen premultiplied layer
+  (`HostPipeline::over`, a three-vertex draw). With `VICTORY_FRAMEGEN_UI=1` the
+  target as it is *before* that draw is copied as the HUD-less colour, the
+  layer is copied to an RGBA8 texture, the draw is left out of the frame, and
+  the layer goes to the proxy (`RegisterUiResource`) to be composited over both
+  the real and the generated frame: subtitles, the minimap, health and menus
+  reach every displayed frame as the title drew them. That path stops the
+  title at the world's first generated frames on this card ("The abort,
+  found" below), so it is off by default: the title draws its UI into the frame
+  as it always has, and the generated frames carry it interpolated. Text and
+  the minimap can smear on fast motion; that is the cost of the default until
+  the path is fixed.
+- **The HUD-less colour follows it.** `VICTORY_FRAMEGEN_HUDLESS` (unset: on
+  only when the UI layer path is on) copies the frame before the title's UI —
+  and, failing that, the back buffer before the presenter's own panel — as the
+  colour generation reads, so the generated frames can be built without the
+  interface. With the UI layer path off it is off too: a generated frame with
+  no UI laid over it at all would flicker at half the shown rate.
 
-If no full-screen UI draw has been found yet, no frame is generated: the real
-frame is presented with its HUD, and the counters say so. A run in which the
-layer is never found is a run with frame generation effectively off, not one
-with a smeared HUD. `VICTORY_FRAMEGEN_UI=0` asks for the opposite (the HUD
-interpolated), for looking at what the generator does with it.
+A present that has no upscale's inputs waiting does not generate: the real
+frame is presented with its HUD and the counters say so (`without_upscale`). A
+present that cannot generate still registers the UI layer when the path is on,
+so its HUD is not lost either.
 
 ### Switches
 
@@ -1739,8 +1742,8 @@ interpolated), for looking at what the generator does with it.
 | `VICTORY_FRAMEGEN=1` | off | frame generation (alias `VICTORY_FIDELITYFX_FRAMEGEN=1`) |
 | `VICTORY_FSR_4K` | off | the title's FidelityFX upscale, whose dispatch carries the inputs; required |
 | `VICTORY_FSR_VERSION` | `3.1` | `3.1` FSR 3.1.6 (this card), `4` the ML upscaler (RX 9000) |
-| `VICTORY_FRAMEGEN_HUDLESS=0` | on | stop keeping the title's pre-UI colour and our pre-panel buffer |
-| `VICTORY_FRAMEGEN_UI=0` | on | stop taking the UI layer; generated frames then interpolate the HUD |
+| `VICTORY_FRAMEGEN_HUDLESS=0` | follows the UI layer | stop keeping the title's pre-UI colour and our pre-panel buffer (unset: kept only when the UI layer path is on) |
+| `VICTORY_FRAMEGEN_UI=1` | off | take the UI layer out and composite it over every frame; stops the title at the world's first generated frames (below), so off |
 | `VICTORY_FRAMEGEN_UI_DROP=1` | off | a present without generated frames drops the layer copies made for it |
 | `VICTORY_FRAMEGEN_INPUTS=0` | on | read depth/motion at the present instead of copying them in the upscale's list |
 | `VICTORY_FRAMEGEN_AHEAD` | `2` | the most presents a kept layer copy may wait for (1-4); one copy is reused once taken |
@@ -1749,7 +1752,9 @@ interpolated), for looking at what the generator does with it.
 
 The launcher side is opt-in twice: the preset
 `rx7600-rdna-framegen-6core` is the quality preset plus FSR 4K and frame
-generation, and `kalaga launch --framegen` adds the two switches to any preset
+generation, `rx7600-rdna-retail-fg` is retail's picture with it on
+([retail-preset.md](retail-preset.md#frame-generation-on-the-retail-picture-rx7600-rdna-retail-fg)),
+and `kalaga launch --framegen` adds the two switches to any preset
 (Series X, the console FSR needs). `+safe` drops both switches, so a crashed
 run is retried without frame generation.
 
@@ -1769,8 +1774,8 @@ proxy's own present count, generated frames included.
 ### The first runs (2026-11-30): no generated frame yet, and why (fixed above)
 
 The port was built and unit-tested, but these runs put no generated frame on
-screen; the abort they found is fixed in "The abort, fixed" above, and this
-section stays as the record of what the abort was not. The runs used the
+screen; what they found is not what the trace showed, and this section stays as
+the record of what the abort was not ("The abort, found" below). The runs used the
 diag build of 2026-11-30 17:59; patch 0144 is the same code plus one later
 move of the arming guard below the input check (the proxy swap chain is
 untouched by it). The quality preset (`VICTORY_FSR_4K=quality`, 4K output at
@@ -1894,54 +1899,61 @@ budget, not in what is ported.
 The tracer is off unless asked for; every run that does not ask for it is the
 code 0144 shipped plus the fix below.
 
-### The abort, fixed: the proxy's loading presents waited a refresh each (2026-12-03)
+### The abort, found (2026-12-03): the UI layer's path, at the world's first generated frame
 
-The trace ran (2026-12-03 02:36, the 15-minute booking, the config it was
-queued with) and landed on **row 6**, with the rows above it ruled out by it:
+The trace ran (2026-12-03 02:36) and the rows above are ruled out by it:
 
 - At the account picker the proxy took **2,155 presents**, every `proxy call
   out hr=0`, none taking 200 ms: the proxy alone does not block and does not
   fail.
-- The world's first upscale ran at 02:37:39 (`FidelityFX 4 recorded the
-  title's temporal dispatch render=[2560, 1440] output=[3840, 2160]`), the
-  proxy presented frames 1776 and 1777, and **0.22 s later** the title was at
-  `victory-image+0x23cf683` through `+0x2215c35`: its watchdog, writing to
-  address 0 from its own crash callback.
+- The world's first upscale ran at 02:37:39, the proxy presented frames 1776
+  and 1777, and **0.2 s later** the title was at `victory-image+0x23cf683`
+  through `+0x2215c35`: its hang watchdog, writing to address 0 from its own
+  thread, thirty seconds after the main thread last moved.
 
-The control is the same build, preset, save, keys and config with
-`VICTORY_FRAMEGEN=0` (`logs/rdna-config.fgfix-base.toml`): it reached the world
-**74 s** after its launch and ran it at 2.0 fps for the rest of its booking
-with no exception. The frame-generated run reached the world **107 s** after
-its launch: 33 s later. It presented **1,900 frames** through the proxy on the
-way (the proxy's own `GetLastPresentCount`), and 1,900 presents waiting
-16.7 ms each (one refresh, 60 Hz) is **31.7 s**. That is the 33 s, one present
-at a time, on the title's own presenting thread, and the title's startup has
-30 s (its hang watchdog: everything up to its first world heartbeat). Nothing
-blocked and nothing failed: the proxy's `Present` is where the loading frames
-waited, and the watchdog's last loading heartbeat was 30 s old by the time the
-world's first frame would have written one.
+The same build with the proxy made and generation off (`VICTORY_FRAMEGEN=0`)
+reached the world at 74 s and ran it clean for the rest of its booking:
+generation is what stops it, not the proxy. Two waits of ours had hidden where:
+the report of the first steady stretch was made after an
+`ffxDispatch(SWAPCHAIN_WAIT)` that waits for the proxy's queued presents and, on
+record, never returned, so the last line of every stopped run was the present
+before it; and the generated frames were counted from that same report.
 
-The fix, patch 0169:
+The arms that followed (one build, the same save, every run 260 or 300 s, world
+at ~74 s; `logs/measure-fgdiag2.log` to `logs/measure-fgdiag5.log`):
 
-- **A present with nothing to generate is shown at once.** A present that was
-  not given an upscale to generate from passes
-  `Present(0, DXGI_PRESENT_ALLOW_TEARING)`, which the proxy forwards to its
-  real chain; a generated present stays `Present(1, 0)`, the proxy's own
-  pacing. The chain is created able to tear whenever frame generation is on —
-  `VICTORY_TEARING` keeps its meaning for the plain path, and a loading screen
-  that tears is a static picture — and a refused tearing present falls back to
-  the next refresh for the rest of the run.
-- **A third buffer** for the application-facing chain (`FRAMEGEN_BUFFERS`, the
-  count AMD's own frame generation sample uses): with two, a present can wait
-  for the buffer the proxy is holding.
-- **The HUD-less and before-UI copies are made only for a present that has an
-  upscale's inputs** (`framegen::inputs_waiting`): the title's startup presents
-  carry none, and at 4K each copy is 33 MB of the card's traffic on the
-  presenting thread.
+| arm | switches | outcome |
+|---|---|---|
+| default | HUD-less and UI layer both on | aborted 3 s into the world (frame 1765) |
+| c2 | `VICTORY_READ_BACK=0` | aborted (frame 1794) |
+| d2 | `VICTORY_FRAMEGEN_INPUTS=0` | aborted (frame 1746) |
+| f1 | `VICTORY_FRAMEGEN_FENCE_WAIT=1` | aborted (frame 1774) |
+| h2 | `VICTORY_FRAMEGEN_HUDLESS=0` | aborted (frame 1840) |
+| h1 | `VICTORY_FRAMEGEN_UI=0` | ran its full 260 s (frame 2057) |
+| e2 | `VICTORY_FRAMEGEN_UI=0 VICTORY_FRAMEGEN_HUDLESS=0` | ran its full 260 s (frame 2193) |
+| e3 | the same | ran its full 300 s (frame 2173) |
 
-With the fix the title reaches the world at the same 74 s as the plain path
-and generates frames there: the measured runs, the preset and what it looks
-like are in [retail-preset.md](retail-preset.md#frame-generation-on-the-retails-picture-rx7600-rdna-retail-fg).
+Every arm with the UI layer path up aborted; every arm with it off ran its full
+time. The title's read-backs (c2), the copies of its depth and motion (d2), the
+fence wait (f1) and the HUD-less colour (h2, h1) are each ruled out by an arm
+that dropped or kept it. With the wait gone, generation is counted where it
+happens and says so: `generated frames frame=1774 rendered=3 continuous=2
+generated=3 presents=4`, 8 s after the world's first upscale, then
+`generated_for=300` over 300 presents at frame 2100.
+
+What is still open is where in the UI layer path the title stops. It is not the
+copy of the layer (h1 keeps the HUD-less path's copies and runs), not the draw
+left out (with the path off the title draws its UI as it always has), and not
+one of the proxy's calls (every one returns). The candidates left are the
+proxy's composition of our UI texture, the per-present `ffxConfigure` that
+names it, and the state our copy leaves it in; `VICTORY_FRAMEGEN_UI=1` puts the
+path back for one instrumented run, and `ui_layers`, `ui_lost`, `ui_early` and
+the tracer's per-call lines are what will name it.
+
+Until then the preset runs the title's own UI in the frame and the generated
+frames carry it interpolated, and the HUD-less colour follows the UI layer
+(`VICTORY_FRAMEGEN_HUDLESS` unset: on only with the UI path), because a
+generated frame with no UI over it at all flickers at half the shown rate.
 
 `VICTORY_FRAMEGEN` stays off by default, so no run that does not ask for it is
 affected — the FSR 4K runs above are the same build and preset without it. The
@@ -1949,8 +1961,8 @@ measured arms (native fps, displayed fps, frame-time p99, the motion captures
 and the latency frame generation adds) are in
 [retail-preset.md](retail-preset.md#measured-2026-12-03).
 
-The whole tracked series ([[SERIES]] patch files, highest 0169) applies in
-order on `c0d38c34` with plain `git am --keep-cr` (`logs/series-fgfix6.out`,
+The whole tracked series (150 patch files, highest 0173) applies in
+order on `c0d38c34` with plain `git am --keep-cr` (`logs/series-fgfix7.out`,
 `am exit=0`). The
 runtime's unit tests are flaky, not red: the same commit `f87fd7aa` gives 535 of 537 on one
 run (`logs/test-fgfix6.log`) and **537 passed, 0 failed, 39 ignored** on another

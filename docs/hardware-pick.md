@@ -61,6 +61,7 @@ trying.
 | `rx7600-rdna` | VIctory-RDNA | Series S; its `rdna-preset.json` base + fast (renderer patches, in-place buffers, residency); 5 GB texture cap (**recommended start**) |
 | `rx7600-rdna-quality` | VIctory-RDNA | Series X at native 1080p; 4.5 GB texture cap |
 | `rx7600-rdna-retail` | VIctory-RDNA | the retail Series X picture: 4K output with the title's own dynamic resolution (1080-1440 lines) and its own upscaler (`VICTORY_RENDER_SCALE_MIN=0.5`, rdna 0153); the quality preset's switches and caps. **Measured: 9.9 fps against quality's 7.2** (two launches each, interleaved), with the world 5.4-7.5 % softer at the captured frames and the HUD the same size and place (2.1-2.6 % mean difference, mostly the water behind it); `docs/retail-preset.md` |
+| `rx7600-rdna-retail-fg` | VIctory-RDNA | `rx7600-rdna-retail` plus FSR 3.1 frame generation: the title's PC FidelityFX `performance` upscale (1920x1080 to the same 4K output) is handed to AMD's generator (`VICTORY_FRAMEGEN=1`, `VICTORY_FRAMEGEN_UI=0`, `VICTORY_FRAMEGEN_HUDLESS=0`); the UI in generated frames is interpolated ([retail-preset.md](retail-preset.md)) |
 | `rx7600-rdna-safe` | VIctory-RDNA | Series S; base + safe |
 | `rx7600-belobug` | Belobug | Series S; the switches Belobug's `scripts\play.ps1` uses |
 | `rx7600-belobug-quality` | Belobug | Series X profile drawn at native 1080p (`VICTORY_OUTPUT=1920x1080` + `VICTORY_RENDER_SCALE=1.0`; without the scale the title draws 1280x720 and upscales): sharpest picture, most VRAM |

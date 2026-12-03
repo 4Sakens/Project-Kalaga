@@ -124,6 +124,12 @@ class SwitchesTest(unittest.TestCase):
         self.assertEqual(retail.env["VICTORY_FSR_4K"], "performance")
         self.assertEqual(retail.env["VICTORY_OUTPUT"], "3840x2160")
         self.assertEqual(retail.env["VICTORY_TEARING"], "0")
+        # The UI layer's copy and the proxy's composition of it stop the title
+        # at the world's first generated frames on the RX 7600 here
+        # (docs/performance.md): the title draws its own UI into the frame and
+        # the generated ones carry it interpolated.
+        self.assertEqual(retail.env["VICTORY_FRAMEGEN_UI"], "0")
+        self.assertEqual(retail.env["VICTORY_FRAMEGEN_HUDLESS"], "0")
         self.assertNotIn("VICTORY_RENDER_SCALE", retail.env)
         self.assertNotIn("VICTORY_RENDER_SCALE_MIN", retail.env)
         # Every other preset leaves frame generation off.

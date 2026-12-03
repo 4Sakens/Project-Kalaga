@@ -207,6 +207,15 @@ _SERIES_X_4K_FSR = {k: v for k, v in _SERIES_X_4K.items() if k != "VICTORY_RENDE
 _RETAIL_FG = {
     "VICTORY_FSR_4K": "performance",
     "VICTORY_FRAMEGEN": "1",
+    # The UI layer's copy and the proxy's composition of it stop the title at
+    # the world's first generated frames on this card (every arm with the UI
+    # path up aborted, every arm with it off ran its full booking;
+    # docs/performance.md). With it off the title draws its UI as it always
+    # has, into the frame, and a generated frame carries it interpolated.
+    "VICTORY_FRAMEGEN_UI": "0",
+    # The same for the HUD-less colour: with the UI in the frame there is
+    # nothing to composite, and the colour generation reads is the frame's.
+    "VICTORY_FRAMEGEN_HUDLESS": "0",
 }
 
 # How it plays, for every VIctory-RDNA and Belobug preset:
@@ -458,7 +467,7 @@ PRESETS: dict[str, Preset] = {
             console="series-x",
             # Retail's switches, output and pacing, at the 1080-line floor
             # retail itself shows here, with AMD's proxy swap chain inserting
-            # one frame between each two (docs/frame-generation.md).
+            # one frame between each two (docs/retail-preset.md).
             env={**_RDNA_QUALITY_ENV, **_SERIES_X_4K_FSR, **_RETAIL_PACING, **_RETAIL_FG},
         ),
         Preset(
