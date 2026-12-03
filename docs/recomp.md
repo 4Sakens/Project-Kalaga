@@ -1379,8 +1379,9 @@ One handler, not two: the loader's crash reporter
 (`crates/victory-loader/src/crash.rs`, which already owns the vectored handler
 and `SetUnhandledExceptionFilter`) calls `recomp::crash::on_fault(info,
 unhandled)` from `report`. A title that installs its own unhandled filter
-later replaces that filter, and the dump then sees first-chance faults only —
-which is what the verify run's 43-second fault recorded. The ring is 64 threads × 64
+later replaces that filter: the dump then has only first-chance faults to go
+on, and it writes those only for faults in code we own — so at 43 s it wrote
+none. The ring is 64 threads × 64
 entries and lock-free; an entry is a thread-local look up and two stores. The
 stack walk is `RtlLookupFunctionEntry`/`RtlVirtualUnwind` with a leaf fallback,
 on a 64-byte-aligned copy of the context (`GetThreadContext` answers
@@ -1393,7 +1394,8 @@ One `gameslot` run of the 13,501-function legacy DLL
 after the fault, `logs/crash-hunt-run1.log`, game log
 `logs/victory-20261202-221220.log`. It loads with **0 refused** at
 03:12:26.370 and the dump's own stamp is 03:12:29 (its files' mtimes
-03:12:29.415 and .811) — **3.3 s after install**, in the title's own code. The report is
+03:12:29.415 and .811) — **3.0 s to the report, 3.4 s to the minidump**, in the
+title's own code. The report is
 `logs/crash-dumps/crash-28348-1796267549.txt` (2,103 lines) beside the 1.15 MB
 `.dmp`:
 
@@ -1402,14 +1404,14 @@ after the fault, `logs/crash-hunt-run1.log`, game log
 | exception | `0xc0000005`, **read at `0xe`** |
 | thread | 29276, of **83 seen, 82 with a context** |
 | rip | title `image+0x56edab` = `mov 0xe(%rax),%al`, **`rax=0`** |
-| last recompiled exit | `image+0x4daa2e0`, `rax=0x33d6bf95` (0.1 as a float), then `fault at 0xe` |
+| last recompiled exit | `image+0x4daa2e0`, `rax=0x33d6bf95` (1e-7 s, 0.1 µs, as a float32), then `fault at 0xe` |
 | stack | `#00 +0x56edab #01 +0x258e252 #02 +0x1def3d3 #03 +0x1dee5b2 #04 +0x275b3d1 #05 +0x21b901a #06 +0x63e78 #07 +0x4eaa05a #08 +0x221c29c #09 +0x2215eca` |
-| trail | 16,982 calls on that thread; its last 64 include `0x55b2600` ×11, `0x5520ac0` ×8, `0x5305ee0` ×7, then `0x1331670`, `0x1fb2260`, `0x1fb22a0`, `0x28c8c90` (`rax=0xff`) and `0x4daa2e0` (`rax=0x33d6bf95`), then `fault at 0xe` |
+| trail | 16,982 entries on that thread (every call writes an enter and an exit, so about 8,491 calls); its last 64 include `0x55b2600` ×11, `0x5520ac0` ×8, `0x5305ee0` ×7, then `0x1331670`, `0x1fb2260`, `0x1fb22a0`, `0x28c8c90` (`rax=0xff`) and `0x4daa2e0` (`rax=0x33d6bf95`), then `fault at 0xe` |
 
 Two things the dump settles. First, the fault is a null object plus a field
 offset, not a wild pointer: `rax` is 0 at the read. Second, **no recompiled
 function is on the faulting stack**: the last one entered, `0x4daa2e0`,
-*returned* (`rax=0x33d6bf95`, 0.1 as a float) before the fault. That does not
+*returned* (`rax=0x33d6bf95`, 1e-7 s as a float32) before the fault. That does not
 prove a recompiled call caused the fault — one dump cannot separate our data
 from the title's own bug — but it does prove no instruction of ours was
 executing, which is why every "where does it fault" answer so far was title
@@ -1497,7 +1499,7 @@ each on its first mismatch:
 
 | function | what differs | inputs, from the report |
 | --- | --- | --- |
-| `0x21c21d0` | `ymm3`, `ymm4`, `ymm5` bits 1–2: `02…` expected, `06…` got | `rax=0x7ffa49287ff0 rcx=0x7ffa49288100 rdx=0x7ffa482e66f0 rbx=0x1 r8=0xd0 r9=0xe0 flags=0x44` |
+| `0x21c21d0` | `ymm3`, `ymm4`, `ymm5` bit 2: `02…` expected, `06…` got | `rax=0x7ffa49287ff0 rcx=0x7ffa49288100 rdx=0x7ffa482e66f0 rbx=0x1 r8=0xd0 r9=0xe0 flags=0x44` |
 | `0x129b750` | `rax`, `rcx`, `rdx`, `r11` (three different pointers) and `r8` `0x60` vs `0x1` | `rax=0x7ffa486661c0 rcx=0xd147f9c50 rdx=0xd147f9c50 rbx=0xd147f9c38 rsi=0xd147f9c38 rdi=0xd147f9ba0 r8=0x1 r9=0x0 flags=0x44` |
 | `0x147b960` | flags `0x14` -> `0x4`: **AF cleared**, nothing else | `rax=0x0 rcx=0x7ffa4963db88 rdx=0xa69693e6 r8=0xd03f94858 r9=0x8 flags=0x44` |
 
@@ -1537,7 +1539,7 @@ stack", which the ring already records.
 
 ### Where this stands
 
-This pass has a dump and a trail from a real fault (3.3 s in), one lifter bug
+This pass has a dump and a trail from a real fault (3.0 s in), one lifter bug
 named and fixed generally, a mismatch table from the in-game verifier on a set
 nearly three times Milestone 2's, and **no crash-free window for that set**:
 the run died at 43 s, before the 1,200 + 400 frame window. The three
