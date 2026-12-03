@@ -455,7 +455,8 @@ class LaunchTests(TempCase):
         # measured faster on the 6-core 5600X; bestlight is quality's env
         # plus the ray-tracing switches.
         sized = lambda name: name.endswith("-6core") or name in (
-            "rx7600-rdna-quality", "rx7600-rdna-retail", "rx7600-rdna-bestlight"
+            "rx7600-rdna-quality", "rx7600-rdna-retail", "rx7600-rdna-retail-fg",
+            "rx7600-rdna-bestlight"
         )
         for name, preset in presets.PRESETS.items():
             env = presets.environment(preset)
@@ -475,7 +476,8 @@ class LaunchTests(TempCase):
                 want = "4608" if preset.console == "series-x" else "5120"
                 self.assertEqual(env.get("VICTORY_TEXTURE_BUDGET_MB"), want, name)
                 if name in (
-                    "rx7600-rdna-quality", "rx7600-rdna-retail", "rx7600-rdna-bestlight"
+                    "rx7600-rdna-quality", "rx7600-rdna-retail", "rx7600-rdna-retail-fg",
+                    "rx7600-rdna-bestlight"
                 ):
                     self.assertNotIn("VICTORY_CARD_BUFFERS_MB", env, name)
                 else:

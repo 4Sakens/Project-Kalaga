@@ -308,3 +308,67 @@ Quality stays one line away for stills. If the user would rather keep the
 fixed 1,440-line world and accept 7 fps, quality is the answer instead --
 but on this PC the 5-7 % of sharpness buys 28-48 % of frame rate, which is
 the better trade.
+
+## Frame generation on the retail picture: `rx7600-rdna-retail-fg`
+
+`rx7600-rdna-retail-fg` is `rx7600-rdna-retail` plus AMD's FSR 3.1 frame
+generation: the same switches, the same 3840x2160 output, the same pacing,
+and AMD's proxy swap chain in the presenter inserting one generated frame
+between each two the title makes. It is opt-in, and it needs the runtime
+patches 0144 and 0169 ([performance.md](performance.md#frame-generation-fsr-31s-second-frame-from-the-titles-own-upscale-rdna-0144-2026-11-30)).
+
+One thing cannot be the same. Retail's picture is the title's *own* dynamic
+resolution; frame generation reads the title's *PC FidelityFX* upscale
+(`VICTORY_FSR_4K`), and that path takes the preset's fixed render scale (the
+FSR dispatch asked 2560x1440 at `quality` and 1920x1080 at `performance` in
+the runs; the title's dynamic path is not involved at all). The preset draws
+**1920x1080** through FSR 3.1.6 `performance` to the 4K output: 2.07 Mpx, the
+count retail itself draws here, because its dynamic resolution sits on its
+1080-line floor under this card's load (5.4-7.5 % less sharp at the captured
+frames than quality's fixed 1,440 lines). The HUD is untouched: the title's
+UI layer is copied out at its own draw and composited over every displayed
+frame, so text and the minimap are never interpolated.
+
+### Measured (2026-12-03)
+
+One booking, eight launches, four each, interleaved `R F R F R F R F`: one
+build (`D:/VIctory-RDNA-fgfix`, diag, with 0144, 0153, 0156 and 0169), the
+retail booking's save restored before every launch (`logs/pc-data-retail-
+pristine`), the same scripted keys, a 12-minute timeout each so every launch
+had its full ten minutes of world, and captures at world+6/30/80/140/260 s in
+both arms. The configs are `logs/rdna-config.fg-{r,f}.toml` (environment
+frozen by `logs/gen-fg-configs.py`), the runner `logs/fg-booking.sh`, the
+reader `scripts/framegenreport.py` over each launch's log.
+
+| | `rx7600-rdna-retail` (R) | `rx7600-rdna-retail-fg` (F) |
+|---|---|---|
+| draws a frame | 1920x1080 dynamic (at its 1080 floor) | 1920x1080, FSR 3.1.6 to 4K |
+| native fps (median) | [[R fps]] | [[F fps]] |
+| frame time p50 / p99 | [[R p50]] / [[R p99]] ms | [[F p50]] / [[F p99]] ms |
+| displayed fps (proxy count) | [[R disp]] | [[F disp]] |
+| frames generated | - | [[F gen]] of [[F pres]] presents |
+| aborts, device removals | [[R crash]] | [[F crash]] |
+| launches | 4 | 4 |
+
+[[AB prose]]
+
+### What it looks like
+
+[[artefacts]]
+
+### Latency
+
+Frame generation trades latency for frames: the generated frame is shown
+between this frame and the next, so what the screen shows is one generated
+interval old -- half a title frame -- more than the plain path, plus the
+proxy's own wait in `Present`. Measured: [[latency]]. The title's own
+input-to-present time is unchanged; what grows is the delay between a frame
+being finished and being shown.
+
+### What it costs
+
+The generator adds its own dispatches to the card: [[cost]] The card's
+budget was already over at 4K (`VICTORY_CARD_BUFFERS_MB`), and this arm draws
+the same 2.07 Mpx as retail, so the extra is the optical-flow and generation
+passes at 4K output. `+safe` drops `VICTORY_FRAMEGEN` and `VICTORY_FSR_4K`
+for a retry after a crash.

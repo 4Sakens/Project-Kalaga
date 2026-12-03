@@ -115,9 +115,20 @@ class SwitchesTest(unittest.TestCase):
         # The FSR profile sets the render size; the title's own upscaler's
         # scale constant is left alone.
         self.assertNotIn("VICTORY_RENDER_SCALE", preset.env)
+        # Retail's picture with frame generation: the same switches and 4K
+        # output, at the fixed scale FSR's path takes (performance = 1920x1080,
+        # where retail's dynamic resolution sits on this card).
+        retail = presets.get("rx7600-rdna-retail-fg")
+        self.assertEqual(retail.console, "series-x")
+        self.assertEqual(retail.env["VICTORY_FRAMEGEN"], "1")
+        self.assertEqual(retail.env["VICTORY_FSR_4K"], "performance")
+        self.assertEqual(retail.env["VICTORY_OUTPUT"], "3840x2160")
+        self.assertEqual(retail.env["VICTORY_TEARING"], "0")
+        self.assertNotIn("VICTORY_RENDER_SCALE", retail.env)
+        self.assertNotIn("VICTORY_RENDER_SCALE_MIN", retail.env)
         # Every other preset leaves frame generation off.
         for name in presets.PRESETS:
-            if name != "rx7600-rdna-framegen-6core":
+            if name not in ("rx7600-rdna-framegen-6core", "rx7600-rdna-retail-fg"):
                 self.assertNotIn("VICTORY_FRAMEGEN", presets.get(name).env, name)
 
     def test_the_safe_variant_drops_frame_generation(self):

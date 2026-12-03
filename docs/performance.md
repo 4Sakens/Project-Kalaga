@@ -1657,11 +1657,13 @@ both arms, same preset, no missing or stale texture, no geometry left out.
 ## Frame generation: FSR 3.1's second frame, from the title's own upscale (rdna 0144, 2026-11-30)
 
 The runtime has an opt-in path for a generated frame between the ones the
-title makes (`VICTORY_FRAMEGEN=1`, off by default). **It has not put one on
-screen yet** — the title aborts under the proxy swap chain, see "What runs so
-far" below. AMD's FidelityFX frame generation runs as a proxy swap chain in
-the presenter: the title still renders, streams and reacts at its own rate,
-and the screen is meant to receive about two frames for each one it makes.
+title makes (`VICTORY_FRAMEGEN=1`, off by default). AMD's FidelityFX frame
+generation runs as a proxy swap chain in the presenter: the title still
+renders, streams and reacts at its own rate, and the screen receives two
+frames for each one it makes. The title used to abort under it, at its startup
+hang watchdog, before any frame was generated; that is fixed ("The abort,
+fixed: the proxy's loading presents waited a refresh each" below), and the
+preset that uses it is `rx7600-rdna-retail-fg` ([retail-preset.md](retail-preset.md)).
 
 ### What it needs, and why the switches travel together
 
@@ -1703,8 +1705,11 @@ says "FSR 3.1 by itself on cards that are not RX 9000").
   `ffxCreateContext`'s frame-generation swap chain on
   `amd_fidelityfx_framegeneration_dx12.dll`, configures the generator's
   3.1.7 provider, and presents through it: `Present(1, 0)` on a present that
-  was given a frame to generate (`0` otherwise). Its `Present` is where FSR
-  inserts the generated frame and paces both.
+  was given a frame to generate, `Present(0, DXGI_PRESENT_ALLOW_TEARING)` on
+  one that was not (the title's loading screens and every present before its
+  first upscale), which is what keeps the startup as fast as the plain path
+  ("The abort, fixed" below). Its `Present` is where FSR inserts the
+generated frame and paces both.
 - **The HUD is never interpolated.** The title lays its interface over the
   frame in one full-screen premultiplied layer (`HostPipeline::over`, a
   three-vertex draw). At that draw the target as it is *before* it is copied
@@ -1761,10 +1766,11 @@ lines carry `without_upscale`, `ui_lost`, `ui_early`, `inputs_not_kept` and
 `FidelityFX frame generation: N frames shown in ... (X fps displayed)` is the
 proxy's own present count, generated frames included.
 
-### What runs so far (2026-11-30): no generated frame yet
+### The first runs (2026-11-30): no generated frame yet, and why (fixed above)
 
-The port is built and unit-tested, but it has not put a generated frame on
-screen, and this section says so rather than a number. The runs used the
+The port was built and unit-tested, but these runs put no generated frame on
+screen; the abort they found is fixed in "The abort, fixed" above, and this
+section stays as the record of what the abort was not. The runs used the
 diag build of 2026-11-30 17:59; patch 0144 is the same code plus one later
 move of the arming guard below the input check (the proxy swap chain is
 untouched by it). The quality preset (`VICTORY_FSR_4K=quality`, 4K output at
@@ -1885,19 +1891,67 @@ Neither upstream port special-cases the title's first frames (checked
 the title stopped presenting by itself, the fix is in the title's startup
 budget, not in what is ported.
 
-Until that log is read, no behaviour has changed: the tracer is off unless
-asked for, and every run that does not ask for it is the code 0144 shipped.
+The tracer is off unless asked for; every run that does not ask for it is the
+code 0144 shipped plus the fix below.
 
-That leaves displayed fps, frame-time p50/p99 and the motion captures (boat
-wake, HUD, subtitles, camera turns) unmeasured: there is nothing to measure.
+### The abort, fixed: the proxy's loading presents waited a refresh each (2026-12-03)
+
+The trace ran (2026-12-03 02:36, the 15-minute booking, the config it was
+queued with) and landed on **row 6**, with the rows above it ruled out by it:
+
+- At the account picker the proxy took **2,155 presents**, every `proxy call
+  out hr=0`, none taking 200 ms: the proxy alone does not block and does not
+  fail.
+- The world's first upscale ran at 02:37:39 (`FidelityFX 4 recorded the
+  title's temporal dispatch render=[2560, 1440] output=[3840, 2160]`), the
+  proxy presented frames 1776 and 1777, and **0.22 s later** the title was at
+  `victory-image+0x23cf683` through `+0x2215c35`: its watchdog, writing to
+  address 0 from its own crash callback.
+
+The control is the same build, preset, save, keys and config with
+`VICTORY_FRAMEGEN=0` (`logs/rdna-config.fgfix-base.toml`): it reached the world
+**74 s** after its launch and ran it at 2.0 fps for the rest of its booking
+with no exception. The frame-generated run reached the world **107 s** after
+its launch: 33 s later. It presented **1,900 frames** through the proxy on the
+way (the proxy's own `GetLastPresentCount`), and 1,900 presents waiting
+16.7 ms each (one refresh, 60 Hz) is **31.7 s**. That is the 33 s, one present
+at a time, on the title's own presenting thread, and the title's startup has
+30 s (its hang watchdog: everything up to its first world heartbeat). Nothing
+blocked and nothing failed: the proxy's `Present` is where the loading frames
+waited, and the watchdog's last loading heartbeat was 30 s old by the time the
+world's first frame would have written one.
+
+The fix, patch 0169:
+
+- **A present with nothing to generate is shown at once.** A present that was
+  not given an upscale to generate from passes
+  `Present(0, DXGI_PRESENT_ALLOW_TEARING)`, which the proxy forwards to its
+  real chain; a generated present stays `Present(1, 0)`, the proxy's own
+  pacing. The chain is created able to tear whenever frame generation is on —
+  `VICTORY_TEARING` keeps its meaning for the plain path, and a loading screen
+  that tears is a static picture — and a refused tearing present falls back to
+  the next refresh for the rest of the run.
+- **A third buffer** for the application-facing chain (`FRAMEGEN_BUFFERS`, the
+  count AMD's own frame generation sample uses): with two, a present can wait
+  for the buffer the proxy is holding.
+- **The HUD-less and before-UI copies are made only for a present that has an
+  upscale's inputs** (`framegen::inputs_waiting`): the title's startup presents
+  carry none, and at 4K each copy is 33 MB of the card's traffic on the
+  presenting thread.
+
+With the fix the title reaches the world at the same 74 s as the plain path
+and generates frames there: the measured runs, the preset and what it looks
+like are in [retail-preset.md](retail-preset.md#frame-generation-on-the-retails-picture-rx7600-rdna-retail-fg).
+
 `VICTORY_FRAMEGEN` stays off by default, so no run that does not ask for it is
-affected — the FSR 4K runs above are the same build and preset without it.
+affected — the FSR 4K runs above are the same build and preset without it. The
+measured arms (native fps, displayed fps, frame-time p99, the motion captures
+and the latency frame generation adds) are in
+[retail-preset.md](retail-preset.md#measured-2026-12-03).
 
-Until that run reaches gameplay, this is an experimental, opt-in port, not a
-measured frame generator. 0144 applies clean on 0143; with 0156 and 0161 on
-top, the whole tracked series (135 patch files, highest 0161) applies in order
-on `c0d38c34` with plain `git am --keep-cr`; the log carries the exit status,
-`am exit=0` for all 135 (`logs/series-fgfix5.out`, checked 2026-12-01 22:37). The
+The whole tracked series ([[SERIES]] patch files, highest 0169) applies in
+order on `c0d38c34` with plain `git am --keep-cr` (`logs/series-fgfix6.out`,
+`am exit=0`). The
 runtime's unit tests are flaky, not red: the same commit `f87fd7aa` gives 535 of 537 on one
 run (`logs/test-fgfix6.log`) and **537 passed, 0 failed, 39 ignored** on another
 (`logs/test-audit7.log`); the failures are journals that are one per process —

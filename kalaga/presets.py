@@ -194,6 +194,21 @@ _FRAMEGEN = {
 }
 _SERIES_X_4K_FSR = {k: v for k, v in _SERIES_X_4K.items() if k != "VICTORY_RENDER_SCALE"}
 
+# Retail's picture with frame generation (rx7600-rdna-retail-fg, opt-in).
+# Frame generation's depth, motion vectors and camera are the title's PC
+# FidelityFX upscale's, and that path takes the preset's fixed render scale,
+# not the title's dynamic one: measured, the FSR dispatch asks 2560x1440 at
+# quality and 1920x1080 at performance. Retail sits at its 1080-line floor
+# under this PC's load (docs/retail-preset.md), so the preset draws exactly
+# what retail draws -- 1920x1080, 2.07 Mpx -- through FSR 3.1 to the 4K
+# output. VICTORY_RENDER_SCALE_MIN is left out on purpose: it patches the
+# title's own upscaler, which this path does not use (one line of the log
+# says so, "lowest" absent).
+_RETAIL_FG = {
+    "VICTORY_FSR_4K": "performance",
+    "VICTORY_FRAMEGEN": "1",
+}
+
 # How it plays, for every VIctory-RDNA and Belobug preset:
 # - The world at real speed below 15 fps. The title never steps the world
 #   more than 1/15 s a frame, so at 8 fps it runs at half speed (Vice-Tay
@@ -435,6 +450,16 @@ PRESETS: dict[str, Preset] = {
             # title's dynamic resolution and its own upscaler to the 4K output
             # (docs/retail-preset.md).
             env={**_RDNA_QUALITY_ENV, **_SERIES_X_4K_RETAIL, **_RETAIL_PACING},
+        ),
+        Preset(
+            name="rx7600-rdna-retail-fg",
+            summary="VIctory-RDNA retail at 4K with AMD FSR 3.1 frame generation (opt-in: one generated frame for each real one, at retail's 1080-line floor)",
+            checkout="rdna",
+            console="series-x",
+            # Retail's switches, output and pacing, at the 1080-line floor
+            # retail itself shows here, with AMD's proxy swap chain inserting
+            # one frame between each two (docs/frame-generation.md).
+            env={**_RDNA_QUALITY_ENV, **_SERIES_X_4K_FSR, **_RETAIL_PACING, **_RETAIL_FG},
         ),
         Preset(
             name="rx7600-rdna-balanced",
