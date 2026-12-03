@@ -2729,10 +2729,13 @@ average**, and 92.4-142.0 ms in the last sixteen frames, once the boat's
 stream has settled. The timing mode waits for the frame, so the relay's late
 stage is off and the frame is 0.3-1.1 s (1.5-3.5 fps, 87-154 ms on the card,
 42-85 ms preparing, 30-166 ms copying back in the frame lines); the card work
-is what the stamps measure, and the window's average is the play build's card
-busy (~73 ms) within about 2 % — but a pass that waits on a copy queue pays
-that wait inside its own stamp, so the rows that wait are over-weighted, not
-the total.
+is what the stamps measure. The window's 74.28 ms a frame is its own average:
+its last sixteen frames (2,151-2,166) are 92.4-142.0 ms and its first frames,
+while the boat's stream settles, are lighter. The play build's ~73 ms card busy
+is a steady figure, so the two agree as an order of magnitude, not as a
+calibration: compare the table's ranks, not its absolute ms, with the play
+build. A pass that waits on a copy queue also pays that wait inside its own
+stamp, so the rows that wait are high, not the total.
 
 ### The table (top 25 of 244 passes)
 
@@ -2772,7 +2775,10 @@ frames are 30.46 ms (41 %).
 - **The biggest is one compute pass, 6.64 ms a frame (8.9 %).** `compute
   3932709b61f074d0`, into the scene's 1920x1080 R16G16B16A16_FLOAT colour and
   its 1920x1080 D32G8X24 depth, with 18 dispatches and 178 indirect draws a
-  frame; every frame, one list. It is the title's visibility/geometry pass.
+  frame; every frame, one list. Its bound pipeline is the title's
+  visibility/geometry pass, but its 178 indirect executions each carry our
+  clamp, and the table does not separate the clamp's share of the 6.64 ms
+  (see "What was changed").
 - **Then the ocean's simulation** (640x360 R16_SNORM, 5 draws, 4.93 ms, 6.6 %),
   a compute list of 206 draws (4.46 ms), the title's tile lists (`compute
   2dc364df5d3278b8`, 3.70 ms), a 138-draw list that runs in 307 of 400 frames
@@ -2804,32 +2810,45 @@ frames are 30.46 ms (41 %).
 | extra copies or resolves | 1.9 ms a frame in the title's lists (2.5 %), 0.04 ms of copy-only lists | not the frame |
 | barriers that serialise | the clamp's two all-UAV waits per standalone record (3,015 a frame in the earlier campaign); narrowing them was measured slower (2026-11-29), and batching them is the POPIN break | the merge already takes what order allows |
 | translated shaders heavier than needed | 3,753 shaders translated; the top passes' DXIL instruction counts are not compared here (no console DXIL to compare against); the translation's wave handling is `set_host_max_wave`/`set_helper_lane_waves` | not measured this run |
-| render targets in the wrong format or size | the top rows' targets are the title's own (f10, f19, f28, f34, f53); no stand-in is in use (no "the host does not render to this format" line; 0137 found none at the boat); 1920x1080 is the title's own 0.5 floor of its dynamic resolution | none found |
+| render targets in the wrong format or size | the top rows' targets are the title's own (f10, f19, f28, f34, f53); no stand-in is in use (no "the host does not render to this format" line; 0137 found none at the boat); format 53, the VSM pages' depth, is passed through unchanged ("console format 53 as host 53 (?)" - the log's name table has no name for it, which is not a stand-in); 1920x1080 is the title's own 0.5 floor of its dynamic resolution | none found |
 | clears the console gets for free | the title's loads are recorded as it asks; no clear of ours appears as a pass | none found |
 | compute passes the play build used to skip | "dropped 113.8/frame ... a stage of the ray-tracing structure builder, which is off" and "dropped 1.0/frame ... refused [compute 39f0e9aeb156a61c]" (the 85 ms/4K-frame program of the 0136/0163 story) | both skipped, as the play build skips them |
 
 ### What was changed
 
-Nothing on the card. No pass the runtime adds at the boat is big enough to be
-worth a switch: the copies are 1.9 ms, the depth twins are 0, and the clamp's
-per-record cost is the preset's existing merge's subject, with the remainder
-needing the ordering the POPIN break forbids. A switch that measured nothing is
-worse than none.
+Nothing on the card, and that is this section's open hole rather than its
+conclusion. What the table does separate is small: the copies are 1.9 ms
+(2.5 %), the depth twins are 0, and no pass of the runtime's own draws or
+dispatches appears as a row of its own. But **the clamp is not separated at
+all**: its dispatch binds its pipeline directly (`SetPipelineState` in
+`record_clamp_as`), so it names no pipeline in a row's shader list and records
+no dispatch count, and its time sits inside the title's lists - including the
+biggest row, whose 178 indirect executions each carry a clamp. The earlier
+campaign's merge put a price on part of it: windowing 1,200 of the frame's
+clamps read +11-12 % (152 ms -> 108-136 ms, quality preset), tens of
+microseconds a record, and at that price row 1's 6.64 ms could be mostly ours.
+This table cannot say. Separating it needs a timestamp pair around each clamp
+(a bigger per-list query heap and a clamp-ms column) and one more run; that is
+the next thing the switch should do, and it is why no card-side switch is
+landed here: the biggest candidate is still unmeasured, and the merge that does
+cut the clamp count is already in the preset, while the batch that would cut
+the rest is the POPIN break measured on 2026-11-29.
 
 The measurement did find and fix a defect in its own reader: the first version
 divided a pass's time by the frames it appeared in, which overstated every
 intermittent pass by up to 8x (the biggest row read 18.56 ms a frame, against
 2.27 over the window); `scripts/gpupasses.py` now divides by the window's
-frames and prints both numbers.
+frames and prints both numbers. The shipped switch also records targets at the
+indirect execution, which the measured build did not.
 
 ### Limits of this table
 
-- **Lists whose first draw is an indirect draw report "-" for their targets.**
-  The window above ran on the switch's first build, which recorded targets at
-  the direct draw paths only; the switch as shipped also records them at the
-  indirect execution (`draw.rs`'s `State::execute_indirect`), so the next run
-  fills these in. Rows 3, 4, 5, 7, 9, 10, 12, 13, 16, 17, 18, 21, 23 and 25
-  have none for that reason.
+- **Rows without targets.** Two reasons. Rows 18 and 25 record no draws at all
+  (their work is dispatches), so there is no draw to describe. The other rows
+  with "-" (3, 4, 5, 7, 9, 10, 12, 13, 16, 17, 21 and 23) ran on the switch's
+  first build, which recorded targets at the direct draw paths only; the switch
+  as shipped also records them at the indirect execution (`draw.rs`'s
+  `State::execute_indirect`), so the next run fills these in.
 - The timing mode waits for the frame (the relay's late stage off), so the
   frame is 0.3-1.1 s and a pass that waits on the copy queue pays the wait
   inside its stamp. The window's total is the play build's card busy; the
