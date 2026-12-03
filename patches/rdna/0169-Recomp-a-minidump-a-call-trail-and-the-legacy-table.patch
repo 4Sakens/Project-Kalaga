@@ -1,4 +1,4 @@
-From 730a875afcc36c51574426367dbeeb57a5cdc6dd Mon Sep 17 00:00:00 2001
+From 98197b877ae69247df94aba39913f0427b4a81cc Mon Sep 17 00:00:00 2001
 From: 4Sakens <4Sakens@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 22:34:22 -0500
 Subject: [PATCH] Recomp: a minidump, a call trail and the legacy table, for
@@ -20,10 +20,10 @@ named functions, which is how a trail's last functions are bisected.
 ---
  crates/victory-loader/Cargo.toml           |   1 +
  crates/victory-loader/src/crash.rs         |   5 +
- crates/victory-loader/src/recomp/crash.rs  | 933 +++++++++++++++++++++
+ crates/victory-loader/src/recomp/crash.rs  | 936 +++++++++++++++++++++
  crates/victory-loader/src/recomp/mod.rs    |   6 +
  crates/victory-loader/src/recomp/native.rs | 250 +++++-
- 5 files changed, 1176 insertions(+), 19 deletions(-)
+ 5 files changed, 1179 insertions(+), 19 deletions(-)
  create mode 100644 crates/victory-loader/src/recomp/crash.rs
 
 diff --git a/crates/victory-loader/Cargo.toml b/crates/victory-loader/Cargo.toml
@@ -56,10 +56,10 @@ index f22dbabc..10063d1e 100644
      let code = record.ExceptionCode;
 diff --git a/crates/victory-loader/src/recomp/crash.rs b/crates/victory-loader/src/recomp/crash.rs
 new file mode 100644
-index 00000000..7fb986ca
+index 00000000..d2bb4814
 --- /dev/null
 +++ b/crates/victory-loader/src/recomp/crash.rs
-@@ -0,0 +1,933 @@
+@@ -0,0 +1,936 @@
 +//! `VICTORY_CRASH_DUMP=<dir>` and `VICTORY_RECOMP_TRAIL`: what was running
 +//! when a recompiled function took the title down (diagnostics builds).
 +//!
@@ -553,6 +553,7 @@ index 00000000..7fb986ca
 +        RtlLookupFunctionEntry, RtlVirtualUnwind, UNWIND_HISTORY_TABLE,
 +    };
 +    let pc = ctx.Rip as usize;
++    let sp_before = ctx.Rsp;
 +    let mut image_base = 0u64;
 +    let mut history: UNWIND_HISTORY_TABLE = unsafe { std::mem::zeroed() };
 +    // SAFETY: a lookup at an address the thread is executing.
@@ -588,7 +589,9 @@ index 00000000..7fb986ca
 +            core::ptr::null_mut(),
 +        );
 +    }
-+    true
++    // A context the unwinder cannot advance would print the same frame until
++    // the walk's cap ran out; stop at the first one that does not move.
++    ctx.Rip != pc as u64 || ctx.Rsp != sp_before
 +}
 +
 +#[cfg(windows)]

@@ -1368,17 +1368,19 @@ Diagnostics builds only, both off unless asked for:
   thread, every thread's stack with the layer's own frames named
   (`DLL image+…`, `trampoline`, `bridge slot n`), and each thread's last 64
   recompiled entries and exits with their arguments, the return value in
-  `rax`, and the two stack words above the frame. An unhandled fault always
-  writes one; a first-chance fault only when the faulting address is code the
-  layer owns.
+  `rax`, and the two stack words above the frame. An unhandled fault writes
+  one, once (the writer is one-shot; a missing dbghelp or directory means no
+  dump); a first-chance fault only when the faulting address is code the layer
+  owns.
 - `VICTORY_RECOMP_TRAIL=1`: keeps the ring and puts it in an existing crash
   report, without writing dumps of its own.
 
 One handler, not two: the loader's crash reporter
 (`crates/victory-loader/src/crash.rs`, which already owns the vectored handler
 and `SetUnhandledExceptionFilter`) calls `recomp::crash::on_fault(info,
-unhandled)` from `report`, so a title that installs its own filter later is
-still covered by the chain that reporter keeps. The ring is 64 threads × 64
+unhandled)` from `report`. A title that installs its own unhandled filter
+later replaces that filter, and the dump then sees first-chance faults only —
+which is what the verify run's 43-second fault recorded. The ring is 64 threads × 64
 entries and lock-free; an entry is a thread-local look up and two stores. The
 stack walk is `RtlLookupFunctionEntry`/`RtlVirtualUnwind` with a leaf fallback,
 on a 64-byte-aligned copy of the context (`GetThreadContext` answers
@@ -1390,8 +1392,8 @@ One `gameslot` run of the 13,501-function legacy DLL
 (`D:/kalaga-out/dll-full/recomp_leafs.dll`, `VICTORY_RECOMP_FUNCS=all`): exit 4
 after the fault, `logs/crash-hunt-run1.log`, game log
 `logs/victory-20261202-221220.log`. It loads with **0 refused** at
-03:12:26.370 and the dump is written at 03:12:31.256 — **4.9 s after install**,
-in the title's own code. The report is
+03:12:26.370 and the dump's own stamp is 03:12:29 (its files' mtimes
+03:12:29.415 and .811) — **3.3 s after install**, in the title's own code. The report is
 `logs/crash-dumps/crash-28348-1796267549.txt` (2,103 lines) beside the 1.15 MB
 `.dmp`:
 
@@ -1400,18 +1402,22 @@ in the title's own code. The report is
 | exception | `0xc0000005`, **read at `0xe`** |
 | thread | 29276, of **83 seen, 82 with a context** |
 | rip | title `image+0x56edab` = `mov 0xe(%rax),%al`, **`rax=0`** |
-| the call before it | title `image+0x28cd220`, which is not one of the 13,501 and appears in no trail entry, returned 0 |
+| last recompiled exit | `image+0x4daa2e0`, `rax=0x33d6bf95` (0.1 as a float), then `fault at 0xe` |
 | stack | `#00 +0x56edab #01 +0x258e252 #02 +0x1def3d3 #03 +0x1dee5b2 #04 +0x275b3d1 #05 +0x21b901a #06 +0x63e78 #07 +0x4eaa05a #08 +0x221c29c #09 +0x2215eca` |
-| trail | 16,982 calls that thread; the last 64 are `0x55b2600` ×11, `0x5520ac0` ×8, `0x5305ee0` ×7, then `0x1331670`, `0x1fb2260`, `0x1fb22a0`, `0x28c8c90`, `0x4daa2e0` |
+| trail | 16,982 calls on that thread; its last 64 include `0x55b2600` ×11, `0x5520ac0` ×8, `0x5305ee0` ×7, then `0x1331670`, `0x1fb2260`, `0x1fb22a0`, `0x28c8c90` (`rax=0xff`) and `0x4daa2e0` (`rax=0x33d6bf95`), then `fault at 0xe` |
 
 Two things the dump settles. First, the fault is a null object plus a field
-offset, not a wild pointer: the caller got 0 back from a lookup and read its
-field at `0xe` anyway. Second, **no recompiled function is on the faulting
-stack**: the last one entered, `0x4daa2e0` (a frame-time updater), *returned*
-(`rax=0x33d6bf95`, 0.1 as a float) before the fault. The damage is therefore
-in the data a recompiled call left behind, not in an instruction of ours —
-which is why every "where does it fault" answer so far was title code, and why
-the install-count bisection had nothing stable to stand on.
+offset, not a wild pointer: `rax` is 0 at the read. Second, **no recompiled
+function is on the faulting stack**: the last one entered, `0x4daa2e0`,
+*returned* (`rax=0x33d6bf95`, 0.1 as a float) before the fault. That does not
+prove a recompiled call caused the fault — one dump cannot separate our data
+from the title's own bug — but it does prove no instruction of ours was
+executing, which is why every "where does it fault" answer so far was title
+code and why the install-count bisection had nothing stable to stand on.
+
+**No recompiled frame appears on any thread's stack in this dump** — the word
+`trampoline` does not occur in it — so the frame-naming path is exercised by
+the loader's tests, not yet by a game fault.
 
 The stack's `#08 +0x221c29c` / `#09 +0x2215eca` sit in the same title function
 the framegen abort and the 30-second watchdog work named (`+0x2215c35`), so the
@@ -1459,7 +1465,8 @@ and `--closed 2 --proven target/logs/proven-leaves.txt`:
 | --- | ---: |
 | closed, level 1 | 1,036 |
 | closed, level 2 | 330 |
-| proven leaf callees | 572 |
+| closed, level 0 | 142 |
+| proven leaf callees | 430 |
 | **installed** | **1,938** |
 | did not lift | 0 |
 
@@ -1515,9 +1522,22 @@ fired on the tests' own guard faults and hung the suite. The trigger that would
 be safe is "the faulting thread's last trail entry is a call still on the
 stack", which the ring already records.
 
+### What this pass did not do
+
+- No halves run with `VICTORY_RECOMP_SKIP` and no probe of the trail's last
+  dozen functions: the verify run's fault came 43 s in, long after the three
+  mismatches were disabled, and its shape (a lost read in title code, not a
+  write outside our ranges) is not the case the halves are for.
+- The three mismatch inputs are recorded above but **not yet replayed in the
+  differential harness**: that needs each one's emitted C read against the
+  disassembly first.
+- No three clean 1,200 + 400 launches and **no off/on A/B**. The game slot was
+  held by other work for the whole pass, so there is no frame window to report;
+  the A/B is not "not proven", it was not run.
+
 ### Where this stands
 
-This pass has a dump and a trail from a real fault (4.9 s in), one lifter bug
+This pass has a dump and a trail from a real fault (3.3 s in), one lifter bug
 named and fixed generally, a mismatch table from the in-game verifier on a set
 nearly three times Milestone 2's, and **no crash-free window for that set**:
 the run died at 43 s, before the 1,200 + 400 frame window. The three
