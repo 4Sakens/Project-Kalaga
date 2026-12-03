@@ -1936,7 +1936,7 @@ world in its first 80 s; `logs/measure-fgdiag2.log` to `logs/measure-fgdiag5.log
 | e3 | the same | ran its full 300 s (frame 2173) |
 
 Every arm with the UI layer path up stopped 0.4-0.6 s after its first generated
-frame (its last present) and the watchdog killed the process 31 s later; every
+frame (its last present) and the watchdog killed the process 30-31 s later; every
 arm with it off ran its full time. The title's read-backs (c2), the copies of its depth and motion (d2), the
 fence wait (f1) and the HUD-less colour (h2, h1) are each ruled out by an arm
 that dropped or kept it. With the wait gone, generation is counted where it

@@ -356,7 +356,7 @@ reader `scripts/framegenreport.py` over each launch's log.
 | aborts, device removals | 0 of 4 | 0 of 4 |
 | launches | 4 | 4 |
 
-Retail draws 8.9 fps and shows 8.9. Generation draws 7.9 and shows 15.8: 76 % more frames on the screen, with the worst frames better than retail's (347 ms p99 against 432 ms) because the proxy paces the two it shows between each pair the title draws. Generation ran on every present the title upscaled -- `generated_for` and `without_upscale` add to 300 in every report, and the windows the cutscene leaves without an upscale are exactly the `without_upscale` ones -- nothing aborted and no device was removed; the arm's cost is the title's own frame time, 15 ms a frame.
+Retail draws 8.9 fps and shows 8.9. Generation draws 7.9 and shows 15.8: 76 % more frames on the screen, with the worst frames better than retail's (347 ms p99 against 432 ms) because the proxy paces the two it shows between each pair the title draws. Generation ran on every present the title upscaled -- `generated_for` and `without_upscale` add to the presents since the last report (300 in the 300-present windows), and the windows the cutscene leaves without an upscale are exactly the `without_upscale` ones -- nothing aborted and no device was removed; the arm's cost is the title's own frame time, 15 ms a frame.
 
 The exported series, which is what a checkout gets, was checked the same way: 150
 patches with 0173 on top, built with the same `diag` profile, the same F switches
