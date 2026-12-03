@@ -1478,13 +1478,48 @@ selection. The trail names the last dozen functions a thread ran, so dropping
 exactly those is the bisection when the crash has no faulting instruction of
 ours to point at.
 
+### The verify run on the 1,938 set
+
+The queue ran it after the crash run (config `logs/rdna-config.verify.toml`,
+`VICTORY_RECOMP_VERIFY=4`, report `logs/recomp-verify-c1.txt`, queue log
+`logs/crash-hunt-verify1.log`, game log `logs/victory-20261202-223454.log`):
+`1938 of 1938 recompiled functions active (0 refused)`, so the range tables and
+the entry-size export the new set carries are what verify mode needs. It found
+three functions whose recompiled results differ from the title's and disabled
+each on its first mismatch:
+
+| function | what differs | inputs, from the report |
+| --- | --- | --- |
+| `0x21c21d0` | `ymm3`, `ymm4`, `ymm5` bits 1–2: `02…` expected, `06…` got | `rax=0x7ffa49287ff0 rcx=0x7ffa49288100 rdx=0x7ffa482e66f0 rbx=0x1 r8=0xd0 r9=0xe0 flags=0x44` |
+| `0x129b750` | `rax`, `rcx`, `rdx`, `r11` (three different pointers) and `r8` `0x60` vs `0x1` | `rax=0x7ffa486661c0 rcx=0xd147f9c50 rdx=0xd147f9c50 rbx=0xd147f9c38 rsi=0xd147f9c38 rdi=0xd147f9ba0 r8=0x1 r9=0x0 flags=0x44` |
+| `0x147b960` | flags `0x14` -> `0x4`: **AF cleared**, nothing else | `rax=0x0 rcx=0x7ffa4963db88 rdx=0xa69693e6 r8=0xd03f94858 r9=0x8 flags=0x44` |
+
+`0x21c21d0` is the function Milestone 2 named for a 16-byte store; with the
+VEX fix its remaining difference is a lane bit, which points at the shuffle
+rather than the store. The AF-only row is the same shape as Milestone 2's
+`0x52fecb0` (x86 leaves AF undefined after multiply, divide and shift).
+`0x129b750`'s four pointer differences at once look like a returned structure
+whose fields come from a different base, not like flags. All three need their
+emitted C read against the disassembly; their inputs are above so the harness
+can replay them.
+
+The fault that ended the run is **not** attributable to the three: each was
+disabled after its first calls, and the fault came 43 s after the install,
+reading `0x43ea55c6` (nothing mapped) at title `+0x5554025` — not the crash
+run's `+0x56edab`. **No dump was written for it**: by 43 s the title had
+installed its own unhandled filter, so ours no longer ran (the first-chance
+line above it is this layer's report). The dump is a startup-window tool until
+the loader takes first-chance faults too; a version that dumped on any
+first-chance read of nothing committed was tried and reverted, because it
+fired on the tests' own guard faults and hung the suite. The trigger that would
+be safe is "the faulting thread's last trail entry is a call still on the
+stack", which the ring already records.
+
 ### Where this stands
 
-The verify run of the 1,938-function set is queued behind the slot's other
-work (config `logs/rdna-config.verify.toml`, `VICTORY_RECOMP_VERIFY=4`, report
-`logs/recomp-verify-c1.txt`, queue log `logs/crash-hunt-verify1.log`), so this
-pass has **no mismatch table and no crash-free window for the new set yet**.
-What it does have: a dump and a trail from a real fault, one lifter bug named
-and fixed generally, the second (AF cleared) still open and probably a
-comparison artifact, and a set nearly three times Milestone 2's that can be
-verified at all.
+This pass has a dump and a trail from a real fault (4.9 s in), one lifter bug
+named and fixed generally, a mismatch table from the in-game verifier on a set
+nearly three times Milestone 2's, and **no crash-free window for that set**:
+the run died at 43 s, before the 1,200 + 400 frame window. The three
+mismatches above are the next functions to read; the AF-only one is probably a
+comparison artifact, the other two are not.
