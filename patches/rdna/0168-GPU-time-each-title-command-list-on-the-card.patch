@@ -1,0 +1,575 @@
+From a502ea1863b1f5f25fc3b12afc0ed0d79e96be8a Mon Sep 17 00:00:00 2001
+From: 4Sakens <4Sakens@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 22:27:08 -0500
+Subject: [PATCH] GPU: time each title command list on the card
+
+VICTORY_GPU_PASS_TIMES=<file> (diagnostics) writes one line per title list
+per frame for 400 world frames: its time on the card from a timestamp at its
+first command to one at its close (the query heap VICTORY_GPU_TIMING uses,
+two stamps instead of one per command), its draws, dispatches and copies,
+the colour targets and depth of its first draw, and every pipeline it binds
+(whose names carry each stage's shader hash). The frame is waited for, so the
+stamps are there when it is collected, and the file ends with a `# done`
+trailer. scripts/gpupasses.py ranks it into the table in docs/performance.md.
+
+Targets are recorded on the indirect execution path too: the title draws most
+of its scene through ExecuteIndirect, and without it the biggest lists had no
+targets at all.
+---
+ crates/victory-gpu/src/draw.rs            |  23 +++
+ crates/victory-gpu/src/host.rs            | 196 +++++++++++++++++++++-
+ crates/victory-gpu/src/host/card_steps.rs |   2 +
+ crates/victory-gpu/src/lib.rs             |   2 +
+ crates/victory-gpu/src/list.rs            |   4 +
+ crates/victory-gpu/src/passstat.rs        | 148 ++++++++++++++++
+ crates/victory-gpu/src/texture.rs         |   2 +
+ 7 files changed, 375 insertions(+), 2 deletions(-)
+ create mode 100644 crates/victory-gpu/src/passstat.rs
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 692e9439..263223c7 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -3500,6 +3500,8 @@ impl State {
+         #[cfg(feature = "diagnostics")]
+         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+         #[cfg(feature = "diagnostics")]
++        list.pass_op(crate::host::PassOp::Dispatch);
++        #[cfg(feature = "diagnostics")]
+         if crate::pipeline::is_builder(self.pipeline as This) {
+             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
+             self.list_dropped_roots([x, y, z]);
+@@ -4178,6 +4180,11 @@ impl State {
+                 Ok(l6) => {
+                     #[cfg(feature = "diagnostics")]
+                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
++                    #[cfg(feature = "diagnostics")]
++                    {
++                        list.pass_op(crate::host::PassOp::Draw);
++                        list.pass_targets(&self.targets, self.depth);
++                    }
+                     self.mesh_scissor(list, true);
+                     #[cfg(feature = "diagnostics")]
+                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+@@ -4705,6 +4712,11 @@ impl State {
+             #[cfg(feature = "diagnostics")]
+             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+             #[cfg(feature = "diagnostics")]
++            {
++                list.pass_op(crate::host::PassOp::Draw);
++                list.pass_targets(&self.targets, self.depth);
++            }
++            #[cfg(feature = "diagnostics")]
+             if crate::capture::listed(crate::queue::presented() + 1)
+                 || crate::uidump::now(crate::frame::current())
+             {
+@@ -4949,6 +4961,11 @@ impl State {
+             #[cfg(feature = "diagnostics")]
+             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+             #[cfg(feature = "diagnostics")]
++            {
++                list.pass_op(crate::host::PassOp::Draw);
++                list.pass_targets(&self.targets, self.depth);
++            }
++            #[cfg(feature = "diagnostics")]
+             if crate::capture::listed(crate::queue::presented() + 1)
+                 || crate::uidump::now(crate::frame::current())
+             {
+@@ -5344,6 +5361,12 @@ impl State {
+             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
+         });
+         #[cfg(feature = "diagnostics")]
++        list.pass_op(crate::host::PassOp::Draw);
++        // The title draws most of its scene through this call: without this
++        // the pass table's biggest lists would report no targets at all.
++        #[cfg(feature = "diagnostics")]
++        list.pass_targets(&self.targets, self.depth);
++        #[cfg(feature = "diagnostics")]
+         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+         if kind == MESH {
+             self.mesh_scissor(list, true);
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 3c87a85d..84765d57 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1606,6 +1606,43 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
+ }
+ 
+ /// A host command list and its allocator, always used together.
++/// With `VICTORY_GPU_PASS_TIMES`: a list's counters and what it draws into,
++/// cleared when it is reset (diagnostics).
++#[cfg(feature = "diagnostics")]
++#[derive(Default)]
++struct PassFields {
++    /// A timestamp before the first command was recorded.
++    started: std::sync::atomic::AtomicBool,
++    draws: std::sync::atomic::AtomicU32,
++    dispatches: std::sync::atomic::AtomicU32,
++    copies: std::sync::atomic::AtomicU32,
++    /// Its colour targets and depth, in short, from its first draw.
++    targets: Mutex<Option<String>>,
++    /// The first pipeline it binds (its name holds the shader hashes).
++    first: Mutex<Option<String>>,
++}
++
++#[cfg(feature = "diagnostics")]
++impl PassFields {
++    fn reset(&self) {
++        self.started.store(false, Ordering::Relaxed);
++        self.draws.store(0, Ordering::Relaxed);
++        self.dispatches.store(0, Ordering::Relaxed);
++        self.copies.store(0, Ordering::Relaxed);
++        *self.targets.lock().unwrap_or_else(|e| e.into_inner()) = None;
++        *self.first.lock().unwrap_or_else(|e| e.into_inner()) = None;
++    }
++}
++
++/// What a recorded command was, for the per-pass counters.
++#[cfg(feature = "diagnostics")]
++#[derive(Clone, Copy)]
++pub(crate) enum PassOp {
++    Draw,
++    Dispatch,
++    Copy,
++}
++
+ pub(crate) struct HostList {
+     allocator: ID3D12CommandAllocator,
+     /// With barriers held and joined (`rec`).
+@@ -1666,6 +1703,9 @@ pub(crate) struct HostList {
+     /// and at the end, and where they are read back.
+     #[cfg(feature = "diagnostics")]
+     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
++    /// With `VICTORY_GPU_PASS_TIMES`: the pass's counters and targets.
++    #[cfg(feature = "diagnostics")]
++    pass: PassFields,
+ }
+ 
+ /// A list's prelude: an allocator and a closed list.
+@@ -2913,6 +2953,12 @@ fn late_stage() -> u8 {
+         if std::env::var_os("VICTORY_GPU_TIMING").is_some() {
+             return 0;
+         }
++        // Per-pass times want the frame waited for, so that its stamps are
++        // there when it is collected.
++        #[cfg(feature = "diagnostics")]
++        if crate::passstat::on() {
++            return 0;
++        }
+         match std::env::var("VICTORY_LATE_WAIT").as_deref() {
+             Ok("1") => 1,
+             Ok("2") => 2,
+@@ -4790,6 +4836,8 @@ impl Host {
+                 notes,
+                 #[cfg(feature = "diagnostics")]
+                 stamps: OnceLock::new(),
++                #[cfg(feature = "diagnostics")]
++                pass: PassFields::default(),
+             })
+         }
+     }
+@@ -6643,6 +6691,13 @@ impl Host {
+             let _ = (_i, started);
+         }
+         let _ = &firsts;
++        #[cfg(feature = "diagnostics")]
++        if crate::passstat::on() {
++            // The frame's lists have run and were waited for: each one's two
++            // timestamps are in its own read-back buffer.
++            let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
++            crate::passstat::collect(runs, frequency);
++        }
+         FINISHED.store(this_submission, Ordering::Release);
+         bury(this_submission, None);
+         let gpu = prepared.elapsed();
+@@ -7016,7 +7071,7 @@ impl HostList {
+     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
+     #[cfg(feature = "diagnostics")]
+     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
+-        if !timing() {
++        if !timing() && !crate::passstat::on() {
+             return None;
+         }
+         self.stamps
+@@ -7102,7 +7157,12 @@ impl HostList {
+         self.take_coming();
+         #[cfg(feature = "diagnostics")]
+         if let Some((heap, back)) = self.stamps() {
+-            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
++            let count = if crate::passstat::on() && !dred_on() {
++                // The start was recorded in slot 0: the close is the second.
++                1
++            } else {
++                (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1)
++            };
+             // SAFETY: an open list, our heap and read-back buffer.
+             unsafe {
+                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
+@@ -7183,6 +7243,8 @@ impl HostList {
+         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+         #[cfg(feature = "diagnostics")]
+         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
++        #[cfg(feature = "diagnostics")]
++        self.pass.reset();
+         {
+             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+             (scratch.current, scratch.used) = (0, 0);
+@@ -7703,6 +7765,14 @@ impl HostList {
+     #[cfg(feature = "diagnostics")]
+     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
+         if !dred_on() {
++            // With per-pass times on, the first command of a list records
++            // where the pass starts; no text is built and no marker set.
++            if crate::passstat::on() && !self.pass.started.swap(true, Ordering::Relaxed) {
++                if let Some((heap, _)) = self.stamps() {
++                    // SAFETY: an open list and our query heap.
++                    unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
++                }
++            }
+             crate::capture::op(std::ptr::from_ref(self) as usize, what);
+             return;
+         }
+@@ -7781,6 +7851,128 @@ impl HostList {
+             deferred.kept.push(KeptInterface(root.clone().into()));
+         }
+         self.used_pipeline(name);
++        #[cfg(feature = "diagnostics")]
++        self.pass_first(name);
++    }
++
++    /// With `VICTORY_GPU_PASS_TIMES`: the list's time on the card, from the
++    /// timestamp before its first command to the one at its close, in ms.
++    #[cfg(feature = "diagnostics")]
++    pub(crate) fn pass_span(&self, frequency: u64) -> Option<f64> {
++        if !crate::passstat::on() || !self.pass.started.load(Ordering::Relaxed) {
++            return None;
++        }
++        let (_, back) = self.stamps()?;
++        let mut data = std::ptr::null_mut();
++        let range = D3D12_RANGE { Begin: 0, End: 2 * 8 };
++        // SAFETY: the read-back buffer of a list that has run.
++        let ticks = unsafe {
++            if back.Map(0, Some(&range), Some(&mut data)).is_err() {
++                return None;
++            }
++            let s = std::slice::from_raw_parts(data.cast::<u64>(), 2);
++            let ticks = s[1].saturating_sub(s[0]);
++            back.Unmap(0, None);
++            ticks
++        };
++        Some(ticks as f64 * 1e3 / frequency.max(1) as f64)
++    }
++
++    /// The draws, dispatches and copies the list recorded.
++    #[cfg(feature = "diagnostics")]
++    pub(crate) fn pass_counts(&self) -> (u32, u32, u32) {
++        let load = |v: &std::sync::atomic::AtomicU32| v.load(Ordering::Relaxed);
++        (load(&self.pass.draws), load(&self.pass.dispatches), load(&self.pass.copies))
++    }
++
++    /// The colour targets and depth the list's first draw writes into.
++    #[cfg(feature = "diagnostics")]
++    pub(crate) fn pass_targets_text(&self) -> String {
++        self.pass
++            .targets
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .clone()
++            .unwrap_or_else(|| "-".into())
++    }
++
++    /// The pipelines the list binds: their names hold every stage's hash.
++    #[cfg(feature = "diagnostics")]
++    pub(crate) fn pass_hashes(&self) -> String {
++        let pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
++        if pipelines.is_empty() {
++            "-".into()
++        } else {
++            pipelines.iter().cloned().collect::<Vec<String>>().join(";")
++        }
++    }
++
++    /// The first pipeline the list binds, or what it did if it binds none.
++    #[cfg(feature = "diagnostics")]
++    pub(crate) fn pass_label(&self) -> String {
++        let first = self.pass.first.lock().unwrap_or_else(|e| e.into_inner());
++        match &*first {
++            Some(name) => name.clone(),
++            None if self.pass.copies.load(Ordering::Relaxed) > 0 => "copies".into(),
++            None => "nothing".into(),
++        }
++    }
++
++    /// Counts a recorded command for the pass.
++    #[cfg(feature = "diagnostics")]
++    pub(crate) fn pass_op(&self, op: PassOp) {
++        if !crate::passstat::on() {
++            return;
++        }
++        let counter = match op {
++            PassOp::Draw => &self.pass.draws,
++            PassOp::Dispatch => &self.pass.dispatches,
++            PassOp::Copy => &self.pass.copies,
++        };
++        counter.fetch_add(1, Ordering::Relaxed);
++    }
++
++    /// The colour targets and depth of the list's first draw, once.
++    #[cfg(feature = "diagnostics")]
++    pub(crate) fn pass_targets(&self, targets: &[usize], depth: usize) {
++        if !crate::passstat::on() {
++            return;
++        }
++        let mut slot = self.pass.targets.lock().unwrap_or_else(|e| e.into_inner());
++        if slot.is_some() {
++            return;
++        }
++        let described = |t: usize| -> Option<String> {
++            if t == 0 {
++                return None;
++            }
++            crate::resource::host_made(t as crate::object::This).map(|r| {
++                // SAFETY: a live resource.
++                let d = unsafe { r.GetDesc() };
++                format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
++            })
++        };
++        let colours: Vec<String> = targets.iter().filter_map(|&t| described(t)).collect();
++        let depth = described(depth);
++        let text = match (colours.is_empty(), depth) {
++            (true, None) => return,
++            (true, Some(depth)) => format!("depth {depth}"),
++            (false, None) => colours.join(","),
++            (false, Some(depth)) => format!("{} depth {depth}", colours.join(",")),
++        };
++        *slot = Some(text);
++    }
++
++    /// The first pipeline the list binds, once.
++    #[cfg(feature = "diagnostics")]
++    fn pass_first(&self, name: &str) {
++        if !crate::passstat::on() {
++            return;
++        }
++        let mut first = self.pass.first.lock().unwrap_or_else(|e| e.into_inner());
++        if first.is_none() {
++            *first = Some(name.to_owned());
++        }
+     }
+ 
+     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
+diff --git a/crates/victory-gpu/src/host/card_steps.rs b/crates/victory-gpu/src/host/card_steps.rs
+index 02c385c8..3ae15976 100644
+--- a/crates/victory-gpu/src/host/card_steps.rs
++++ b/crates/victory-gpu/src/host/card_steps.rs
+@@ -931,6 +931,8 @@ impl Host {
+         }
+         #[cfg(feature = "diagnostics")]
+         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
++        #[cfg(feature = "diagnostics")]
++        own.list.pass_op(crate::host::PassOp::Copy);
+         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
+         for level in 0..=levels {
+             // One copy for each span of places of this level.
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 47a3d3cb..3bc521ae 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -63,6 +63,8 @@ pub mod frame;
+ mod book;
+ #[cfg(windows)]
+ mod host;
++#[cfg(feature = "diagnostics")]
++mod passstat;
+ #[cfg(windows)]
+ mod indirect;
+ #[cfg(windows)]
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index ba0bc80a..977a34d0 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -1093,6 +1093,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
+             ensure_state(list, src, COPY_SOURCE);
+             #[cfg(feature = "diagnostics")]
+             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
++            #[cfg(feature = "diagnostics")]
++            list.pass_op(crate::host::PassOp::Copy);
+             // SAFETY: an open list and live textures.
+             unsafe { list.list.CopyResource(to, from) };
+         } else if let (Some((to, a)), Some((from, b))) = (
+@@ -1446,6 +1448,8 @@ extern "system" fn resolve(
+         crate::texture::host_written(dst);
+         #[cfg(feature = "diagnostics")]
+         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
++        #[cfg(feature = "diagnostics")]
++        list.pass_op(crate::host::PassOp::Copy);
+         // SAFETY: an open list and live textures; the region is inside both.
+         unsafe {
+             let (a, b) = (to.GetDesc(), from.GetDesc());
+diff --git a/crates/victory-gpu/src/passstat.rs b/crates/victory-gpu/src/passstat.rs
+new file mode 100644
+index 00000000..815c4f87
+--- /dev/null
++++ b/crates/victory-gpu/src/passstat.rs
+@@ -0,0 +1,148 @@
++//! Per-pass GPU times at the boat (`VICTORY_GPU_PASS_TIMES=<file>`,
++//! diagnostics builds).
++//!
++//! One line per title command list per frame: the list's time on the card
++//! (a timestamp before its first command and one at its close), the draws,
++//! dispatches and copies it records, the colour targets and depth it draws
++//! into, and the pipelines it binds (their names carry every stage's shader
++//! hash). A frame is measured once it drew 1,000 or more times, which is the
++//! world; the window is 400 such frames (`VICTORY_GPU_PASS_FRAMES`), and a
++//! trailer says the window is complete. `scripts/gpupasses.py` ranks the
++//! lines into the table in `docs/performance.md`.
++//!
++//! The timestamps are in each list's own query heap (`HostList::stamps`), the
++//! same machinery `VICTORY_GPU_TIMING` uses, but this switch records only the
++//! two ends of a list instead of one timestamp per command, so the text of a
++//! draw is not built and the frame is not cut into one submission per list.
++//! The lists of a frame still run in one submission (the relay is off while
++//! this is on, so the stamps can be read after the frame's own wait).
++
++use std::io::Write;
++use std::sync::{Mutex, OnceLock};
++
++/// The file named by `VICTORY_GPU_PASS_TIMES`, once.
++pub(crate) fn on() -> bool {
++    out().is_some()
++}
++
++fn out() -> Option<&'static str> {
++    static OUT: OnceLock<Option<String>> = OnceLock::new();
++    OUT.get_or_init(|| std::env::var("VICTORY_GPU_PASS_TIMES").ok().filter(|s| !s.is_empty()))
++        .as_deref()
++}
++
++/// Frames in the measured window (`VICTORY_GPU_PASS_FRAMES`, 400).
++fn window() -> u32 {
++    static WINDOW: OnceLock<u32> = OnceLock::new();
++    *WINDOW.get_or_init(|| {
++        std::env::var("VICTORY_GPU_PASS_FRAMES")
++            .ok()
++            .and_then(|s| s.trim().parse().ok())
++            .filter(|&n| n > 0)
++            .unwrap_or(400)
++    })
++}
++
++/// The open file and the frame being gathered, once the first frame's lines
++/// are there.
++struct State {
++    file: std::io::BufWriter<std::fs::File>,
++    /// The frame whose lists are being gathered.
++    frame: u64,
++    /// Its lines, flushed when the next frame begins and it reached the world.
++    pending: Vec<String>,
++    /// Draws and dispatches its lines account for (what makes it the world).
++    ops: u64,
++    /// World frames written so far.
++    window: u32,
++    target: u32,
++    done: bool,
++}
++
++impl State {
++    /// Writes the gathered frame if it is the world; counts the window.
++    fn flush(&mut self) {
++        if self.ops >= 1000 {
++            for line in self.pending.drain(..) {
++                let _ = writeln!(self.file, "{line}");
++            }
++            self.window += 1;
++            if self.window >= self.target {
++                let _ = writeln!(
++                    self.file,
++                    "# done: {} frames of the world, each with 1000 or more draws or dispatches",
++                    self.window
++                );
++                let _ = self.file.flush();
++                self.done = true;
++                tracing::info!(
++                    frames = self.window,
++                    "GPU pass times: the measured window is complete"
++                );
++            }
++        } else {
++            self.pending.clear();
++        }
++        self.ops = 0;
++    }
++}
++
++fn state() -> Option<&'static Mutex<State>> {
++    static STATE: OnceLock<Option<Mutex<State>>> = OnceLock::new();
++    STATE
++        .get_or_init(|| {
++            let path = out()?;
++            let file = std::fs::File::create(path).ok()?;
++            let mut file = std::io::BufWriter::new(file);
++            let target = window();
++            let _ = writeln!(
++                file,
++                "# VICTORY_GPU_PASS_TIMES: one line per title command list, frame {target}-frame window"
++            );
++            let _ = writeln!(
++                file,
++                "# frame\tindex\tms\tdraws\tdispatches\tcopies\ttargets\tshaders\tfirst pipeline"
++            );
++            let _ = file.flush();
++            tracing::info!(path, frames = target, "GPU pass times: gathering the world's window");
++            Some(Mutex::new(State {
++                file,
++                frame: u64::MAX,
++                pending: Vec::new(),
++                ops: 0,
++                window: 0,
++                target,
++                done: false,
++            }))
++        })
++        .as_ref()
++}
++
++/// Called once per submission, after the lists have run and been waited for.
++pub(crate) fn collect(runs: &[&crate::host::HostList], frequency: u64) {
++    let Some(state) = state() else { return };
++    let now = crate::frame::current();
++    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
++    if state.done {
++        return;
++    }
++    if state.frame != now {
++        state.flush();
++        if state.done {
++            return;
++        }
++        state.frame = now;
++    }
++    for (index, run) in runs.iter().enumerate() {
++        let Some(ms) = run.pass_span(frequency) else { continue };
++        let (draws, dispatches, copies) = run.pass_counts();
++        state.ops += u64::from(draws) + u64::from(dispatches);
++        let targets = run.pass_targets_text();
++        let shaders = run.pass_hashes();
++        let first = run.pass_label();
++        state.pending.push(format!(
++            "{now}\t{index}\t{ms:.3}\t{draws}\t{dispatches}\t{copies}\t{targets}\t{shaders}\t{first}"
++        ));
++    }
++}
++
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index 3b68983a..41287ac2 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -452,6 +452,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+         // Texture to texture: D3D12 copies the two formats texel for texel.
+         #[cfg(feature = "diagnostics")]
+         list.note_op(|| format!("alias direct copy of {source:?} into {placed:?}"));
++        #[cfg(feature = "diagnostics")]
++        list.pass_op(crate::host::PassOp::Copy);
+         // SAFETY: an open list and live textures, the source in the copy
+         // source state and the view's in the copy destination state.
+         unsafe {

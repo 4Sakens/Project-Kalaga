@@ -2680,3 +2680,161 @@ section's fix, 0164 the recomp layer's writer patch, and 0165 the in-game verifi
 the next free number is **0166**. `D:/rdna-regress-tip` holds 0001-0152 (129
 patches, applies clean, never built); `D:/VIctory-RDNA-samebuild2` is through 0151 (128)
 and is what stages 2, 3 and 5 measured.
+
+## Per-pass card time at the boat (2026-12-02)
+
+The card is the limit in Chapter I: the play build reads 12.4-12.8 fps at the
+boat with the card 91-92 % busy and 33 ms of preparing, so what is left to cut
+is the card's own work. This section measures *which passes* it is in, at the
+boat, with a timestamp around every title command list, and separates the
+runtime's own work from the title's.
+
+### The switch and the reader
+
+`VICTORY_GPU_PASS_TIMES=<file>` (diagnostics builds, rdna 0168) writes one
+line per title command list a frame, for 400 frames from the world's first
+frame (`VICTORY_GPU_PASS_FRAMES`, 400; the world is a frame that records 1,000
+or more draws and dispatches), then a `# done` trailer:
+
+```text
+<frame> <index> <ms> <draws> <dispatches> <copies> <targets> <pipelines> <first>
+```
+
+The time is a timestamp at the list's first command and one at its close, in
+the list's own query heap (the machinery `VICTORY_GPU_TIMING` uses, two stamps
+instead of one per command); the targets are the colour targets and depth of
+its first draw, and the pipelines are every pipeline it binds, whose names
+carry each stage's translated-shader hash. The frame is waited for, so the
+stamps are there when the frame is collected. `scripts/gpupasses.py` ranks the
+file:
+
+```text
+python scripts/gpupasses.py read logs/gpu-passes.tsv --top 25 --trim 2
+```
+
+Everything is divided by the window's frames, not by the frames a pass runs
+in, so a pass that runs in 49 of 400 frames costs its time in those 49 and
+nothing in the other 351 (`--by first` also prints its own average, "ms when it
+runs"); the shares add up to the window's card time.
+
+### The run
+
+Diag build of `D:/VIctory-RDNA-passtime` (the play series through 0167 plus
+this switch), preset `rx7600-rdna-retail`, the save restored from the pristine
+snapshot (the user's `logs/pc-data` is not read or written), one launch booked
+through the slot: `logs/gputimes/run-pass.sh`, `logs/gputimes/pass.out`,
+`logs/victory-20261202-220735.log`, `logs/gpu-passes.tsv`. Frames
+1,767-2,166 are the 400-frame window: **74.28 ms of card time a frame on
+average**, and 92.4-142.0 ms in the last sixteen frames, once the boat's
+stream has settled. The timing mode waits for the frame, so the relay's late
+stage is off and the frame is 0.3-1.1 s (1.5-3.5 fps, 87-154 ms on the card,
+42-85 ms preparing, 30-166 ms copying back in the frame lines); the card work
+is what the stamps measure, and the window's average is the play build's card
+busy (~73 ms) within about 2 % — but a pass that waits on a copy queue pays
+that wait inside its own stamp, so the rows that wait are over-weighted, not
+the total.
+
+### The table (top 25 of 244 passes)
+
+| # | ms/frame | share | frames | ms when it runs | lists | draws | dispatches | copies | targets | shaders |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 6.64 | 8.9 % | 400 | 6.64 | 1.00 | 178 | 18.0 | 0.00 | 1920x1080 f10 depth 1920x1080 f19 | [compute 3932709b61f074d0] |
+| 2 | 4.93 | 6.6 % | 400 | 4.93 | 1.00 | 5 | 2.1 | 0.00 | 640x360 f54 | [vertex 96c9731667f957ab, pixel 6800ca4531a415e8] |
+| 3 | 4.46 | 6.0 % | 400 | 4.46 | 1.00 | 206 | 26.0 | 0.00 | - | [compute 6200a2bc2cf0e9e8] |
+| 4 | 3.70 | 5.0 % | 400 | 3.70 | 1.00 | 2 | 3.0 | 0.00 | - | [compute 2dc364df5d3278b8] |
+| 5 | 3.70 | 5.0 % | 307 | 4.82 | 0.77 | 138 | 0.0 | 0.00 | - | [vertex 25ebc92075b62822, pixel 1cd9bc634417a981] |
+| 6 | 3.32 | 4.5 % | 400 | 3.32 | 1.00 | 15 | 58.8 | 0.00 | depth 960x540 f19 | [vertex ed8559670386bfe1, pixel 387423b7209fa45c] |
+| 7 | 2.73 | 3.7 % | 215 | 5.08 | 0.60 | 222 | 0.1 | 0.00 | - | [mesh 9bfc2a16c35cb95b, pixel 6590393ed93ff071] |
+| 8 | 2.65 | 3.6 % | 102 | 10.40 | 0.69 | 125 | 1.3 | 0.00 | depth 1024x4096 f53 | [compute 9146291b38ea9ce1] |
+| 9 | 2.40 | 3.2 % | 65 | 14.79 | 0.16 | 94 | 0.0 | 0.00 | - | [mesh ab56a3caa428829c, pixel edd1598d58e33e4f] |
+| 10 | 2.27 | 3.1 % | 49 | 18.56 | 0.12 | 91 | 0.0 | 0.00 | - | [mesh 903776ba469c8bac, pixel 47ec43235084505f] |
+| 11 | 1.70 | 2.3 % | 235 | 2.89 | 1.67 | 255 | 1.7 | 0.00 | depth 2048x8192 f53 | [compute 9146291b38ea9ce1] |
+| 12 | 1.68 | 2.3 % | 325 | 2.07 | 3.00 | 97 | 4.2 | 0.00 | - | [compute 9146291b38ea9ce1] |
+| 13 | 1.61 | 2.2 % | 225 | 2.86 | 0.56 | 1 | 2.5 | 0.00 | - | [compute 0a5ecfee6b79e13b] |
+| 14 | 1.61 | 2.2 % | 400 | 1.61 | 1.00 | 3 | 24.0 | 0.80 | 320x180 f28 | [compute c381deaed1adb29e] |
+| 15 | 1.56 | 2.1 % | 220 | 2.84 | 0.82 | 87 | 0.8 | 0.00 | 1920x1080 f27,1920x1080 f28,1920x1080 f28,1920x1080 f28,1920x1080 f34,1920x1080 f28 depth 1920x1080 f19 | [compute 9146291b38ea9ce1] |
+| 16 | 1.55 | 2.1 % | 398 | 1.56 | 0.99 | 28 | 12.9 | 0.00 | - | [compute 570f1473f4641b30] |
+| 17 | 1.42 | 1.9 % | 140 | 4.05 | 0.35 | 46 | 0.0 | 0.00 | - | [mesh df4b2c7798c14c90, pixel d9fcb8a4425fc59b] |
+| 18 | 1.23 | 1.7 % | 229 | 2.15 | 0.57 | 0 | 75.3 | 0.00 | - | [compute 0e45e59e93b736e4] |
+| 19 | 1.04 | 1.4 % | 400 | 1.04 | 1.00 | 3 | 13.1 | 0.00 | 128x128 f10 | [vertex 88dc833624e2c5ec, pixel a7cfe758751c20aa] |
+| 20 | 0.92 | 1.2 % | 368 | 1.00 | 0.92 | 22 | 26.7 | 0.00 | 160x90 f10 | [compute 93cbd0fbe56c13e3] |
+| 21 | 0.88 | 1.2 % | 400 | 0.88 | 1.00 | 34 | 49.6 | 0.00 | - | [compute 4e7bba07ffbe5625] |
+| 22 | 0.87 | 1.2 % | 305 | 1.15 | 0.76 | 15 | 2.3 | 0.00 | 1920x1080 f17 depth 1920x1080 f19 | [vertex 1df91ec81a678fd0, pixel 2d0cace65bc05bb2] |
+| 23 | 0.83 | 1.1 % | 398 | 0.84 | 0.99 | 70 | 4.0 | 0.00 | - | [compute 8dd8d739047fe557] |
+| 24 | 0.78 | 1.0 % | 368 | 0.85 | 0.92 | 13 | 11.0 | 0.00 | 1920x1080 f41,1920x1080 f61,1920x1080 f61 depth 1920x1080 f19 | [compute ce2378e5e8711aad] |
+| 25 | 0.70 | 0.9 % | 400 | 0.70 | 1.00 | 0 | 17.1 | 0.00 | - | [compute fd3c748e840337a9] |
+
+The top 25 are 55.21 of the 74.28 ms (74 %); the 24 passes that run in all 400
+frames are 30.46 ms (41 %).
+
+### What it says
+
+- **The biggest is one compute pass, 6.64 ms a frame (8.9 %).** `compute
+  3932709b61f074d0`, into the scene's 1920x1080 R16G16B16A16_FLOAT colour and
+  its 1920x1080 D32G8X24 depth, with 18 dispatches and 178 indirect draws a
+  frame; every frame, one list. It is the title's visibility/geometry pass.
+- **Then the ocean's simulation** (640x360 R16_SNORM, 5 draws, 4.93 ms, 6.6 %),
+  a compute list of 206 draws (4.46 ms), the title's tile lists (`compute
+  2dc364df5d3278b8`, 3.70 ms), a 138-draw list that runs in 307 of 400 frames
+  (3.70 ms a frame over the window, 4.82 when it runs) and the half-resolution
+  depth pass at 960x540 with 58.8 dispatches (3.32 ms).
+- **The virtual shadow map pages are 6.0 ms across four rows**: 1024x4096
+  R16_UINT pages 2.65 ms (10.40 when they run, 102 of 400 frames), 2048x8192
+  1.70 ms, the same program with no depth target 1.68 ms and 1.56 ms into the
+  scene's G-buffer.
+- **The runtime's own work in these lists is the copies: 1.9 ms (2.5 %)**, and
+  1.61 of it is one 320x180 pass's 0.8 copies a frame; the lists that are only
+  copies are 0.04 ms. There are no depth-plane passes: the frame line reads
+  "depth twins: 0 alive, 0 depth planes drawn" and "twin copies per frame:
+  0.0".
+- **The clamp is inside these lists and invisible to them.** The frame line
+  reads 3,367-4,210 indirect executions a frame, every one "clamped after every
+  shader write before them" (`VICTORY_PORT_CONSTANTS_ORDER`); our clamp
+  dispatch binds its pipeline directly (`SetPipelineState` in
+  `record_clamp_as`), so it neither names a pipeline in a row's shader list nor
+  counts as a dispatch, and its time sits in the title's lists. The merge's
+  windows (`VICTORY_INDIRECT_MERGE=2`, in this preset) take the part of that
+  the ordering allows: the quality preset's campaign read 1,248 windows against
+  3,015 standalone clamps a frame.
+
+### The checklist, measured
+
+| what | measured at the boat | verdict |
+|---|---|---|
+| extra copies or resolves | 1.9 ms a frame in the title's lists (2.5 %), 0.04 ms of copy-only lists | not the frame |
+| barriers that serialise | the clamp's two all-UAV waits per standalone record (3,015 a frame in the earlier campaign); narrowing them was measured slower (2026-11-29), and batching them is the POPIN break | the merge already takes what order allows |
+| translated shaders heavier than needed | 3,753 shaders translated; the top passes' DXIL instruction counts are not compared here (no console DXIL to compare against); the translation's wave handling is `set_host_max_wave`/`set_helper_lane_waves` | not measured this run |
+| render targets in the wrong format or size | the top rows' targets are the title's own (f10, f19, f28, f34, f53); no stand-in is in use (no "the host does not render to this format" line; 0137 found none at the boat); 1920x1080 is the title's own 0.5 floor of its dynamic resolution | none found |
+| clears the console gets for free | the title's loads are recorded as it asks; no clear of ours appears as a pass | none found |
+| compute passes the play build used to skip | "dropped 113.8/frame ... a stage of the ray-tracing structure builder, which is off" and "dropped 1.0/frame ... refused [compute 39f0e9aeb156a61c]" (the 85 ms/4K-frame program of the 0136/0163 story) | both skipped, as the play build skips them |
+
+### What was changed
+
+Nothing on the card. No pass the runtime adds at the boat is big enough to be
+worth a switch: the copies are 1.9 ms, the depth twins are 0, and the clamp's
+per-record cost is the preset's existing merge's subject, with the remainder
+needing the ordering the POPIN break forbids. A switch that measured nothing is
+worse than none.
+
+The measurement did find and fix a defect in its own reader: the first version
+divided a pass's time by the frames it appeared in, which overstated every
+intermittent pass by up to 8x (the biggest row read 18.56 ms a frame, against
+2.27 over the window); `scripts/gpupasses.py` now divides by the window's
+frames and prints both numbers.
+
+### Limits of this table
+
+- **Lists whose first draw is an indirect draw report "-" for their targets.**
+  The window above ran on the switch's first build, which recorded targets at
+  the direct draw paths only; the switch as shipped also records them at the
+  indirect execution (`draw.rs`'s `State::execute_indirect`), so the next run
+  fills these in. Rows 3, 4, 5, 7, 9, 10, 12, 13, 16, 17, 18, 21, 23 and 25
+  have none for that reason.
+- The timing mode waits for the frame (the relay's late stage off), so the
+  frame is 0.3-1.1 s and a pass that waits on the copy queue pays the wait
+  inside its stamp. The window's total is the play build's card busy; the
+  individual rows that wait are high.
+- The window starts at the world's first frame; the boat's stream settles over
+  the first hundred frames, so passes that run in all 400 frames are the steady
+  ones and the rest are diluted by the window. A warm-up (`world + N` frames)
+  would sharpen the intermittent rows and is not in this switch yet.
