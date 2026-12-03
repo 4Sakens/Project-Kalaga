@@ -33,9 +33,10 @@ read ranges left unsnapshotted.
     python scripts/recompverify.py logs/recomp-verify.txt --json
 
 Exit status: 0 when every function verify mode admits reached the limit (or
-every call there was), 1 when one did not, 2 when the file cannot be read.
-Mismatches are printed with the report; they are a finding, not a format
-error.
+every call there was), 1 when one did not or when the report compared no calls
+at all (pass --allow-empty when that is expected), 2 when the file cannot be
+read.  Mismatches are printed with the report; they are a finding, not a
+format error.
 """
 
 from __future__ import annotations
@@ -166,6 +167,7 @@ def summarise(report: dict) -> dict:
         "not_called_functions": len(verified) - len(exercised),
         "declined_functions": len(functions) - len(verified),
         "checked": checked,
+        "empty": checked == 0,
         "mismatches": mismatches,
         "disabled": sum(1 for f in functions if f["disabled"]),
         "incomplete": [f["rva"] for f in incomplete],
@@ -194,7 +196,9 @@ def report(summary: dict, out=None) -> None:
         f"  functions {summary['exercised_functions']} called of "
         f"{summary['admitted_functions']} admitted, "
         f"{summary['declined_functions']} declined; "
-        f"{summary['checked']} calls compared, {summary['mismatches']} mismatches, "
+        f"{summary['checked']} calls compared, "
+        f"{summary['mismatches']} "
+        f"{'mismatch' if summary['mismatches'] == 1 else 'mismatches'}, "
         f"{summary['disabled']} disabled",
         file=out,
     )
@@ -224,6 +228,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("report", type=Path, help="the file VICTORY_RECOMP_VERIFY_OUT names")
     parser.add_argument("--json", action="store_true", help="print the summary as JSON")
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="exit 0 when the report compared no calls",
+    )
     args = parser.parse_args(argv)
     try:
         parsed = parse(args.report)
@@ -235,6 +244,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
     else:
         report(summary)
+    if summary["checked"] == 0 and not args.allow_empty:
+        print(
+            "recomp verify: no calls compared in this run; pass --allow-empty "
+            "if that is expected",
+            file=sys.stderr,
+        )
+        return 1
     return 0 if summary["complete"] else 1
 
 

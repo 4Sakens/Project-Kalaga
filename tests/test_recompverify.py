@@ -154,8 +154,38 @@ class CommandLineTests(unittest.TestCase):
             code, out, _err = self.run_main(str(path))
         self.assertEqual(code, 0)
         self.assertIn("image+0x4e95290", out)
-        self.assertIn("1 mismatches", out)
+        self.assertIn("1 mismatch", out)
         self.assertIn("verify cost", out)
+
+    def test_a_report_that_compared_nothing_exits_one(self):
+        text = (
+            "recomp verify: limit=1000\n"
+            "rva end calls checked mismatches disabled contended skipped ns ranges dynamic note\n"
+            "0x43d6eb0 0x43d6ee7 0 0 0 0 0 0 0 6 0 -\n"
+            "totals functions=1 calls=0 checked=0 mismatches=0 disabled=0 "
+            "contended=0 skipped=0 ns=0\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "recomp-verify.txt"
+            path.write_text(text, encoding="utf-8")
+            code, out, err = self.run_main(str(path))
+        self.assertEqual(code, 1)
+        self.assertIn("0 calls compared", out)
+        self.assertIn("no calls compared", err)
+
+    def test_allow_empty_lets_a_report_that_compared_nothing_exit_zero(self):
+        text = (
+            "recomp verify: limit=1000\n"
+            "rva end calls checked mismatches disabled contended skipped ns ranges dynamic note\n"
+            "0x43d6eb0 0x43d6ee7 0 0 0 0 0 0 0 6 0 -\n"
+            "totals functions=1 calls=0 checked=0 mismatches=0 disabled=0 "
+            "contended=0 skipped=0 ns=0\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "recomp-verify.txt"
+            path.write_text(text, encoding="utf-8")
+            code, _out, _err = self.run_main(str(path), "--allow-empty")
+        self.assertEqual(code, 0)
 
     def test_an_incomplete_report_exits_one(self):
         text = REPORT.replace("0x596110 0x5961a0 631 631", "0x596110 0x5961a0 631 17")
