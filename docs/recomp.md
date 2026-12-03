@@ -1093,11 +1093,13 @@ table is the one to quote for "what this gate costs".
 
 The third column is the point of the exercise: only 5 functions are refused
 *solely* by TLS, 99 solely by an indirect branch, 377 solely by a branch out,
-5 solely by an indirect call and 54 solely by an unwind handler. The fourth
+5,354 solely by an indirect call and 54 solely by an unwind handler. The fourth
 column is what a single gate buys on top of the old rules (the old 5,654 plus
 that gate alone).
 
-By number of reasons, the 293,603 refused functions are: 181,072 with one,
+By number of reasons, the 285,741 refused functions (299,257 − 13,516; the
+293,603 the tool prints alongside this histogram is the M1-rules population)
+are: 181,072 with one,
 88,015 with two, 15,133 with three, 1,427 with four, 92 with five and 2 with
 six. The most common pairs are calls-out + branch-out (55,320), calls-out +
 indirect call (27,329) and indirect call + branch-out (6,769) — exactly the
@@ -1192,19 +1194,19 @@ its frame, so no guest stack is dirtied and the harness's byte-for-byte stack
 comparison holds. `Ctx.r[4]` is pre-set to the value the guest's `ret` leaves,
 so the resume needs no stack arithmetic.
 
-The resume path has to find the `Ctx` on a stack it may not touch, and it must
-not use the TEB's `ArbitraryUserPointer` (`gs:0x28`) to do it: that field is
-reserved for the *application*, and during a native fallback the application is
-the title, which is free to keep its own per-thread data there while its code
-runs — writing the `Ctx` into it would hand the title a pointer instead of its
-own data for the length of every fallback. So the DLL allocates one TLS index
-of its own at first use and `recomp_native_jump` stores the `Ctx` in it with
-`TlsSetValue`, which also guarantees that this thread's TEB has a thread-local
-array; the assembly reads the slot back through `gs:0x58` (`ThreadLocalStoragePointer`)
-and the C pair restores the previous value when the call returns, so nesting
-and two threads inside a fallback at once both work. The `__thread` route MinGW
-generates is emulated TLS, which calls back into the CRT and cannot be used
-before any C frame exists. The DLL exports
+The resume path has to find the `Ctx` on a stack it may not touch. The shipped
+trampoline carries it in the TEB's `ArbitraryUserPointer` (`gs:0x28`, documented
+as reserved for the application), saving the title's value on the host stack at
+entry and restoring it on the way out, so two threads inside a fallback at once
+each read their own. That field is only ours for the length of the call, and
+this image never touches it: its `.text` contains **no `gs:[0x28]` access at all**
+(`logs/scan_gs.py` walks every section), so the window costs the title nothing
+here. Two alternatives were built and rejected on evidence rather than taste: a
+`__thread` variable (MinGW lowers it to emulated TLS, which needs a CRT frame
+the resume path does not have) and a `TlsAlloc` slot read through `gs:0x58` (a
+micro-test shows `TlsSetValue` fails for threads that existed before the DLL was
+loaded — the main thread is one — so the resume path would read a stale slot).
+The DLL exports
 `recomp_dll_native_calls` (ABI 2) so a run can report how often the fallback was
 taken, and accepts `recomp_dll_set_native_resolve` for the loader's own bridge.
 The trampoline has no `.pdata` of its own, so an exception that unwinds through
@@ -1256,18 +1258,17 @@ second is a limitation of the bridge, stated here rather than assumed away.
 ### The bigger DLL, and the loader page it needs
 
 `recomp dll --top 20000 --max-bytes 1000000 --min-bytes 16 --any` emits the
-admitted set as 68 C partitions (3,442,912 bytes of the image's code). Two
-classes are left out of the DLL that actually ships, and both are named here
-rather than discovered by a crash:
+admitted set as 68 C partitions; the 13,501 that ship are 3,440,820 bytes of
+the image's code. Two classes are left out of the DLL that actually ships, and
+both are named here rather than discovered by a crash:
 
 - `0xf56460`, the TLS function the harness found a YMM0 defect in (above).
 - `0x5895ff0`, a 90-byte leaf that passes the harness (8 trials, every register
   and every writable byte) but **crashes the title** when its entry is patched:
-  installing the 544 entries the DLL lists before it runs the 30-second
-  benchmark window unchanged, and adding this one crashes within seconds. The
-  same is true of the whole 256-byte neighbourhood around it — 0x5895ff0 is the
-  one entry whose installation flips the run — so it is excluded by RVA and the
-  defect is a known, named gap in this milestone rather than a silent one.
+  installing the 543 entries before it in the DLL's order runs the 30-second
+  benchmark window unchanged, and adding this one (entry 544) crashes within
+  seconds — so it is excluded by RVA and the defect is a known, named gap in
+  this milestone rather than a silent one.
 
 The loader refuses a DLL entry whose bytes no longer hash to what the
 recompiler recorded, so that a DLL can never patch a different build of the
@@ -1291,7 +1292,7 @@ exactly where the loader's build check wants them; the harness above is what
 proves their recompiled versions are right.
 
 The loader's trampoline page was 64 KiB, which caps it at 3,840 entries; 13,501
-trampolines need 211 KiB. Patch 0165 grows the page to 256 KiB (16,128 slots,
+trampolines need 211 KiB. Patch 0167 grows the page to 256 KiB (16,128 slots,
 the bridge pointer staying in the last 4 KiB), and `near_page` now allocates
 the whole page at once, so a range that is only partly free is refused by
 `VirtualAlloc` rather than half-used.
@@ -1306,8 +1307,10 @@ seconds, in the middle of shader translation.** This is recorded here as the
 milestone's open defect, not as a pass:
 
 - The same binary with no recompiled DLL at all holds the 30-second benchmark
-  window and exits on `VICTORY_BENCH_EXIT`, so the fault is in the recompiled
-  path and not in the title's own startup.
+  window (it survived it and was then killed by the harness timeout, not by
+  `VICTORY_BENCH_EXIT`; the same is true of every *survived* bisect run, so
+  "survived the window" is what those runs measure), so the fault is in the
+  recompiled path and not in the title's own startup.
 - Installing fewer functions moves or removes it. `VICTORY_RECOMP_FUNCS=543`
   holds the window; 544 faults. The 544th entry is `0x5895ff0`, which is why it
   is excluded here, but the full 13,501-entry set faults too: there is at least
@@ -1322,15 +1325,10 @@ milestone's open defect, not as a pass:
   it is the same class of gap, and finding it means the same bisection with the
   next name in it.
 
-The same DLL is what the earlier audit's finding was about: the trampoline
-publishes the `Ctx` in the TEB's `ArbitraryUserPointer` for the length of a
-native fallback. That field is documented as reserved for the application, and
-this image's `.text` contains **no `gs:[0x28]` access at all** (`logs/scan_gs.py`
-walks every section and finds none), so the window costs the title nothing here;
-for a title that does use it, the field is saved and restored around each
-fallback and the window would have to be reconsidered. Two alternatives were
-built and rejected on evidence rather than taste: a `__thread` variable (MinGW
-lowers it to emulated TLS, which needs a CRT frame the resume path does not
-have) and a `TlsAlloc` slot read through `gs:0x58` (a micro-test shows
-`TlsSetValue` fails for threads that existed before the DLL was loaded — the
-main thread is one — so the resume path would read a stale slot).
+One thing the run does **not** show, and a reader should not conclude from
+"0 refused": **no proven TLS function is actually active in the game.** The
+seven TLS functions the harness passes are all inside the 13 entries the
+loader's own build hash refuses (it rewrites their `_tls_index` before
+installing), and `0xf56460` is excluded, so every TLS function in this run
+executes on the title's own code. The TLS work's evidence is the harness's
+`tls` mode above, not this run.
