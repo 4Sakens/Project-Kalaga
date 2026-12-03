@@ -553,18 +553,26 @@ disabled**, 706 contended, 4,363 skipped. The four:
   expected `ymm1`, and so on), while `ymm0`/`ymm1` read
   `000000003f975026…` instead — a different value, not a shift.
 
-Both runs passed the A/B's ~44 s fault and ended with no cause in the log:
-the bench voided ("the bench window never completed") and the log's last
-line is a normal pipeline bind (frame 1,526 / 1,368), so the run's ending
-is unrecorded. The loader differs from the A/B's (18:22 vs 19:29, with 0164
-and 0165 in this build), so the 19 s the leaves run went past the A/B's
-fault is not yet attributable to the three until the verify loader also
-runs with `VICTORY_RECOMP_VERIFY` unset. With that caveat, the seven
-functions above — above all `0x4da09d0`, whose 16-byte store wrote zeros
-where the original wrote `5ccd133f…` — are the prime suspects. Next: fix
-each in the lifter (AF in the flag model, and whatever `0x4da09d0` does
-before its first store), replay their recorded inputs in the differential
-harness, then rerun the A/B with four launches a arm.
+The two runs differ in where they end, and that difference is the track.
+The leaves run (410) reached frame 1,526 (63 s) with no first-chance
+exception in its log (`grep -c` = 0 on
+`logs/victory-20261202-202522.log`). The closed run (927) passed the
+A/B's ~44 s fault and then died at about 65 s:
+`logs/victory-20261202-203509.log:9843`: `first-chance exception
+0xc0000005 at 0xcbfd5fe578 (execute 0x8080808080808080: outside the
+address space)`, then a second at `0xcbfd5fc580` with
+`rax=0xd016c4580 rcx=0x2ab8 rdx=0xd016d8130 r9=0xd016c7000
+r14=0x3f3a7773` — the closed run jumped into garbage memory, exactly the
+corruption class a miswritten 16-byte store into a caller's structure
+produces. The loader also differs from the A/B's (18:22 vs 19:29, with
+0164 and 0165 in this build), so loader and outcome both differ; the
+closed run is the closer match to the A/B's ending. The seven functions
+above — above all the closed set's `0x21c21d0` and `0x4da09d0`, whose
+16-byte store wrote zeros where the original wrote `5ccd133f…` — are the
+track. Next: fix each in the lifter (AF in the flag model, and whatever
+`0x4da09d0` does before its first store), replay their recorded inputs in
+the differential harness, then rerun the A/B with four launches a arm; the
+leaves run already shows them running native the rest of the way.
 
 ## Milestone 3: the writers behind "preparing" (2026-12-02)
 
