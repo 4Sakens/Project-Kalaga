@@ -1,0 +1,1790 @@
+From 9ff8fa279efae17fa656760d91b30b947468a453 Mon Sep 17 00:00:00 2001
+From: Project Kalaga <kalaga@localhost>
+Date: Wed, 2 Dec 2026 17:22:10 -0500
+Subject: [PATCH] Recomp: VICTORY_RECOMP_VERIFY, the differential verifier in
+ the running game
+
+M1 substituted the offline differential harness for in-game equivalence.
+This is the real check: for up to the first N calls of each recompiled
+function, inside the running game, the loader snapshots the entry registers,
+YMM, MXCSR, flags and the memory the DLL's read/write range table names (new
+in this change, with ABI 2), runs the title's original at its own address on
+the title's own stack, restores the snapshot, runs the recompiled C, and
+compares everything. A difference names the function, the call number, the
+register or bytes and the inputs in the report, and the function is left
+native for the rest of the run so the game keeps the original's result.
+
+The native call runs on the title's stack, not a copy: the original returns
+through a per-slot 26-byte thunk that puts the slot in r11 without touching a
+guest register, so stack arguments, the shadow space and every stack-derived
+value are exactly what the recompiled run sees. The native call loads the
+guest's YMM, MXCSR and flags before entering the original, and a unit test
+round-trips every register through the call and the return stub.
+
+Diagnostics builds only. Declined, with the reason in the report: a function
+with a write at an address not derivable from its entry registers (it could
+not be snapshotted or restored) and one ending in ret imm16 (the return
+stub's slot arithmetic). A function with dynamic reads alone is verified,
+with a note. A call that arrives while another thread is inside the same
+function's pair is not compared (the report counts it as contended): the
+title never waits on the verifier.
+
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+ crates/victory-loader/src/recomp/mod.rs    |   5 +
+ crates/victory-loader/src/recomp/native.rs | 575 ++++++++++--
+ crates/victory-loader/src/recomp/verify.rs | 976 +++++++++++++++++++++
+ 3 files changed, 1494 insertions(+), 62 deletions(-)
+ create mode 100644 crates/victory-loader/src/recomp/verify.rs
+
+diff --git a/crates/victory-loader/src/recomp/mod.rs b/crates/victory-loader/src/recomp/mod.rs
+index 7ec38ebe..b81f96ae 100644
+--- a/crates/victory-loader/src/recomp/mod.rs
++++ b/crates/victory-loader/src/recomp/mod.rs
+@@ -26,6 +26,11 @@ use victory_pe::PeError;
+ /// Recompiled functions taking over the title's own (the DLL path).
+ pub mod native;
+ 
++/// `VICTORY_RECOMP_VERIFY`: the native original against the recompiled C on
++/// the same state, inside the running game (diagnostics builds).
++#[cfg(all(windows, feature = "diagnostics"))]
++pub mod verify;
++
+ /// One place in the title's image the layer can replace: its id (the module
+ /// and site, e.g. `engine::shadow-res`), the image RVA, the bytes the site is
+ /// verified against before anything is written, what our code does there, and
+diff --git a/crates/victory-loader/src/recomp/native.rs b/crates/victory-loader/src/recomp/native.rs
+index 0ad273a1..5367bb95 100644
+--- a/crates/victory-loader/src/recomp/native.rs
++++ b/crates/victory-loader/src/recomp/native.rs
+@@ -28,6 +28,12 @@
+ //! What this layer refuses, on purpose: a function that is not a `.pdata`
+ //! entry, bytes that do not match, and anything the DLL table does not list.
+ //! Nothing is patched without `VICTORY_RECOMP_FUNCS` naming it.
++//!
++//! Diagnostics builds also carry **verify mode** (`VICTORY_RECOMP_VERIFY=<n>`):
++//! the first `n` calls of every admitted function run the native original and
++//! the recompiled C on the same state and compare everything, with the game
++//! still running. See `recomp/verify.rs`; the layout constants here (the
++//! native call's stack and the slot its return stub finds) are part of it.
+ 
+ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::OnceLock;
+@@ -66,23 +72,58 @@ pub struct RecompEntry {
+     pub flags: u32,
+     pub hash: u64,
+     pub fn_ptr: usize,
++    pub range_count: u32,
++    pub reserved: u32,
++    pub ranges: *const RecompRange,
++}
++
++/// One read/write range of a function (`recomp_ranges_*` in the DLL). The
++/// address is `image + disp` for a RIP-relative access, `disp` for an absolute
++/// one, else `reg[base] + reg[index] * scale + disp`, with `base`/`index` a
++/// `Ctx.r` slot and [`RANGE_BASE_NONE`] for none.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct RecompRange {
++    pub base: u32,
++    pub index: u32,
++    pub scale: u32,
++    pub size: u32,
++    pub access: u32,
++    pub flags: u32,
++    pub disp: i64,
+ }
+ 
++/// `base`/`index` value meaning "none".
++pub const RANGE_BASE_NONE: u32 = 16;
++/// The address cannot be formed from the entry registers; verify mode skips it.
++pub const RANGE_DYNAMIC: u32 = 1;
++/// `disp` is an absolute address, not an image-relative one.
++pub const RANGE_ABSOLUTE: u32 = 2;
++/// The range is written (2), read (1), or both.
++pub const RANGE_WRITE: u32 = 2;
++/// The DLL's entry flag for `ret imm16`.
++pub const ENTRY_RET_POP: u32 = 4;
++
+ #[repr(C)]
+ struct DllHeader {
+     abi: u32,
+     count: u32,
+     ctx_size: u32,
+     patch_len: u32,
++    /// Reserved for an image identity check; the DLL writes zero today.
++    image_hash: u64,
+     build: *const std::ffi::c_char,
+ }
+ 
+ /// The ABI this loader speaks (`recomp_dll.h`'s `RECOMP_DLL_ABI`).
+-pub const ABI: u32 = 1;
++pub const ABI: u32 = 2;
+ /// The title's entry is replaced by `jmp rel32`.
+-const PATCH: usize = 5;
+-/// One slot's stack: the frame at its bottom, the helper's stack above it.
+-const SLOT_SIZE: usize = 16 * 1024;
++pub(super) const PATCH: usize = 5;
++/// One slot's host stack: the frame at its bottom, the helper's stack above it.
++pub(super) const SLOT_SIZE: usize = 16 * 1024;
++/// One slot's stride. The spare stack the copy-based design used is kept as
++/// padding: slot arithmetic elsewhere assumes a stride, not its size.
++pub(super) const SLOT_STRIDE: usize = SLOT_SIZE + 8 * 1024;
+ const SLOTS: usize = 512;
+ 
+ /// Where one recompiled entry landed.
+@@ -92,6 +133,21 @@ pub struct Installed {
+     pub fn_ptr: usize,
+     pub calls: AtomicU64,
+     pub trampoline: usize,
++    /// The entry's `jmp rel32` displacement, so verify mode can put it back
++    /// after running the native original and take it away when it disables a
++    /// function.
++    pub(super) rel: i32,
++    /// The range table the DLL carries for this function.
++    #[cfg(feature = "diagnostics")]
++    pub(super) ranges: Vec<RecompRange>,
++    /// The bytes the patch replaced, read from the live image before the
++    /// patch; running the native original means putting these back for the
++    /// duration of the call.
++    #[cfg(feature = "diagnostics")]
++    pub(super) original: [u8; PATCH],
++    /// Verify mode's counters and its reason for declining, if any.
++    #[cfg(feature = "diagnostics")]
++    pub(super) verify: super::verify::State,
+ }
+ 
+ static ENTRIES: OnceLock<Vec<Installed>> = OnceLock::new();
+@@ -113,22 +169,84 @@ pub fn set_writer(pointer: *mut core::ffi::c_void) {
+ /// at a constant offset (`FRAME_OFF` and the `OFF_*` values below).
+ #[repr(C, align(64))]
+ pub struct Slot {
+-    busy: AtomicU32,
+-    _pad: u32,
+-    frame: Frame,
++    pub(super) busy: AtomicU32,
++    pub(super) _pad: u32,
++    pub(super) frame: Frame,
++    /// The native call's arguments and saved host stack pointer (verify mode).
++    #[cfg(feature = "diagnostics")]
++    pub(super) native: NativeArgs,
++    /// This slot's return thunk, in the thunks' own page (verify mode).
++    #[cfg(feature = "diagnostics")]
++    pub(super) return_stub: usize,
+ }
+ 
+ #[repr(C)]
+-struct Frame {
+-    gpr: [u64; 16],
+-    ymm: [[u64; 4]; 16],
+-    flags: u64,
+-    mxcsr: u32,
++#[derive(Clone, Copy)]
++pub(super) struct Frame {
++    pub(super) gpr: [u64; 16],
++    pub(super) ymm: [[u64; 4]; 16],
++    pub(super) flags: u64,
++    pub(super) mxcsr: u32,
+     /// Index into `ENTRIES`.
+-    entry: u32,
++    pub(super) entry: u32,
+     /// The caller's RSP at the title function's entry (points at the return
+     /// address).
+-    caller_rsp: u64,
++    pub(super) caller_rsp: u64,
++}
++
++impl Frame {
++    pub(super) const fn zeroed() -> Frame {
++        Frame {
++            gpr: [0; 16],
++            ymm: [[0; 4]; 16],
++            flags: 0,
++            mxcsr: 0,
++            entry: 0,
++            caller_rsp: 0,
++        }
++    }
++}
++
++/// The arguments [`native_call`] hands the native original, and where it
++/// saves the host's stack pointer for [`native_stub`]. The offsets are part of
++/// the assembly below and are asserted in the tests.
++#[cfg(feature = "diagnostics")]
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(super) struct NativeArgs {
++    pub(super) gpr: [u64; 16],
++    pub(super) ymm: [[u64; 4]; 16],
++    pub(super) flags: u64,
++    pub(super) mxcsr: u32,
++    pub(super) _pad: u32,
++    /// The title's stack pointer at the entry (kept for the report).
++    pub(super) stack_src: u64,
++    /// Where the native call starts: the same pointer, on the title's stack.
++    pub(super) stack_dst: u64,
++    /// `image + rva` of the native original.
++    pub(super) target: u64,
++    /// [`native_stub`]'s address, put in the return-address slot.
++    pub(super) stub: u64,
++    /// Saved by [`native_call`], restored by [`native_stub`].
++    pub(super) host_rsp: u64,
++}
++
++#[cfg(feature = "diagnostics")]
++impl NativeArgs {
++    pub(super) const fn zeroed() -> NativeArgs {
++        NativeArgs {
++            gpr: [0; 16],
++            ymm: [[0; 4]; 16],
++            flags: 0,
++            mxcsr: 0,
++            _pad: 0,
++            stack_src: 0,
++            stack_dst: 0,
++            target: 0,
++            stub: 0,
++            host_rsp: 0,
++        }
++    }
+ }
+ 
+ const FRAME_OFF: usize = std::mem::offset_of!(Slot, frame);
+@@ -168,7 +286,7 @@ unsafe extern "C" fn bridge() {
+         "lock xchg dword ptr [rcx], edx",
+         "test edx, edx",
+         "jz 3f",
+-        "add rcx, {slot_size}",
++        "add rcx, {stride}",
+         "inc eax",
+         "cmp eax, {slots}",
+         "jb 2b",
+@@ -288,10 +406,161 @@ unsafe extern "C" fn bridge() {
+         mxcsr = const OFF_MXCSR,
+         ymm = const OFF_YMM,
+         slot_size = const SLOT_SIZE,
++        stride = const SLOT_STRIDE,
+         slots = const SLOTS,
+     )
+ }
+ 
++/// Runs the title's native original for verify mode.
++///
++/// `rcx` is the [`NativeArgs`]: the entry registers, the synthetic stack the
++/// caller filled, the target, and the return stub. The host's callee-saved
++/// registers are saved here and restored by [`native_stub`]; guest registers
++/// are loaded without touching memory, `rsp` last but for `r11`, and the jump
++/// to the target is a `ret` through a value pushed on the native stack.
++#[cfg(all(windows, feature = "diagnostics"))]
++#[unsafe(naked)]
++pub(super) unsafe extern "C" fn native_call(_args: *mut NativeArgs) -> *mut Slot {
++    core::arch::naked_asm!(
++        "push rbx",
++        "push rbp",
++        "push rsi",
++        "push rdi",
++        "push r12",
++        "push r13",
++        "push r14",
++        "push r15",
++        "mov r11, rcx",
++        "mov [r11 + 688], rsp",
++        // The guest's vector state, rounding mode and flags, exactly as the
++        // bridge captured them at the call site: the original reads them.
++        "ldmxcsr [r11 + 648]",
++        "push qword ptr [r11 + 640]",
++        "popfq",
++        "vmovups ymm0,  [r11 + 128 + 0*32]",
++        "vmovups ymm1,  [r11 + 128 + 1*32]",
++        "vmovups ymm2,  [r11 + 128 + 2*32]",
++        "vmovups ymm3,  [r11 + 128 + 3*32]",
++        "vmovups ymm4,  [r11 + 128 + 4*32]",
++        "vmovups ymm5,  [r11 + 128 + 5*32]",
++        "vmovups ymm6,  [r11 + 128 + 6*32]",
++        "vmovups ymm7,  [r11 + 128 + 7*32]",
++        "vmovups ymm8,  [r11 + 128 + 8*32]",
++        "vmovups ymm9,  [r11 + 128 + 9*32]",
++        "vmovups ymm10, [r11 + 128 + 10*32]",
++        "vmovups ymm11, [r11 + 128 + 11*32]",
++        "vmovups ymm12, [r11 + 128 + 12*32]",
++        "vmovups ymm13, [r11 + 128 + 13*32]",
++        "vmovups ymm14, [r11 + 128 + 14*32]",
++        "vmovups ymm15, [r11 + 128 + 15*32]",
++        // `Ctx.r` order: rsp is 4 and is not loaded (the native stack pointer
++        // is the title's call-site rsp, `stack_dst`); rbp, rsi and rdi are 5,
++        // 6 and 7.
++        "mov rax, [r11 + 0]",
++        "mov rcx, [r11 + 8]",
++        "mov rdx, [r11 + 16]",
++        "mov rbx, [r11 + 24]",
++        "mov rbp, [r11 + 40]",
++        "mov rsi, [r11 + 48]",
++        "mov rdi, [r11 + 56]",
++        "mov r8,  [r11 + 64]",
++        "mov r9,  [r11 + 72]",
++        "mov r10, [r11 + 80]",
++        "mov r12, [r11 + 96]",
++        "mov r13, [r11 + 104]",
++        "mov r14, [r11 + 112]",
++        "mov r15, [r11 + 120]",
++        "mov rsp, [r11 + 664]",
++        "push qword ptr [r11 + 672]",
++        "mov r11, [r11 + 88]",
++        "ret",
++    )
++}
++
++/// Where the native original returns to, through a per-slot thunk that puts
++/// the slot in `r11` (see [`write_return_stub`]). Entered with `rsp` one past
++/// the title's return-address slot and `[rsp]` holding the title's `r11`,
++/// which the thunk pushed; the results go straight into the slot's frame and
++/// the host stack pointer saved by [`native_call`] brings us back to Rust
++/// with the slot in `rax`.
++#[cfg(all(windows, feature = "diagnostics"))]
++#[unsafe(naked)]
++pub(super) unsafe extern "C" fn native_stub() -> *mut Slot {
++    core::arch::naked_asm!(
++        // Entered from this slot's return thunk with r11 = the slot, rsp =
++        // the title's own stack pointer and [rsp] = the title's r11, which
++        // the thunk pushed. The native call runs on the title's stack
++        // itself, so everything derived from rsp — including the arithmetic
++        // flags its epilogue leaves — is exactly what the recompiled run
++        // produces.
++        "pushfq",
++        "mov [r11 + 8], rax",
++        "mov rax, [rsp]",
++        "mov [r11 + 648], rax",
++        "mov rax, [rsp + 8]",
++        "mov [r11 + 96], rax",
++        "mov [r11 + 16], rcx",
++        "mov [r11 + 24], rdx",
++        "mov [r11 + 32], rbx",
++        // `Ctx.r` order: 4 is rsp (left as the entry value), 5 rbp, 6 rsi,
++        // 7 rdi — so these land at 48, 56 and 64.
++        "mov [r11 + 48], rbp",
++        "mov [r11 + 56], rsi",
++        "mov [r11 + 64], rdi",
++        "mov [r11 + 72], r8",
++        "mov [r11 + 80], r9",
++        "mov [r11 + 88], r10",
++        "mov [r11 + 104], r12",
++        "mov [r11 + 112], r13",
++        "mov [r11 + 120], r14",
++        "mov [r11 + 128], r15",
++        "stmxcsr [r11 + 656]",
++        "vmovups [r11 + 136], ymm0",
++        "vmovups [r11 + 168], ymm1",
++        "vmovups [r11 + 200], ymm2",
++        "vmovups [r11 + 232], ymm3",
++        "vmovups [r11 + 264], ymm4",
++        "vmovups [r11 + 296], ymm5",
++        "vmovups [r11 + 328], ymm6",
++        "vmovups [r11 + 360], ymm7",
++        "vmovups [r11 + 392], ymm8",
++        "vmovups [r11 + 424], ymm9",
++        "vmovups [r11 + 456], ymm10",
++        "vmovups [r11 + 488], ymm11",
++        "vmovups [r11 + 520], ymm12",
++        "vmovups [r11 + 552], ymm13",
++        "vmovups [r11 + 584], ymm14",
++        "vmovups [r11 + 616], ymm15",
++        "mov rax, r11",
++        "mov rsp, [r11 + {host}]",
++        "pop r15",
++        "pop r14",
++        "pop r13",
++        "pop r12",
++        "pop rdi",
++        "pop rsi",
++        "pop rbp",
++        "pop rbx",
++        "ret",
++        host = const OFF_SLOT_HOST_RSP,
++    )
++}
++
++/// `Slot`'s `native` field, and the saved host stack pointer inside it. The
++/// assembly above addresses both by these constants.
++#[cfg(feature = "diagnostics")]
++pub(super) const NATIVE_OFF: usize = std::mem::offset_of!(Slot, native);
++#[cfg(feature = "diagnostics")]
++pub(super) const OFF_SLOT_HOST_RSP: usize = NATIVE_OFF + 688;
++#[cfg(feature = "diagnostics")]
++pub(super) const OFF_SLOT_STACK_DST: usize = NATIVE_OFF + 664;
++#[cfg(feature = "diagnostics")]
++pub(super) const OFF_SLOT_TARGET: usize = NATIVE_OFF + 672;
++#[cfg(feature = "diagnostics")]
++pub(super) const OFF_SLOT_STUB: usize = NATIVE_OFF + 680;
++#[cfg(feature = "diagnostics")]
++pub(super) const OFF_SLOT_SRC: usize = NATIVE_OFF + 656;
++
+ /// Builds the `Ctx` from the saved frame, runs the recompiled function, and
+ /// writes its results back into the frame. Returns the slot so the assembly
+ /// can restore from it.
+@@ -299,16 +568,20 @@ extern "C" fn bridge_run(slot: *mut Slot) -> *mut Slot {
+     // SAFETY: the only caller is `bridge`, which took this slot and filled
+     // its frame; the pointer is one of the leaked `SLOTS` entries.
+     let slot_ref = unsafe { &mut *slot };
+-    let frame = &mut slot_ref.frame;
+     let entries = ENTRIES.get();
+     let Some(entries) = entries else {
+         return slot;
+     };
+-    let Some(entry) = entries.get(frame.entry as usize) else {
++    let index = slot_ref.frame.entry as usize;
++    let Some(entry) = entries.get(index) else {
+         return slot;
+     };
+     entry.calls.fetch_add(1, Ordering::Relaxed);
+ 
++    // The frame is copied out before verify mode is offered the slot: it may
++    // run the native original and the recompiled C itself, and its own borrow
++    // of the slot must not overlap this one.
++    let frame = slot_ref.frame;
+     let caller_rsp = frame.caller_rsp;
+     let image = image_base();
+     let mut ctx = Ctx {
+@@ -344,24 +617,44 @@ extern "C" fn bridge_run(slot: *mut Slot) -> *mut Slot {
+     let return_address = unsafe { (caller_rsp as *const u64).read_unaligned() };
+     unsafe { (caller_rsp as *mut u64).write_unaligned(0) };
+ 
+-    // SAFETY: the DLL's table says this address is a recompiled function of
+-    // this image with the ABI in `Ctx`.
+-    let run: extern "C" fn(*mut Ctx) = unsafe { std::mem::transmute(entry.fn_ptr) };
+-    run(&mut ctx);
++    #[cfg(all(windows, feature = "diagnostics"))]
++    let verified = super::verify::maybe_run(slot, entry, &mut ctx, caller_rsp);
++    #[cfg(not(all(windows, feature = "diagnostics")))]
++    let verified: Option<Frame> = None;
++
++    let output = match verified {
++        // Verify mode ran both and decided which result the game keeps.
++        Some(frame) => frame,
++        None => {
++            // SAFETY: the DLL's table says this address is a recompiled
++            // function of this image with the ABI in `Ctx`.
++            let run: extern "C" fn(*mut Ctx) = unsafe { std::mem::transmute(entry.fn_ptr) };
++            run(&mut ctx);
++            Frame {
++                gpr: ctx.r,
++                flags: (ctx.cf as u64)
++                    | (ctx.pf as u64) << 2
++                    | (ctx.af as u64) << 4
++                    | (ctx.zf as u64) << 6
++                    | (ctx.sf as u64) << 7
++                    | (ctx.df as u64) << 10
++                    | (ctx.of as u64) << 11
++                    | (frame.flags & !0xcd5),
++                mxcsr: ctx.mxcsr,
++                // SAFETY: `ctx.v` is sixteen 32-byte vectors, the same shape
++                // as `ymm`.
++                ymm: unsafe { std::mem::transmute_copy(&ctx.v) },
++                ..frame
++            }
++        }
++    };
+ 
+     unsafe { (caller_rsp as *mut u64).write_unaligned(return_address) };
+-    frame.gpr = ctx.r;
+-    frame.flags = (ctx.cf as u64)
+-        | (ctx.pf as u64) << 2
+-        | (ctx.af as u64) << 4
+-        | (ctx.zf as u64) << 6
+-        | (ctx.sf as u64) << 7
+-        | (ctx.df as u64) << 10
+-        | (ctx.of as u64) << 11
+-        | (frame.flags & !0xcd5);
+-    frame.mxcsr = ctx.mxcsr;
+-    // SAFETY: `ctx.v` is sixteen 32-byte vectors, the same shape as `ymm`.
+-    frame.ymm = unsafe { std::mem::transmute_copy(&ctx.v) };
++    let frame = &mut slot_ref.frame;
++    frame.gpr = output.gpr;
++    frame.flags = output.flags;
++    frame.mxcsr = output.mxcsr;
++    frame.ymm = output.ymm;
+     slot
+ }
+ 
+@@ -371,7 +664,7 @@ extern "C" fn bridge_run(slot: *mut Slot) -> *mut Slot {
+ /// could be holding while it calls into recompiled code.
+ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+ static IMAGE_SIZE: AtomicU64 = AtomicU64::new(0);
+-fn image_base() -> (*mut u8, u64) {
++pub(super) fn image_base() -> (*mut u8, u64) {
+     (
+         IMAGE_BASE.load(Ordering::Relaxed) as *mut u8,
+         IMAGE_SIZE.load(Ordering::Relaxed),
+@@ -387,8 +680,8 @@ mod win {
+     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+     use windows_sys::Win32::System::Memory::{
+-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
+-        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_FREE,
++        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualQuery,
++        MEMORY_BASIC_INFORMATION, MEM_FREE,
+     };
+     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+ 
+@@ -499,6 +792,7 @@ mod win {
+                 count: header.count,
+                 ctx_size: header.ctx_size,
+                 patch_len: header.patch_len,
++                image_hash: header.image_hash,
+                 build: header.build,
+             },
+             table: table.to_vec(),
+@@ -579,10 +873,30 @@ mod win {
+             println!("recomp native: no free page within 2 GiB of the image; nothing replaced");
+             return 0;
+         };
++        // Verify mode returns through one 26-byte thunk per slot. They get a
++        // page of their own: the trampoline page is sized for the admitted
++        // set (thousands of 16-byte entries), and a thunk placed among them
++        // would be overwritten the moment the set grew past it.
++        #[cfg(feature = "diagnostics")]
++        // SAFETY: a fresh executable page, never freed (the thunks live as
++        // long as the patched entries).
++        let thunks = unsafe {
++            VirtualAlloc(
++                core::ptr::null(),
++                0x1_0000,
++                MEM_COMMIT | MEM_RESERVE,
++                PAGE_EXECUTE_READWRITE,
++            )
++        } as usize;
++        #[cfg(feature = "diagnostics")]
++        if thunks == 0 {
++            println!("recomp native: no page for the native return thunks; nothing replaced");
++            return 0;
++        }
+         // SAFETY: our own page, zeroed, never freed (the bridge uses it for
+         // the life of the process).
+         let slots: *mut Slot = unsafe {
+-            let layout = std::alloc::Layout::from_size_align(SLOTS * SLOT_SIZE, 64).unwrap();
++            let layout = std::alloc::Layout::from_size_align(SLOTS * SLOT_STRIDE, 64).unwrap();
+             std::alloc::alloc_zeroed(layout) as *mut Slot
+         };
+         if slots.is_null() {
+@@ -590,9 +904,27 @@ mod win {
+             return 0;
+         }
+         SLOT_BASE.store(slots as usize, Ordering::Release);
++        // One return thunk per slot, so the native call can run on the
++        // title's own stack and the stub can still find its slot. Written
++        // once, before any entry is patched.
++        #[cfg(feature = "diagnostics")]
++        {
++            for i in 0..SLOTS {
++                let at = thunks + i * 32;
++                let slot = slots as usize + i * SLOT_STRIDE;
++                // SAFETY: our own executable page and our own slot block.
++                unsafe {
++                    write_return_stub(at, slot);
++                    (*(slot as *mut Slot)).return_stub = at;
++                }
++            }
++            // SAFETY: the thunk page was just written; publish it.
++            unsafe {
++                FlushInstructionCache(GetCurrentProcess(), thunks as *const _, SLOTS * 32);
++            }
++        }
+ 
+         let mut entries: Vec<Installed> = Vec::new();
+-        let mut pending: Vec<(u32, i32)> = Vec::new();
+         let mut refused = 0usize;
+         for index in selected {
+             let entry = &dll.table[index];
+@@ -658,13 +990,41 @@ mod win {
+             // The entry patch waits until the table is published: a title
+             // thread that enters a patched function before that would find no
+             // table and return without running the function.
+-            pending.push((entry.rva, rel as i32));
++            #[cfg(feature = "diagnostics")]
++            let mut original = [0u8; PATCH];
++            #[cfg(feature = "diagnostics")]
++            let ranges: Vec<RecompRange> = if entry.range_count > 0 && !entry.ranges.is_null() {
++                // SAFETY: the DLL's table says its ranges array has this many
++                // entries and lives for the life of the module.
++                unsafe { std::slice::from_raw_parts(entry.ranges, entry.range_count as usize) }
++                    .to_vec()
++            } else {
++                Vec::new()
++            };
++            #[cfg(feature = "diagnostics")]
++            {
++                // SAFETY: the live bytes were hashed and checked above.
++                unsafe {
++                    std::ptr::copy_nonoverlapping(
++                        (base + rva) as *const u8,
++                        original.as_mut_ptr(),
++                        PATCH,
++                    );
++                }
++            }
+             entries.push(Installed {
+                 rva: entry.rva,
+                 end: entry.end,
+                 fn_ptr: entry.fn_ptr,
+                 calls: AtomicU64::new(0),
+                 trampoline,
++                rel: rel as i32,
++                #[cfg(feature = "diagnostics")]
++                verify: crate::recomp::verify::State::for_entry(entry.flags, &ranges),
++                #[cfg(feature = "diagnostics")]
++                ranges,
++                #[cfg(feature = "diagnostics")]
++                original,
+             });
+         }
+         if entries.is_empty() {
+@@ -685,30 +1045,24 @@ mod win {
+         // patched function must find the table, or the call would return
+         // without running anything.
+         let _ = ENTRIES.set(entries);
+-        for (rva, rel) in pending {
+-            // SAFETY: the RVA was checked against `.pdata` and the image size
+-            // above, and nothing of the title has run a patched entry yet.
+-            unsafe {
+-                let mut old = 0u32;
+-                if VirtualProtect(
+-                    (base + rva as usize) as *const _,
+-                    PATCH,
+-                    PAGE_EXECUTE_READWRITE,
+-                    &mut old,
+-                ) == 0
+-                {
+-                    println!("recomp native: image+{rva:#x} is not writable; left alone");
+-                    continue;
++        if let Some(list) = ENTRIES.get() {
++            for installed in list {
++                if !patch_entry(base, installed.rva, installed.rel) {
++                    println!(
++                        "recomp native: image+{:#x} is not writable; left alone",
++                        installed.rva
++                    );
+                 }
+-                let at = (base + rva as usize) as *mut u8;
+-                at.write(0xE9);
+-                at.add(1).cast::<i32>().write_unaligned(rel);
+-                VirtualProtect((base + rva as usize) as *const _, PATCH, old, &mut old);
+-                FlushInstructionCache(
+-                    GetCurrentProcess(),
+-                    (base + rva as usize) as *const _,
+-                    PATCH,
+-                );
++            }
++        }
++        #[cfg(all(windows, feature = "diagnostics"))]
++        {
++            let limit = verify_limit();
++            if limit > 0 {
++                let path = std::env::var("VICTORY_RECOMP_VERIFY_OUT")
++                    .unwrap_or_else(|_| "recomp-verify.txt".to_owned());
++                crate::recomp::verify::configure(limit, &path);
++                println!("recomp verify: the first {limit} calls of each function; report {path}");
+             }
+         }
+         println!(
+@@ -784,6 +1138,93 @@ pub fn install(base: usize, size: usize) -> usize {
+     win::install(base, size)
+ }
+ 
++/// `VICTORY_RECOMP_VERIFY`: how many calls of each admitted function verify
++/// mode checks. Diagnostics builds only; zero (off) everywhere else.
++#[cfg(all(windows, feature = "diagnostics"))]
++fn verify_limit() -> u32 {
++    std::env::var("VICTORY_RECOMP_VERIFY")
++        .ok()
++        .and_then(|v| v.trim().parse().ok())
++        .unwrap_or(0)
++}
++
++/// One slot's return thunk, in the thunks' own executable page: `push r11;
++/// mov r11, slot; jmp [rip]` with [`native_stub`]'s address in the eight bytes
++/// after the jump. It is what the native function's `ret` lands on, and how
++/// the stub learns which slot it belongs to without deriving it from the
++/// title's stack pointer (the native call runs on that pointer). 32 bytes are
++/// reserved per thunk, so slots sit at `slot * 32`.
++#[cfg(all(windows, feature = "diagnostics"))]
++pub(super) unsafe fn write_return_stub(at: usize, slot: usize) {
++    // SAFETY: `at` is this loader's own executable page.
++    unsafe {
++        let code = at as *mut u8;
++        code.write(0x41);
++        code.add(1).write(0x53); // push r11
++        code.add(2).write(0x49);
++        code.add(3).write(0xBB); // mov r11, imm64
++        (code.add(4) as *mut u64).write_unaligned(slot as u64);
++        code.add(12).write(0xFF);
++        code.add(13).write(0x25); // jmp qword ptr [rip + 0]
++        (code.add(14) as *mut i32).write_unaligned(0);
++        (code.add(18) as *mut u64)
++            .write_unaligned(native_stub as *const () as usize as u64);
++    }
++}
++
++/// Writes the entry's `jmp rel32`. Verify mode also restores it after running
++/// the native original, and proves the entry keeps the native result by taking
++/// it away when a mismatch disables the function. Returns false when the page
++/// refuses to become writable.
++pub(super) fn patch_entry(base: usize, rva: u32, rel: i32) -> bool {
++    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
++    use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE};
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    let at = (base + rva as usize) as *mut u8;
++    let mut old = 0u32;
++    // SAFETY: the RVA was checked against `.pdata` and the image size when it
++    // was installed; the page is made writable for exactly the patch and put
++    // back the way it was.
++    unsafe {
++        if VirtualProtect(at as *const _, PATCH, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
++            return false;
++        }
++        at.write(0xE9);
++        at.add(1).cast::<i32>().write_unaligned(rel);
++        VirtualProtect(at as *const _, PATCH, old, &mut old);
++        FlushInstructionCache(GetCurrentProcess(), at as *const _, PATCH);
++    }
++    true
++}
++
++/// Puts the bytes the patch replaced back, so the next call runs the title's
++/// own code. Used to run the native original, and to leave a function native
++/// for the rest of the run after a mismatch.
++#[cfg(all(windows, feature = "diagnostics"))]
++pub(super) fn restore_entry(base: usize, rva: u32, original: &[u8; PATCH]) {
++    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
++    use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE};
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    let at = (base + rva as usize) as *mut u8;
++    let mut old = 0u32;
++    // SAFETY: the same entry `patch_entry` writes; the bytes are the ones read
++    // from it before the patch.
++    unsafe {
++        if VirtualProtect(at as *const _, PATCH, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
++            return;
++        }
++        std::ptr::copy_nonoverlapping(original.as_ptr(), at, PATCH);
++        VirtualProtect(at as *const _, PATCH, old, &mut old);
++        FlushInstructionCache(GetCurrentProcess(), at as *const _, PATCH);
++    }
++}
++
++/// The installed entries, for verify mode's report.
++#[cfg(all(windows, feature = "diagnostics"))]
++pub(super) fn entries() -> Option<&'static [Installed]> {
++    ENTRIES.get().map(|entries| entries.as_slice())
++}
++
+ /// The entry's live call count, for the report (tests and diagnostics).
+ pub fn calls() -> Vec<(u32, u64)> {
+     ENTRIES
+@@ -895,6 +1336,9 @@ mod tests {
+                 flags: 1,
+                 hash: 0,
+                 fn_ptr: 0,
++                range_count: 0,
++                reserved: 0,
++                ranges: core::ptr::null(),
+             })
+             .collect()
+     }
+@@ -974,6 +1418,13 @@ mod tests {
+             fn_ptr: add4 as *const () as usize,
+             calls: AtomicU64::new(0),
+             trampoline: 0,
++            rel: 0,
++            #[cfg(feature = "diagnostics")]
++            verify: crate::recomp::verify::State::for_entry(0, &[]),
++            #[cfg(feature = "diagnostics")]
++            ranges: Vec::new(),
++            #[cfg(feature = "diagnostics")]
++            original: [0u8; PATCH],
+         }]);
+         // SAFETY: the thunk pushes the index the entry table has and calls the
+         // bridge, which is the path a patched title function takes.
+diff --git a/crates/victory-loader/src/recomp/verify.rs b/crates/victory-loader/src/recomp/verify.rs
+new file mode 100644
+index 00000000..9da1fe1d
+--- /dev/null
++++ b/crates/victory-loader/src/recomp/verify.rs
+@@ -0,0 +1,976 @@
++//! `VICTORY_RECOMP_VERIFY=<n>`: equivalence, inside the running game.
++//!
++//! The offline differential harness (`tools/diff`, in the private tree) maps
++//! the image and compares a function on random state before the game boots.
++//! That is a substitution for the real question — does a recompiled function
++//! behave like the original *in the game* — because the state it feeds is
++//! synthetic. This module answers it on the state the title itself produces:
++//! for the first `n` calls of every admitted function, it
++//!
++//! 1. reads the entry registers, YMM file, MXCSR and flags, and snapshots the
++//!    memory the DLL's read/write range table says the function touches
++//!    (bases resolved from the entry state; `rsp`-relative and dynamic ranges
++//!    are the function's own frame or unknowable at entry, and are skipped);
++//! 2. puts the title's original five entry bytes back, runs the native
++//!    original on the title's own stack (its entry rsp is the call site's),
++//!    and captures every register, the flags, MXCSR and the memory after it;
++//! 3. writes the entry's `jmp` back, restores the snapshot, runs the
++//!    recompiled C through the normal bridge path, and captures the same;
++//! 4. compares all fifteen general registers (the stack pointer differs by
++//!    construction: each ran on its own stack, so the recompiled side is
++//!    checked to be back at its entry pointer), the arithmetic flags, MXCSR,
++//!    all sixteen YMM registers and every snapshotted byte.
++//!
++//! Any difference is written to the report with the function, the call
++//! number, the differing register or bytes and the inputs, and the function is
++//! disabled for the rest of the run: its entry is left as the title's own
++//! code, and the call that found the difference keeps the native result.
++//!
++//! The native call runs on the title's stack, not a copy: its entry `rsp` is
++//! the call site's pointer, so every stack argument and every stack-derived
++//! value — including the arithmetic flags an epilogue's `add rsp, n` leaves —
++//! is exactly what the recompiled run sees. The title's return address at
++//! `[rsp]` is replaced for the duration by the slot's return thunk, which
++//! saves the result registers and hands the slot back to Rust; the original
++//! return address is put back before the recompiled run.
++//!
++//! Diagnostics builds only: in a release build this module does not exist and
++//! `VICTORY_RECOMP_VERIFY` does nothing.
++
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++
++use super::native::{
++    self, Ctx, Frame, Installed, RecompRange, Slot, RANGE_BASE_NONE, RANGE_DYNAMIC, RANGE_WRITE,
++    SLOT_SIZE,
++};
++
++/// How many calls of each function are compared; zero is off.
++static LIMIT: AtomicU32 = AtomicU32::new(0);
++/// The report's path, once [`configure`] has named it.
++static REPORT: OnceLock<String> = OnceLock::new();
++/// Mismatch details, kept for the report. Bounded: a broken function can
++/// differ on every byte, and the first few are the ones that name the bug.
++static DETAILS: Mutex<Vec<String>> = Mutex::new(Vec::new());
++const MAX_DETAILS: usize = 64;
++
++/// Per-entry verify state. One per admitted function; the counters are the
++/// report's rows.
++pub(super) struct State {
++    pub(super) checked: AtomicU32,
++    pub(super) mismatches: AtomicU32,
++    pub(super) contended: AtomicU32,
++    pub(super) skipped: AtomicU32,
++    pub(super) disabled: AtomicBool,
++    /// Held by the one thread allowed to run this function's pair; a second
++    /// caller runs the recompiled version without verifying.
++    pub(super) busy: AtomicBool,
++    /// Time spent verifying this function, in nanoseconds.
++    pub(super) ns: AtomicU64,
++    /// Why verify mode declines this function, if it does.
++    pub(super) note: Option<&'static str>,
++    /// The DLL's range count and how many of them are dynamic.
++    pub(super) ranges: u32,
++    pub(super) dynamic: u32,
++}
++
++impl State {
++    pub(super) fn for_entry(flags: u32, ranges: &[RecompRange]) -> State {
++        let dynamic = ranges
++            .iter()
++            .filter(|r| r.flags & RANGE_DYNAMIC != 0)
++            .count() as u32;
++        let note = if flags & native::ENTRY_RET_POP != 0 {
++            // The stub finds the slot from the stack pointer the callee's
++            // `ret` leaves; `ret imm16` moves it and the slot would be missed.
++            Some("ret-imm16")
++        } else if ranges
++            .iter()
++            .any(|r| r.flags & RANGE_DYNAMIC != 0 && r.access & RANGE_WRITE != 0)
++        {
++            // A write at an address computed inside the function cannot be
++            // snapshotted or restored, and running the pair would feed the
++            // recompiled version the native version's write.
++            Some("dynamic-write")
++        } else if dynamic > 0 {
++            Some("dynamic-reads")
++        } else {
++            None
++        };
++        State {
++            checked: AtomicU32::new(0),
++            mismatches: AtomicU32::new(0),
++            contended: AtomicU32::new(0),
++            skipped: AtomicU32::new(0),
++            disabled: AtomicBool::new(false),
++            busy: AtomicBool::new(false),
++            ns: AtomicU64::new(0),
++            note,
++            ranges: ranges.len() as u32,
++            dynamic,
++        }
++    }
++}
++
++/// Resets the busy flag however [`maybe_run`] leaves.
++struct Busy<'a>(&'a AtomicBool);
++
++impl Drop for Busy<'_> {
++    fn drop(&mut self) {
++        self.0.store(false, Ordering::Release);
++    }
++}
++
++/// Turns verify mode on and starts the report writer. Called once, from the
++/// loader's install, when `VICTORY_RECOMP_VERIFY` is set.
++pub(super) fn configure(limit: u32, path: &str) {
++    LIMIT.store(limit, Ordering::Release);
++    if REPORT.set(path.to_owned()).is_ok() {
++        std::thread::spawn(writer);
++    }
++}
++
++/// One snapshot: an address, the bytes it held, and whether the function may
++/// write there (only those are ever put back).
++struct Bytes {
++    addr: usize,
++    data: Vec<u8>,
++    write: bool,
++}
++
++/// What the range table resolves to for this call.
++struct Plan {
++    live: Vec<Bytes>,
++    skipped: u32,
++}
++
++/// Runs the pair for this call if verify mode asks for it, and returns the
++/// frame the game must keep. `None` means "not verifying this call": the
++/// caller runs the recompiled function as usual.
++pub(super) fn maybe_run(
++    slot: *mut Slot,
++    entry: &Installed,
++    ctx: &mut Ctx,
++    caller_rsp: u64,
++) -> Option<Frame> {
++    let limit = LIMIT.load(Ordering::Acquire);
++    if limit == 0 {
++        return None;
++    }
++    let state = &entry.verify;
++    // `dynamic-reads` is verified (its writes are all static, so the runs see
++    // the same memory); the other notes are why a function is declined.
++    if state.note.is_some_and(|note| note != "dynamic-reads")
++        || state.disabled.load(Ordering::Acquire)
++    {
++        return None;
++    }
++    if state.checked.load(Ordering::Relaxed) >= limit {
++        return None;
++    }
++    // One verifier per function. A second title thread that enters while the
++    // pair runs takes the ordinary path: its call is not checked, and it does
++    // not wait on the verifier.
++    if state.busy.swap(true, Ordering::Acquire) {
++        // Another title thread is inside this function's pair; its call takes
++        // the ordinary path and is not compared.
++        state.contended.fetch_add(1, Ordering::Relaxed);
++        return None;
++    }
++    let _busy = Busy(&state.busy);
++    if state.disabled.load(Ordering::Acquire) || state.checked.load(Ordering::Relaxed) >= limit {
++        return None;
++    }
++    let started = Instant::now();
++    let outcome = pair(slot, entry, ctx, caller_rsp, state);
++    state
++        .ns
++        .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
++    state.checked.fetch_add(1, Ordering::Relaxed);
++    Some(outcome.unwrap_or_else(|native| native))
++}
++
++/// One native/recompiled pair. `Ok(frame)` is the recompiled result (equal to
++/// the native one); `Err(frame)` is the native result after a difference was
++/// found and the function was disabled.
++fn pair(
++    slot: *mut Slot,
++    entry: &Installed,
++    ctx: &mut Ctx,
++    caller_rsp: u64,
++    state: &State,
++) -> Result<Frame, Frame> {
++    let (image, _) = native::image_base();
++    let base = image as usize;
++    let call = state.checked.load(Ordering::Relaxed) + 1;
++    let input = Frame {
++        gpr: ctx.r,
++        ymm: unsafe { std::mem::transmute_copy(&ctx.v) },
++        flags: pack_flags(ctx),
++        mxcsr: ctx.mxcsr,
++        entry: 0,
++        caller_rsp,
++    };
++    let plan = plan(&entry.ranges, &input.gpr, base);
++    let before = read_all(&plan.live);
++    state.skipped.fetch_add(plan.skipped, Ordering::Relaxed);
++
++    // The native original, at its own address: put the bytes back, run it on
++    // the title's stack, and publish the jmp again before anything else can
++    // enter the function.
++    native::restore_entry(base, entry.rva, &entry.original);
++    let native_frame = call_native(slot, entry, &input, caller_rsp, base);
++    let _ = native::patch_entry(base, entry.rva, entry.rel);
++    let native_after = read_all(&plan.live);
++
++    // The same state, then the recompiled C.
++    write_all(&before);
++    let run: extern "C" fn(*mut Ctx) = unsafe { std::mem::transmute(entry.fn_ptr) };
++    run(ctx);
++    let recompiled_after = read_all(&plan.live);
++
++    let recompiled = Frame {
++        gpr: ctx.r,
++        ymm: unsafe { std::mem::transmute_copy(&ctx.v) },
++        flags: pack_flags(ctx),
++        mxcsr: ctx.mxcsr,
++        entry: 0,
++        caller_rsp,
++    };
++    let mut diffs: Vec<String> = Vec::new();
++    compare_frame(&input, &native_frame, &recompiled, &mut diffs);
++    compare_memory(&plan.live, &native_after, &recompiled_after, &mut diffs);
++    if diffs.is_empty() {
++        return Ok(recompiled);
++    }
++
++    // A difference: name it, keep the native memory and result, and leave the
++    // function native for the rest of the run.
++    note_mismatch(state, entry.rva, call, &diffs, &input);
++    native::restore_entry(base, entry.rva, &entry.original);
++    write_all(&native_after);
++    Err(native_frame)
++}
++
++/// Records a difference in the report and takes the function out of verify
++/// mode for the rest of the run: `maybe_run` declines it, so every later call
++/// (and this one, whose native result the caller returns) runs the title's own
++/// code.
++fn note_mismatch(state: &State, rva: u32, call: u32, diffs: &[String], input: &Frame) {
++    state.mismatches.fetch_add(1, Ordering::Relaxed);
++    state.disabled.store(true, Ordering::Release);
++    let mut details = DETAILS.lock().unwrap_or_else(|e| e.into_inner());
++    if details.len() < MAX_DETAILS {
++        for diff in diffs {
++            details.push(format!("mismatch rva={rva:#x} call={call} {diff}"));
++        }
++        details.push(format!(
++            "inputs rva={rva:#x} call={call} {}",
++            describe_inputs(input)
++        ));
++    }
++}
++
++/// Splits the range table into this call's live snapshot: dynamic ranges and
++/// the function's own stack ranges are skipped, as is anything that is not
++/// committed, readable memory.
++fn plan(ranges: &[RecompRange], gpr: &[u64; 16], base: usize) -> Plan {
++    let mut live = Vec::with_capacity(ranges.len());
++    let mut skipped = 0u32;
++    for r in ranges {
++        let Some(addr) = addressed(r, gpr, base) else {
++            skipped += 1;
++            continue;
++        };
++        let size = r.size as usize;
++        if !accessible(addr, size) {
++            skipped += 1;
++            continue;
++        }
++        let mut data = vec![0u8; size];
++        // SAFETY: `accessible` checked the range immediately above.
++        unsafe {
++            std::ptr::copy_nonoverlapping(addr as *const u8, data.as_mut_ptr(), size);
++        }
++        live.push(Bytes {
++            addr,
++            data,
++            write: r.access & RANGE_WRITE != 0,
++        });
++    }
++    Plan { live, skipped }
++}
++
++/// The address a range forms from `gpr`, or `None` for a skipped range.
++fn addressed(r: &RecompRange, gpr: &[u64; 16], base: usize) -> Option<usize> {
++    if r.flags & RANGE_DYNAMIC != 0 || r.base == 4 || r.size == 0 || r.size > 0x1000 {
++        return None;
++    }
++    if r.base == RANGE_BASE_NONE {
++        return Some(if r.flags & native::RANGE_ABSOLUTE != 0 {
++            r.disp as usize
++        } else {
++            base.wrapping_add(r.disp as usize)
++        });
++    }
++    let base = *gpr.get(r.base as usize)? as usize;
++    let mut at = base.wrapping_add(r.disp as usize);
++    if r.index != RANGE_BASE_NONE {
++        let index = *gpr.get(r.index as usize)? as usize;
++        at = at.wrapping_add(index.wrapping_mul(r.scale.max(1) as usize));
++    }
++    Some(at)
++}
++
++fn read_all(slots: &[Bytes]) -> Vec<Bytes> {
++    slots
++        .iter()
++        .map(|slot| {
++            let mut data = vec![0u8; slot.data.len()];
++            // SAFETY: the plan only keeps ranges `accessible` accepted, and
++            // nothing in the pair unmaps them.
++            unsafe {
++                std::ptr::copy_nonoverlapping(slot.addr as *const u8, data.as_mut_ptr(), data.len());
++            }
++            Bytes {
++                addr: slot.addr,
++                data,
++                write: slot.write,
++            }
++        })
++        .collect()
++}
++
++/// Puts a write range back, and only if the native run changed it. A range the
++/// table marks read+write may not have been written on this call, and its page
++/// may be read-only (the title's image, or a page the GPU's write watch has
++/// guarded): a blind restore would fault on bytes that never moved.
++fn write_all(slots: &[Bytes]) {
++    for slot in slots {
++        if !slot.write {
++            continue;
++        }
++        // SAFETY: the plan only keeps ranges `accessible` accepted.
++        let unchanged = unsafe {
++            std::slice::from_raw_parts(slot.addr as *const u8, slot.data.len()) == slot.data
++        };
++        if unchanged {
++            continue;
++        }
++        write_range(slot.addr, &slot.data);
++    }
++}
++
++/// Writes `data` at `addr`, page by page, making a page writable for exactly
++/// the write when the protection (or the GPU's write watch) says it is not.
++fn write_range(addr: usize, data: &[u8]) {
++    use windows_sys::Win32::System::Memory::{
++        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
++        PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
++    };
++    let mut done = 0usize;
++    while done < data.len() {
++        let at = addr.wrapping_add(done);
++        let page_end = (at & !0xfff).wrapping_add(0x1000);
++        let n = (page_end - at).min(data.len() - done);
++        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++        // SAFETY: a plain query at a page the snapshot named.
++        let asked = unsafe {
++            VirtualQuery(
++                at as *const _,
++                &mut info,
++                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
++            )
++        };
++        let writable = asked != 0
++            && info.Protect & (PAGE_NOACCESS | PAGE_READONLY | PAGE_EXECUTE_READ) == 0;
++        // SAFETY: `at..at+n` is inside a range the plan found committed; the
++        // page is made writable for exactly this copy and put back as it was.
++        unsafe {
++            let mut old = 0u32;
++            let mut changed = false;
++            if !writable {
++                changed = VirtualProtect(at as *const _, n, PAGE_READWRITE, &mut old) != 0;
++                if !changed {
++                    changed = VirtualProtect(at as *const _, n, PAGE_EXECUTE_READWRITE, &mut old)
++                        != 0;
++                }
++            }
++            std::ptr::copy_nonoverlapping(data.as_ptr().add(done), at as *mut u8, n);
++            if !writable && changed {
++                VirtualProtect(at as *const _, n, old, &mut old);
++            }
++        }
++        done += n;
++    }
++}
++
++/// Whether every page of `[addr, addr+len)` is committed, accessible memory.
++fn accessible(addr: usize, len: usize) -> bool {
++    use windows_sys::Win32::System::Memory::{
++        MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
++    };
++    if len == 0 {
++        return false;
++    }
++    let end = match addr.checked_add(len) {
++        Some(end) => end,
++        None => return false,
++    };
++    let mut at = addr & !0xfff;
++    while at < end {
++        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++        // SAFETY: a plain query at an address we are considering.
++        let asked = unsafe {
++            VirtualQuery(
++                at as *const _,
++                &mut info,
++                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
++            )
++        };
++        if asked == 0 || info.State != MEM_COMMIT {
++            return false;
++        }
++        if info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
++            return false;
++        }
++        let region = info.BaseAddress as usize + info.RegionSize;
++        if region <= at {
++            return false;
++        }
++        at = region;
++    }
++    true
++}
++
++/// Runs the native original through `native_call` on the title's own stack:
++/// the entry state in its registers, this slot's return thunk where the
++/// function's `ret` will find it.
++fn call_native(
++    slot: *mut Slot,
++    entry: &Installed,
++    input: &Frame,
++    caller_rsp: u64,
++    base: usize,
++) -> Frame {
++    // SAFETY: the slot is ours for this call (the bridge took it) and
++    // `caller_rsp` is the title thread's live stack pointer.
++    unsafe {
++        let thunk = (*slot).return_stub;
++        let saved = (caller_rsp as *const u64).read_unaligned();
++        (caller_rsp as *mut u64).write_unaligned(thunk as u64);
++        let args = &mut (*slot).native;
++        args.gpr = input.gpr;
++        args.ymm = input.ymm;
++        args.flags = input.flags;
++        args.mxcsr = input.mxcsr;
++        args.stack_src = caller_rsp;
++        args.stack_dst = caller_rsp;
++        args.target = (base + entry.rva as usize) as u64;
++        args.stub = native::native_stub as *const () as usize as u64;
++        // SAFETY: the arguments are filled and the target is a function the
++        // loader has already verified against the image. The thunk puts the
++        // title's return address back through `saved` below.
++        let _ = native::native_call(args);
++        (caller_rsp as *mut u64).write_unaligned(saved);
++        let frame = (*slot).frame;
++        Frame {
++            gpr: frame.gpr,
++            ymm: frame.ymm,
++            flags: frame.flags,
++            mxcsr: frame.mxcsr,
++            entry: input.entry,
++            caller_rsp,
++        }
++    }
++}
++
++fn pack_flags(ctx: &Ctx) -> u64 {
++    (ctx.cf as u64)
++        | (ctx.pf as u64) << 2
++        | (ctx.af as u64) << 4
++        | (ctx.zf as u64) << 6
++        | (ctx.sf as u64) << 7
++        | (ctx.df as u64) << 10
++        | (ctx.of as u64) << 11
++}
++
++fn compare_frame(input: &Frame, native: &Frame, recompiled: &Frame, out: &mut Vec<String>) {
++    const NAMES: [&str; 16] = [
++        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
++        "r13", "r14", "r15",
++    ];
++    for i in 0..16 {
++        // rsp is each run's own stack by construction; the recompiled side is
++        // checked below against the one thing it must be: the entry pointer
++        // plus the `ret` that ended the function.
++        if i == 4 {
++            continue;
++        }
++        if native.gpr[i] != recompiled.gpr[i] {
++            out.push(format!(
++                "reg={} expected={:#x} got={:#x}",
++                NAMES[i], native.gpr[i], recompiled.gpr[i]
++            ));
++        }
++    }
++    // `recomp_ret` pops the sentinel at the entry pointer, so a function that
++    // balanced its frame leaves rsp at entry+8. A leak or extra pop shows up
++    // here even though the two runs used different stacks.
++    if recompiled.gpr[4] != input.caller_rsp.wrapping_add(8) {
++        out.push(format!(
++            "reg=rsp expected={:#x} got={:#x}",
++            input.caller_rsp.wrapping_add(8),
++            recompiled.gpr[4]
++        ));
++    }
++    if native.flags & 0xcd5 != recompiled.flags & 0xcd5 {
++        out.push(format!(
++            "flags expected={:#x} got={:#x}",
++            native.flags & 0xcd5,
++            recompiled.flags & 0xcd5
++        ));
++    }
++    if native.mxcsr != recompiled.mxcsr {
++        out.push(format!(
++            "mxcsr expected={:#x} got={:#x}",
++            native.mxcsr, recompiled.mxcsr
++        ));
++    }
++    for i in 0..16 {
++        if native.ymm[i] != recompiled.ymm[i] {
++            out.push(format!(
++                "ymm{i} expected={} got={}",
++                hex_u64s(&native.ymm[i]),
++                hex_u64s(&recompiled.ymm[i])
++            ));
++        }
++    }
++}
++
++fn compare_memory(
++    live: &[Bytes],
++    native: &[Bytes],
++    recompiled: &[Bytes],
++    out: &mut Vec<String>,
++) {
++    for (n, slot) in live.iter().enumerate() {
++        let want = &native[n].data;
++        let got = &recompiled[n].data;
++        if got.len() != want.len() {
++            out.push(format!("mem={:#x} length differs", slot.addr));
++            continue;
++        }
++        if got == want {
++            continue;
++        }
++        // The first differing byte and a few bytes around it, so the log names
++        // the field rather than the whole object.
++        let at = got
++            .iter()
++            .zip(want)
++            .position(|(x, y)| x != y)
++            .unwrap_or(0);
++        let lo = at.saturating_sub(4);
++        let hi = (at + 12).min(got.len());
++        out.push(format!(
++            "mem={:#x} byte={} expected={} got={}",
++            slot.addr + at,
++            at,
++            hex_bytes(&want[lo..hi]),
++            hex_bytes(&got[lo..hi])
++        ));
++    }
++}
++
++fn hex_bytes(bytes: &[u8]) -> String {
++    use std::fmt::Write as _;
++    let mut out = String::with_capacity(bytes.len() * 2);
++    for b in bytes {
++        let _ = write!(out, "{b:02x}");
++    }
++    out
++}
++
++fn hex_u64s(words: &[u64; 4]) -> String {
++    use std::fmt::Write as _;
++    let mut out = String::with_capacity(64);
++    for w in words {
++        let _ = write!(out, "{w:016x}");
++    }
++    out
++}
++
++fn describe_inputs(input: &Frame) -> String {
++    use std::fmt::Write as _;
++    let mut out = String::new();
++    for (name, i) in [
++        ("rax", 0),
++        ("rcx", 1),
++        ("rdx", 2),
++        ("rbx", 3),
++        ("rsp", 4),
++        ("rbp", 5),
++        ("rsi", 6),
++        ("rdi", 7),
++        ("r8", 8),
++        ("r9", 9),
++        ("r10", 10),
++        ("r11", 11),
++    ] {
++        let _ = write!(out, "{name}={:#x} ", input.gpr[i]);
++    }
++    let _ = write!(out, "flags={:#x} mxcsr={:#x}", input.flags & 0xcd5, input.mxcsr);
++    for i in 0..4 {
++        let _ = write!(out, " ymm{i}={}", hex_u64s(&input.ymm[i]));
++    }
++    out
++}
++
++/// Rewrites the report every second, so a run that is killed or exits itself
++/// leaves the last state behind.
++fn writer() {
++    use std::fmt::Write as _;
++    let Some(path) = REPORT.get() else {
++        return;
++    };
++    loop {
++        std::thread::sleep(std::time::Duration::from_secs(1));
++        let Some(entries) = native::entries() else {
++            continue;
++        };
++        let limit = LIMIT.load(Ordering::Acquire);
++        let mut text = format!("recomp verify: limit={limit}\n");
++        text.push_str("rva end calls checked mismatches disabled contended skipped ns ranges dynamic note\n");
++        let (mut calls, mut checked, mut mismatches, mut disabled, mut contended, mut skipped, mut ns) =
++            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
++        for e in entries {
++            let s = &e.verify;
++            let c = e.calls.load(Ordering::Relaxed);
++            let k = s.checked.load(Ordering::Relaxed) as u64;
++            let m = s.mismatches.load(Ordering::Relaxed) as u64;
++            let d = u64::from(s.disabled.load(Ordering::Acquire));
++            let x = s.contended.load(Ordering::Relaxed) as u64;
++            let q = s.skipped.load(Ordering::Relaxed) as u64;
++            let t = s.ns.load(Ordering::Relaxed);
++            calls += c;
++            checked += k;
++            mismatches += m;
++            disabled += d;
++            contended += x;
++            skipped += q;
++            ns += t;
++            let _ = writeln!(
++                text,
++                "{:#x} {:#x} {c} {k} {m} {d} {x} {q} {t} {} {} {}",
++                e.rva,
++                e.end,
++                s.ranges,
++                s.dynamic,
++                s.note.unwrap_or("-")
++            );
++        }
++        let _ = writeln!(
++            text,
++            "totals functions={} calls={calls} checked={checked} mismatches={mismatches} disabled={disabled} contended={contended} skipped={skipped} ns={ns}",
++            entries.len()
++        );
++        for detail in DETAILS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
++            text.push_str(detail);
++            text.push('\n');
++        }
++        let _ = std::fs::write(path, text);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The stack pointer the native stand-in saw.
++    static PROBE_RSP: AtomicU64 = AtomicU64::new(0);
++
++    /// A native stand-in that records the stack pointer it was entered with
++    /// and returns: what it leaves behind is exactly what it was entered with,
++    /// so a round trip through [`call_native`] and the return thunk can be
++    /// checked register by register without the game image.
++    #[unsafe(naked)]
++    unsafe extern "C" fn probe() {
++        core::arch::naked_asm!(
++            "mov qword ptr [rip + {seen}], rsp",
++            "ret",
++            seen = sym PROBE_RSP,
++        );
++    }
++
++    #[test]
++    fn the_native_call_round_trips_every_entry_register_on_the_title_stack() {
++        use std::alloc::{alloc_zeroed, dealloc, Layout};
++        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
++        use windows_sys::Win32::System::Memory::{
++            VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
++        };
++        use windows_sys::Win32::System::Threading::GetCurrentProcess;
++        let layout = Layout::from_size_align(SLOT_SIZE, 64).unwrap();
++        // SAFETY: a fresh, zeroed, 64-byte-aligned block of the slot's size.
++        let slot = unsafe { alloc_zeroed(layout) } as *mut Slot;
++        assert!(!slot.is_null(), "slot allocation");
++        // SAFETY: a fresh executable page for one return thunk.
++        let page = unsafe {
++            VirtualAlloc(
++                core::ptr::null(),
++                0x1000,
++                MEM_COMMIT | MEM_RESERVE,
++                PAGE_EXECUTE_READWRITE,
++            )
++        } as usize;
++        assert!(page != 0, "thunk page");
++        // SAFETY: our page and slot, and the thunk is written before it runs.
++        unsafe {
++            native::write_return_stub(page, slot as usize);
++            (*slot).return_stub = page;
++            FlushInstructionCache(GetCurrentProcess(), page as *const _, 26);
++        }
++        let stack = vec![0u8; 0x1000];
++        let caller_rsp = stack.as_ptr() as u64 + 0x800;
++        // SAFETY: inside the buffer.
++        unsafe { (caller_rsp as *mut u64).write_unaligned(0xdead_beef) };
++        let mut input = Frame::zeroed();
++        for i in 0..16 {
++            input.gpr[i] = 0x1000 + i as u64 * 0x100;
++            input.ymm[i] = [i as u64, i as u64 + 1, i as u64 + 2, i as u64 + 3];
++        }
++        input.gpr[4] = caller_rsp;
++        input.flags = 0x202 | 0xcd5;
++        input.mxcsr = 0x1f80;
++        input.caller_rsp = caller_rsp;
++        let at = probe as *const () as usize;
++        let entry = Installed {
++            rva: 0x1000,
++            end: 0x1010,
++            fn_ptr: 0,
++            calls: AtomicU64::new(0),
++            trampoline: 0,
++            rel: 0,
++            verify: State::for_entry(0, &[]),
++            ranges: Vec::new(),
++            original: [0u8; native::PATCH],
++        };
++        let frame = call_native(slot, &entry, &input, caller_rsp, at - 0x1000);
++        assert_eq!(
++            PROBE_RSP.load(Ordering::Relaxed),
++            caller_rsp,
++            "the native original runs on the title's own stack pointer"
++        );
++        // The title's return address is put back where the thunk found it.
++        // SAFETY: inside the buffer.
++        unsafe {
++            assert_eq!((caller_rsp as *const u64).read_unaligned(), 0xdead_beef)
++        };
++        // rsp is not part of the native result: the frame keeps its zero.
++        assert_eq!(frame.gpr[4], 0, "rsp is not written back");
++        for i in 0..16 {
++            if i != 4 {
++                assert_eq!(frame.gpr[i], input.gpr[i], "gpr {i}");
++            }
++        }
++        assert_eq!(frame.flags & 0xcd5, input.flags & 0xcd5, "flags");
++        assert_eq!(frame.mxcsr, input.mxcsr, "mxcsr");
++        for i in 0..16 {
++            assert_eq!(frame.ymm[i], input.ymm[i], "ymm {i}");
++        }
++        // SAFETY: the block came from `alloc_zeroed` with this layout.
++        unsafe { dealloc(slot as *mut u8, layout) };
++    }
++
++    fn range(base: u32, index: u32, scale: u32, size: u32, access: u32, flags: u32, disp: i64) -> RecompRange {
++        RecompRange {
++            base,
++            index,
++            scale,
++            size,
++            access,
++            flags,
++            disp,
++        }
++    }
++
++    #[test]
++    fn a_static_range_addresses_from_the_entry_registers() {
++        // [rcx + 8]
++        let r = range(1, RANGE_BASE_NONE, 1, 4, 1, 0, 8);
++        let mut gpr = [0u64; 16];
++        gpr[1] = 0x1000;
++        assert_eq!(addressed(&r, &gpr, 0x7000_0000), Some(0x1008));
++    }
++
++    #[test]
++    fn an_index_range_scales_the_index() {
++        // [rcx + r9*4 + 0x1c]
++        let r = range(1, 9, 4, 4, 1, 0, 0x1c);
++        let mut gpr = [0u64; 16];
++        gpr[1] = 0x2000;
++        gpr[9] = 3;
++        assert_eq!(addressed(&r, &gpr, 0), Some(0x2000 + 12 + 0x1c));
++    }
++
++    #[test]
++    fn an_image_range_is_an_rva_from_the_image() {
++        let r = range(RANGE_BASE_NONE, RANGE_BASE_NONE, 1, 8, 2, 0, 0x7128);
++        assert_eq!(addressed(&r, &[0u64; 16], 0x5000_0000), Some(0x5000_7128));
++    }
++
++    #[test]
++    fn dynamic_and_stack_ranges_are_not_live() {
++        let gpr = [0u64; 16];
++        let dynamic = range(1, RANGE_BASE_NONE, 1, 4, 3, RANGE_DYNAMIC, 0);
++        let stack = range(4, RANGE_BASE_NONE, 1, 8, 2, 0, -8);
++        let plan = plan(&[dynamic, stack], &gpr, 0);
++        assert!(plan.live.is_empty());
++        assert_eq!(plan.skipped, 2);
++    }
++
++    #[test]
++    fn a_function_with_a_dynamic_write_is_declined() {
++        let ranges = [range(8, RANGE_BASE_NONE, 1, 16, RANGE_WRITE, RANGE_DYNAMIC, 0)];
++        assert_eq!(State::for_entry(0, &ranges).note, Some("dynamic-write"));
++    }
++
++    #[test]
++    fn a_function_with_dynamic_reads_alone_is_checked() {
++        let ranges = [range(1, 10, 4, 4, 1, RANGE_DYNAMIC, 0x1c)];
++        assert_eq!(State::for_entry(0, &ranges).note, Some("dynamic-reads"));
++        let ranges = [range(1, RANGE_BASE_NONE, 1, 4, 1, 0, 0)];
++        assert_eq!(State::for_entry(0, &ranges).note, None);
++    }
++
++    #[test]
++    fn ret_imm16_is_declined() {
++        let ranges = [range(1, RANGE_BASE_NONE, 1, 4, 1, 0, 0)];
++        assert_eq!(State::for_entry(native::ENTRY_RET_POP, &ranges).note, Some("ret-imm16"));
++    }
++
++    #[test]
++    fn a_register_difference_names_the_register_both_values_and_some_inputs() {
++        let input = Frame::zeroed();
++        let mut native = Frame::zeroed();
++        let mut recompiled = Frame::zeroed();
++        native.gpr[3] = 0x11;
++        recompiled.gpr[3] = 0x22;
++        let mut out = Vec::new();
++        compare_frame(&input, &native, &recompiled, &mut out);
++        assert!(out.iter().any(|d| d.contains("reg=rbx") && d.contains("0x11")));
++        assert!(describe_inputs(&input).contains("rcx=0x0"));
++    }
++
++    #[test]
++    fn only_a_changed_write_range_is_put_back() {
++        use windows_sys::Win32::System::Memory::{
++            MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE,
++            VirtualAlloc, VirtualProtect, VirtualQuery,
++        };
++        // SAFETY: a fresh page for the test.
++        let page = unsafe {
++            VirtualAlloc(
++                core::ptr::null(),
++                0x1000,
++                MEM_COMMIT | MEM_RESERVE,
++                PAGE_READWRITE,
++            )
++        } as usize;
++        assert!(page != 0, "test page");
++        // SAFETY: our page.
++        unsafe {
++            (page as *mut u8).write(0xaa);
++            (page as *mut u8).add(1).write(0xbb);
++            let mut old = 0u32;
++            assert!(VirtualProtect(page as *const _, 0x1000, PAGE_READONLY, &mut old) != 0);
++        }
++        // A range the table says may be written, but this call left unchanged:
++        // a read-only page must not be touched for it.
++        write_all(&[Bytes {
++            addr: page,
++            data: vec![0xaa, 0xbb],
++            write: true,
++        }]);
++        // SAFETY: our page.
++        unsafe { assert_eq!((page as *const u8).read(), 0xaa, "unchanged: no write") };
++        // A read-only range is never put back, changed or not.
++        write_all(&[Bytes {
++            addr: page,
++            data: vec![0x11, 0x22],
++            write: false,
++        }]);
++        // SAFETY: our page.
++        unsafe { assert_eq!((page as *const u8).read(), 0xaa, "reads are not restored") };
++        // A changed write range is: the page is made writable for exactly the
++        // copy and put back as it was.
++        write_all(&[Bytes {
++            addr: page,
++            data: vec![0x11, 0x22],
++            write: true,
++        }]);
++        // SAFETY: our page.
++        unsafe {
++            assert_eq!((page as *const u8).read(), 0x11);
++            assert_eq!((page as *const u8).add(1).read(), 0x22);
++            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
++            let asked = VirtualQuery(
++                page as *const _,
++                &mut info,
++                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
++            );
++            assert!(asked != 0);
++            assert_eq!(info.Protect, PAGE_READONLY, "protection put back");
++        }
++    }
++
++    #[test]
++    fn a_difference_disables_the_function_and_names_it_with_the_inputs() {
++        let state = State::for_entry(0, &[]);
++        let input = Frame::zeroed();
++        let diffs = vec!["reg=rbx expected=0x11 got=0x22".to_string()];
++        note_mismatch(&state, 0x596110, 7, &diffs, &input);
++        assert!(state.disabled.load(Ordering::Acquire), "left native");
++        assert_eq!(state.mismatches.load(Ordering::Relaxed), 1);
++        let details = DETAILS.lock().unwrap_or_else(|e| e.into_inner());
++        assert!(details
++            .iter()
++            .any(|d| d.contains("mismatch rva=0x596110 call=7 reg=rbx")));
++        assert!(details
++            .iter()
++            .any(|d| d.contains("inputs rva=0x596110 call=7") && d.contains("rcx=0x0")));
++    }
++
++    #[test]
++    fn a_memory_difference_names_the_first_byte() {
++        let live = [Bytes {
++            addr: 0x1000,
++            data: vec![0u8; 4],
++            write: true,
++        }];
++        let before = vec![Bytes {
++            addr: 0x1000,
++            data: vec![0u8; 4],
++            write: true,
++        }];
++        let mut native = vec![Bytes {
++            addr: 0x1000,
++            data: vec![0u8; 4],
++            write: true,
++        }];
++        let mut recompiled = vec![Bytes {
++            addr: 0x1000,
++            data: vec![0u8; 4],
++            write: true,
++        }];
++        native[0].data[2] = 0xaa;
++        recompiled[0].data[2] = 0xbb;
++        let mut out = Vec::new();
++        compare_memory(&live, &native, &native, &mut out);
++        assert!(out.is_empty(), "identical results are not a difference");
++        compare_memory(&live, &native, &recompiled, &mut out);
++        assert!(out.iter().any(|d| d.contains("mem=0x1002")));
++    }
++}
+-- 
+2.56.0.windows.2
+

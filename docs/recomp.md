@@ -941,3 +941,144 @@ preset sets it.
   the largest single own-open in the window (0.51 ms a frame), and the record
   builders `+0x4e9d290`/`+0x4e9b480` follow; all three are direct-call
   closures, which is exactly what a call bridge would admit.
+
+## The differential verifier in the running game (2026-12-02)
+
+M1's evidence that a recompiled function agrees with the title's own code came
+from an offline harness: the same function, the same registers, a copy of the
+image, run before the game boots. It proves the emitted C on the states the
+harness invents; it cannot prove those are the states the game produces.
+`VICTORY_RECOMP_VERIFY=<N>` (diagnostics builds only) asks the real question
+for up to the first `N` calls of every admitted function, inside the running
+title:
+run the original, capture everything, put the world back, run the recompiled C
+on exactly the same state, and compare everything either may have touched. A
+difference names the function, the call, the register or byte range and the
+inputs, and the function is left native for the rest of the run so the game
+keeps the original's result.
+
+### The read/write range table (DLL ABI 2)
+
+Registers, flags, MXCSR and the YMM file cost nothing to capture. Memory does:
+the verifier can only snapshot what it knows the function may touch, so the
+DLL carries a table per function (`RecompRange`, ABI 2; the recompiler
+builds it in `ranges.rs`). Each entry is one distinct effective address a
+memory operand forms: base and index as `Ctx.r` indices, scale, displacement
+(an image RVA for a RIP-relative operand, an absolute address with
+`FLAG_ABSOLUTE`, or `reg[base] + reg[index] * scale + disp`), access width and
+read/write bits.
+
+The table is only sound if every address can be formed from the registers the
+function had at entry. A base or index the function overwrites before the
+access, and an `rsp` whose delta the scan cannot follow, are marked
+`FLAG_DYNAMIC` instead of guessed at; `rsp`'s `sub`/`add` deltas are tracked
+through the leaf's blocks, so the common `sub rsp, 0x28; mov [rsp], ...` folds
+into `rsp - 0x28`. A function with a **dynamic write** cannot be snapshotted or
+restored and is declined, with that reason in the report; a function with
+dynamic reads only is verified, because every write it makes is static and put
+back, so both runs read the same memory.
+
+### One call, two runs
+
+For a verified call the loader, on the title's own thread:
+
+1. captures the entry frame (the general registers, the sixteen YMM registers,
+   MXCSR and the arithmetic flags) and snapshots every static read and write
+   range at the addresses the entry registers form. Ranges based on `rsp` are
+   the function's own frame — the native prologue would overwrite the
+   snapshot, and the recompiled C keeps its frame on the host stack — and are
+   not snapshotted;
+2. puts the title's five entry bytes back and calls the original at its own
+   address on the title's **own** stack, with the caller's `rsp`: stack
+   arguments, the shadow space and every stack-derived value (the PF an
+   epilogue's `add rsp, n` leaves, say) are then exactly what the recompiled
+   run sees. The return address at `[rsp]` is swapped for a per-slot 26-byte
+   thunk (`push r11; mov r11, slot; jmp [native_stub]`) that hands the slot
+   back to Rust; the title's return address is put back immediately;
+3. restores every write range the native run changed — an unchanged range is
+   left alone, and a read range is never written — restores the frame, and runs
+   the recompiled C through the ordinary bridge;
+4. compares all fifteen general registers (each `rsp` is checked separately:
+   the recompiled side must be back at entry+8), the six arithmetic flags x86
+   actually defines, MXCSR, all sixteen YMM registers and every snapshotted
+   byte. The first difference disables the function; its entry is left as the
+   title's code, so the current call and every later one keep the native
+   result, and the report's row says `disabled` with the mismatch's detail.
+
+A call that arrives while another thread is inside the same function's pair
+takes the ordinary path and is not compared: the title never waits on the
+verifier. The report counts those calls in its `contended` column, so a
+function called fewer than `N` times reaches `checked` equal to `calls` only
+when every one of its calls arrived on its own. That is a coverage gap, not a
+mismatch, and the reader reports the function as incomplete.
+
+The native call runs on the title's stack rather than a copy on purpose.
+0x596110 ends with `add rsp, 0x18; ret`, whose `add` sets PF from the stack
+pointer's low byte: a copy at a different address gives a different flag, and
+that was a false mismatch on the first run. The thunk is what makes the real
+stack usable — the original returns into it, it puts the slot in `r11` without
+touching a guest register, and the stub it jumps to saves the result registers
+and returns to Rust. The thunks have a page of their own: the trampoline page
+is sized for the admitted set, and a thunk living among the trampolines would
+be overwritten as soon as the set grew past it.
+
+### The bug verify mode found first: its own restore
+
+The run before this one verified 0x596110 for 353 calls with no mismatch, then
+crashed in the restore: `write 0x7ffa482b9c90: read-only`, a 16-byte `memcpy`
+into the title image's `.rdata`. The range was one the table marks read+write,
+but that call need only have read it; the verifier wrote the old bytes into a
+page that is read-only in the image, which is a fault whether or not the
+native run had changed them.
+`write_all` now restores only ranges the native run changed, never a read-only
+range, and when a changed write range's page is read-only (the GPU's write
+watch guards pages this way too) it makes the page writable for exactly the
+copy and puts the old protection back. A unit test writes an unchanged range
+on a read-only page and checks the page is untouched, then a changed one and
+checks both the bytes and the restored protection.
+
+### The boat run (2026-12-02)
+
+`VICTORY_RECOMP_VERIFY=1000`, `VICTORY_RECOMP_DLL` at the 19-function leaf DLL
+(ABI 2), one launch from boot to Chapter I's boat on the final commit
+(`9ff8fa27`, the diag build patch 0165 is exported from, on the series through
+the writer patch 0164), 600 s and then `kalaga` stops the game, report
+`D:/ZZ-box/logs/recomp-verify.txt`, summarised by `scripts/recompverify.py`:
+
+| function | calls | compared | mismatches | verify time |
+| --- | ---: | ---: | ---: | ---: |
+| `0x7981d0` | 3,490 | 1,000 | 0 | 66.1 ms |
+| `0x596110` | 146,626 | 1,000 | 0 | 7,759.9 ms |
+| `0x4219e40` | 4,260 | 1,000 | 0 | 2,720.7 ms |
+| `0x4e95290` | 680,559 | 1,000 | 0 | 11,991.8 ms |
+| `0x124c260` | 66 | 63 | 0 | 5.3 ms |
+| **all 19** | **835,002** | **4,063** | **0** | **22.54 s** |
+
+The other fourteen entries: four were declined for a dynamic write
+(`0x21c3bb0`, `0x332e2f0`, `0x4b99d10`, `0xf9bf10`; the last was entered once
+and verify mode did not compare it), and ten admitted functions the window
+never called. **0 mismatches, 0 functions disabled**: on every state this
+window produced, the recompiled C agreed with the title's own code — registers,
+flags, MXCSR, YMM and every snapshotted byte. That is evidence on real states,
+not a proof for all inputs, and no lifter bug surfaced in it. The one defect
+the exercise found was the verifier's own restore, above.
+
+`0x124c260` is the one gap: 3 of its 66 calls arrived while another thread was
+inside the same pair, took the ordinary path and were not compared. The
+reader's exit status is therefore 1, its designed signal for a function short
+of its calls; the 4,063 pairs themselves are 0 mismatches. Every other called
+function reached the 1,000 limit.
+
+The cost is 22.54 s for 4,063 pairs, **5.55 ms a pair**, 3.8 % of the 600 s
+launch's wall clock, all of it on the title thread that entered the function.
+It is concentrated in the two functions with the most memory to snapshot and
+compare: `0x4e95290` (11.99 s for 1,000 pairs, five ranges, two dynamic reads)
+and `0x596110` (7.76 s, seven ranges), against `0x7981d0`'s 66 ms and
+`0x124c260`'s 5.3 ms. That is the price of the check, not of playing: with
+`VICTORY_RECOMP_VERIFY` unset the verifier is not configured and no pair runs.
+
+An earlier full run on the verifier commit before the rebase (4,071 pairs) also
+read 0 mismatches; the run above is the shipped patch 0165, after the writer
+patch 0164 was applied under it. Both were 600 s launches from boot to the
+boat.
+
