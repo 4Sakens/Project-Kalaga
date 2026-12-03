@@ -2727,8 +2727,8 @@ through the slot: `logs/gputimes/run-pass.sh`, `logs/gputimes/pass.out`,
 1,767-2,166 are the 400-frame window: **74.28 ms of card time a frame on
 average**, and 91.2-142.0 ms in the last sixteen frames, once the boat's
 stream has settled. The timing mode waits for the frame, so the relay's late
-stage is off and the frame is 0.3-1.1 s (1.5-3.5 fps, 87-154 ms on the card,
-42-85 ms preparing, 30-166 ms copying back in the frame lines); the card work
+stage is off; in the window's frame lines it is 0.9-5.0 fps, 12-154 ms on the
+card, 37-280 ms preparing and 12-249 ms copying back. The card work
 is what the stamps measure. The window's 74.28 ms a frame is its own average:
 its last sixteen frames (2,151-2,166) are 91.2-142.0 ms and its first frames,
 while the boat's stream settles, are lighter. The play build's ~73 ms card busy
@@ -2771,36 +2771,39 @@ The top 25 are 55.21 of the 74.28 ms (74 %); the 24 passes that run in all 400
 frames are 30.46 ms (41 %). The `draws` column counts a list's direct draws
 and every `ExecuteIndirect` call, whatever it executes - a draw or a dispatch;
 `dispatches` counts the list's own `Dispatch` calls. Neither counts the
-clamp's dispatches (it records no op).
+clamp's dispatches (it records no op). The `shaders` column prints the first
+pipeline the row binds, not the whole set; the TSV's `pipelines` field has the
+set (a row can bind compute and vertex pipelines both).
 
 ### What it says
 
-- **The biggest is one compute pass, 6.64 ms a frame (8.9 %).** `compute
-  3932709b61f074d0`, into the scene's 1920x1080 R16G16B16A16_FLOAT colour and
-  its 1920x1080 D32G8X24 depth, with 18 direct dispatches and 178
-  `ExecuteIndirect` executions a frame; every frame, one list. The row binds
-  only a compute pipeline, so its 178 indirect executions are indirect
-  dispatches, not draws. Its 178 executions each carry our clamp, and the table
-  does not separate the clamp's share of the 6.64 ms: at the earlier campaign's
-  10-14 us a record (see "What was changed") it could be 1.8-2.5 ms of the
-  6.64.
+- **The biggest is one pass, 6.64 ms a frame (8.9 %).** Its rows' pipelines
+  include `compute 3932709b61f074d0` (the first the table prints) and vertex
+  pipelines as well, into the scene's 1920x1080 R16G16B16A16_FLOAT colour and
+  its 1920x1080 D32G8X24 depth, with 18 direct dispatches and 178 draw and
+  `ExecuteIndirect` calls a frame; every frame. The 178 are direct draws and
+  indirect executions together (the column counts both), and only the indirect
+  ones carry our clamp, so the clamp's share of the 6.64 ms is at most what 178
+  records cost: 1.8-2.5 ms at the earlier campaign's 10-14 us a record (see
+  "What was changed"). The table does not separate it.
 - **Then the ocean's simulation** (640x360 R16_SNORM, 5 draws, 4.93 ms, 6.6 %),
   a compute list of 206 draws (4.46 ms), the title's tile lists (`compute
   2dc364df5d3278b8`, 3.70 ms), a 138-draw list that runs in 307 of 400 frames
   (3.70 ms a frame over the window, 4.82 when it runs) and the half-resolution
   depth pass at 960x540 with 58.8 dispatches (3.32 ms).
-- **The virtual shadow map pages are 6.0 ms across four rows**: 1024x4096
-  R16_UINT pages 2.65 ms (10.40 when they run, 102 of 400 frames), 2048x8192
-  1.70 ms, the same program with no depth target 1.68 ms and 1.56 ms into the
-  scene's G-buffer.
+- **The virtual shadow map pages are 7.6 ms across four rows** (6.0 of it in
+  the first three): 1024x4096 R16_UINT pages 2.65 ms (10.40 when they run, 102
+  of 400 frames), 2048x8192 1.70 ms, the same program with no depth target 1.68
+  ms and 1.56 ms into the scene's G-buffer.
 - **The passes that record copies are 1.9 ms (2.5 %), and their copies are not
-  all ours.** 1.61 ms of that is one 320x180 pass's whole time, and that pass
-  also records 0.8 copy commands a frame (0.01 ms a frame of copies, not
-  1.61); the counter takes the title's own `CopyResource` calls as well as our
-  alias copies, and no column separates them. The two lists that are copies
-  alone are 0.04 ms. There are no depth-plane passes: the frame line reads
-  "depth twins: 0 alive, 0 depth planes drawn" and "twin copies per frame:
-  0.0".
+  all ours.** 1.61 ms of that is one 320x180 pass's whole time; it also records
+  0.8 copy commands a frame, and the table counts copy commands, not their
+  time. The counter takes the title's own `CopyResource` calls as well as our
+  alias copies, and no column separates them. The passes that are copies alone
+  are 0.04 ms (one runs in 173 frames, 3 copies a frame). There are no
+  depth-plane passes: the frame line reads "depth twins: 0 alive, 0 depth
+  textures left without one" and "depth planes: 0.0 drawn from their twins per
+  frame".
 - **The clamp is inside these lists and invisible to them.** The frame line
   reads 3,367-4,210 indirect executions a frame, every one "clamped after every
   shader write before them" (`VICTORY_PORT_CONSTANTS_ORDER`); our clamp
@@ -2828,14 +2831,15 @@ Nothing on the card, and that is this section's open hole rather than its
 conclusion. What the table does separate is small: the passes that record
 copies are 1.9 ms (2.5 %, the title's own copy commands among them), the depth
 twins are 0, and no draw or dispatch of the runtime's own appears in a row's
-counts - the two rows that are copies alone (0.04 ms) could be the title's or
+counts - the passes that are copies alone (0.04 ms) could be the title's or
 ours, and the table cannot tell them apart. But **the clamp is not separated at
 all**: its dispatch binds its pipeline directly (`SetPipelineState` in
 `record_clamp_as`), so it names no pipeline in a row's shader list and records
 no dispatch count, and its time sits inside the title's lists - including the
 biggest row, whose 178 indirect executions each carry a clamp. The earlier
 campaign's merge put a price on part of it: windowing 1,200 of the frame's
-clamps read 152.1 -> 135.7 ms and 119.8 -> 108.0-108.2 ms on matched draws
+~4,243 records (1,248 windows against 3,015 standalone clamps) read 152.1 ->
+135.7 ms and 119.8 -> 108.0-108.2 ms on matched draws
 (10-11 % of the time, +11-12 % in fps, quality preset): 10-14 us a record, and at that price row 1's 178
 executions could be 1.8-2.5 ms of its 6.64. This table cannot say. Separating
 it needs a timestamp pair around each clamp
@@ -2861,8 +2865,9 @@ indirect execution, which the measured build did not.
   as shipped also records them at the indirect execution (`draw.rs`'s
   `State::execute_indirect`), so the next run fills these in.
 - The timing mode waits for the frame (the relay's late stage off), so the
-  frame is 0.3-1.1 s and a pass that waits on the copy queue pays the wait
-  inside its stamp. The window's total is the play build's card busy; the
+  frame is 0.2-1.1 s and a pass that waits on the copy queue pays the wait
+  inside its stamp. The window's total is this mode's card time: its ranks
+  compare with the play build's, its absolute ms do not. The
   individual rows that wait are high.
 - The window starts at the world's first frame; the boat's stream settles over
   the first hundred frames, so passes that run in all 400 frames are the steady
