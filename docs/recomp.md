@@ -1463,10 +1463,10 @@ and `--closed 2 --proven target/logs/proven-leaves.txt`:
 | **installed** | **1,938** |
 | did not lift | 0 |
 
-477,349 bytes of C, a read/write range table on every entry, and
-`recomp_dll_entry_size` exported so the loader checks the entry layout instead
-of assuming it (`target/logs/crash-closed2.log`,
-`generated/crash-closed/manifest.json`). The loader reads both table
+a 3,893,103-byte DLL (`recomp_leafs.dll`) whose manifest carries the 1,938
+entries, a read/write range table on every entry, and `recomp_dll_entry_size`
+exported so the loader checks the entry layout instead of assuming it
+(`generated/crash-closed/manifest.json`). The loader reads both table
 generations now: the legacy 32-byte entry and the ranged one, by the size the
 DLL declares.
 
@@ -1506,9 +1506,9 @@ can replay them.
 The fault that ended the run is **not** attributable to the three: each was
 disabled after its first calls, and the fault came 43 s after the install,
 reading `0x43ea55c6` (nothing mapped) at title `+0x5554025` — not the crash
-run's `+0x56edab`. **No dump was written for it**: by 43 s the title had
-installed its own unhandled filter, so ours no longer ran (the first-chance
-line above it is this layer's report). The dump is a startup-window tool until
+run's `+0x56edab`. **No dump was written for it**: the first-chance line in the log is this
+layer's report, and the unhandled one never came, so the title's own unhandled
+filter had taken over by then and ours no longer ran. The dump is a startup-window tool until
 the loader takes first-chance faults too; a version that dumped on any
 first-chance read of nothing committed was tried and reverted, because it
 fired on the tests' own guard faults and hung the suite. The trigger that would
