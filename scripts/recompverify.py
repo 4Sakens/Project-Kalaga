@@ -171,7 +171,7 @@ def summarise(report: dict) -> dict:
         "mismatches": mismatches,
         "disabled": sum(1 for f in functions if f["disabled"]),
         "incomplete": [f["rva"] for f in incomplete],
-        "complete": not incomplete,
+        "complete": not incomplete and checked > 0,
         "ns": sum(f["ns"] for f in functions),
         "ns_per_check": (sum(f["ns"] for f in functions) / checked) if checked else 0.0,
     }
@@ -244,7 +244,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
     else:
         report(summary)
-    if summary["checked"] == 0 and not args.allow_empty:
+    if summary["checked"] == 0:
+        if args.allow_empty:
+            return 0
         print(
             "recomp verify: no calls compared in this run; pass --allow-empty "
             "if that is expected",

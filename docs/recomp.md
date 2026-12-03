@@ -981,6 +981,10 @@ in the function with the most memory to compare (below).
 
 ### The boat run (2026-12-02)
 
+**Five of the fifteen admitted functions were called in this window: four
+reached the 1,000 limit and `0x124c260` 62 of 66; ten were never called and
+four were declined, so this is a five-function proof, not all 19.**
+
 `VICTORY_RECOMP_VERIFY=1000`, `VICTORY_RECOMP_DLL` at the 19-function leaf DLL
 (ABI 2), one launch from boot to Chapter I's boat on the final commit
 (`f5a7d322`, the diag build patch 0166 is exported from, on the series through

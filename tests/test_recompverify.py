@@ -118,6 +118,18 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(summary["functions"][0]["contended"], 2)
         self.assertEqual(summary["functions"][0]["checked"], 1000)
 
+    def test_a_report_that_compared_nothing_is_not_complete(self):
+        text = (
+            "recomp verify: limit=1000\n"
+            "rva end calls checked mismatches disabled contended skipped ns ranges dynamic note\n"
+            "0x43d6eb0 0x43d6ee7 0 0 0 0 0 0 0 6 0 -\n"
+            "totals functions=1 calls=0 checked=0 mismatches=0 disabled=0 "
+            "contended=0 skipped=0 ns=0\n"
+        )
+        summary = self.summary(text)
+        self.assertFalse(summary["complete"])
+        self.assertTrue(summary["empty"])
+
     def test_a_function_never_called_is_not_called_verified(self):
         text = REPORT.replace(
             "totals ",
