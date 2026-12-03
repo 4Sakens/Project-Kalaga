@@ -352,11 +352,11 @@ reader `scripts/framegenreport.py` over each launch's log.
 | native fps (median) | 8.9 | 7.9 |
 | frame time p50 / p99 | 96 / 432 ms | 110 / 347 ms |
 | displayed fps (proxy count) | the frame meter | 15.8 |
-| frames generated | - | 4,590 a launch, every present after the world's first upscale (6,600 presents in all) |
+| frames generated | - | 4,590 a launch, on the presents the title upscaled (6,600 presents in all, the cutscene's among them) |
 | aborts, device removals | 0 of 4 | 0 of 4 |
 | launches | 4 | 4 |
 
-Retail draws 8.9 fps and shows 8.9. Generation draws 7.9 and shows 15.8: 76 % more frames on the screen, with the worst frames better than retail's (347 ms p99 against 432 ms) because the proxy paces the two it shows between each pair the title draws. Generation ran on every present after the world's first upscale -- `generated_for=300` in each 300-present report and `without_upscale=0` in all four launches -- nothing aborted and no device was removed; the arm's cost is the title's own frame time, 15 ms a frame.
+Retail draws 8.9 fps and shows 8.9. Generation draws 7.9 and shows 15.8: 76 % more frames on the screen, with the worst frames better than retail's (347 ms p99 against 432 ms) because the proxy paces the two it shows between each pair the title draws. Generation ran on every present the title upscaled -- `generated_for` and `without_upscale` add to 300 in every report, and the windows the cutscene leaves without an upscale are exactly the `without_upscale` ones -- nothing aborted and no device was removed; the arm's cost is the title's own frame time, 15 ms a frame.
 
 The exported series, which is what a checkout gets, was checked the same way: 150
 patches with 0173 on top, built with the same `diag` profile, the same F switches
@@ -368,7 +368,8 @@ and no device removed.
 
 ### What it looks like
 
-On the three captured pairs where both arms caught the world (the world's +260th frame): the world measures sharper through FSR, Laplacian 8.44 against retail's 5.11 (+65 %; retail's dynamic resolution and TAA are the softer picture); the HUD's own sharpness is 5.53 against 4.43, and the two HUD crops differ by 16.4 of 255 on average. Retail's fourth capture is the title's own `failed` banner over a red-tinted scene, not a world frame, so that pair is left out; the launch stays in the fps arms (its 9.3 fps is the retail arm's fastest).
+On the three captured pairs where both arms caught the world (the world's +260th frame): the world measures sharper through FSR, Laplacian 8.44 against retail's 5.11 (+65 %; retail's dynamic resolution and TAA are the softer picture); the HUD's own sharpness is 5.53 against 4.43, and the two HUD crops differ by 16.4 of 255 on average. Retail's fourth capture is the title's own `failed` banner over a red-tinted scene, not a world frame, so that pair is left out; the launch stays in the fps arms, where it can only narrow generation's lead:
+its 9.3 fps is the arm's fastest.
 
 ### Latency
 

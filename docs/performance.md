@@ -1903,42 +1903,45 @@ code 0144 shipped plus the fix below.
 
 The trace ran (2026-12-03 02:36) and the rows above are ruled out by it:
 
-- At the account picker the proxy took **2,155 presents**, every `proxy call
-  out hr=0`, none taking 200 ms: the proxy alone does not block and does not
-  fail.
-- The world's first upscale ran at 02:37:39, the proxy presented frames 1776
-  and 1777, and **0.2 s later** the title was at `victory-image+0x23cf683`
-  through `+0x2215c35`: its hang watchdog, writing to address 0 from its own
-  thread, thirty seconds after the main thread last moved.
+- At the account picker the proxy took **2,155 calls** (1,775 presents shown by
+  its last steady line), every `proxy call out hr=0`, none taking 200 ms: the
+  proxy alone does not block and does not fail.
+- The world's first upscale ran at 02:37:39, and the proxy presented frames
+  1776 and 1777, the last **0.4 s later**. The title's main thread never
+  presented again: **30 s after that last present** it was at
+  `victory-image+0x23cf683` through `+0x2215c35`, its hang watchdog writing to
+  address 0 from its own thread.
 
 The same build with the proxy made and generation off (`VICTORY_FRAMEGEN=0`)
-reached the world at 74 s and ran it clean for the rest of its booking:
+reached the world at 76 s (its first frame over 500 draws) and ran it clean
+for the rest of its booking:
 generation is what stops it, not the proxy. Two waits of ours had hidden where:
 the report of the first steady stretch was made after an
 `ffxDispatch(SWAPCHAIN_WAIT)` that waits for the proxy's queued presents and, on
 record, never returned, so the last line of every stopped run was the present
 before it; and the generated frames were counted from that same report.
 
-The arms that followed (one build, the same save, every run 260 or 300 s, world
-at ~74 s; `logs/measure-fgdiag2.log` to `logs/measure-fgdiag5.log`):
+The arms that followed (one build, the same save, every run 260 or 300 s, the
+world in its first 80 s; `logs/measure-fgdiag2.log` to `logs/measure-fgdiag5.log`):
 
 | arm | switches | outcome |
 |---|---|---|
-| default | HUD-less and UI layer both on | aborted 3 s into the world (frame 1765) |
-| c2 | `VICTORY_READ_BACK=0` | aborted (frame 1794) |
-| d2 | `VICTORY_FRAMEGEN_INPUTS=0` | aborted (frame 1746) |
-| f1 | `VICTORY_FRAMEGEN_FENCE_WAIT=1` | aborted (frame 1774) |
-| h2 | `VICTORY_FRAMEGEN_HUDLESS=0` | aborted (frame 1840) |
+| default | HUD-less and UI layer both on | stopped at the first generated frame (1765) |
+| c2 | `VICTORY_READ_BACK=0` | stopped at the first generated frame (1794) |
+| d2 | `VICTORY_FRAMEGEN_INPUTS=0` | stopped at the first generated frame (1746) |
+| f1 | `VICTORY_FRAMEGEN_FENCE_WAIT=1` | stopped at the first generated frame (1774) |
+| h2 | `VICTORY_FRAMEGEN_HUDLESS=0` | stopped at the first generated frame (1840) |
 | h1 | `VICTORY_FRAMEGEN_UI=0` | ran its full 260 s (frame 2057) |
 | e2 | `VICTORY_FRAMEGEN_UI=0 VICTORY_FRAMEGEN_HUDLESS=0` | ran its full 260 s (frame 2193) |
 | e3 | the same | ran its full 300 s (frame 2173) |
 
-Every arm with the UI layer path up aborted; every arm with it off ran its full
-time. The title's read-backs (c2), the copies of its depth and motion (d2), the
+Every arm with the UI layer path up stopped 0.4-0.6 s after its first generated
+frame (its last present) and the watchdog killed the process 31 s later; every
+arm with it off ran its full time. The title's read-backs (c2), the copies of its depth and motion (d2), the
 fence wait (f1) and the HUD-less colour (h2, h1) are each ruled out by an arm
 that dropped or kept it. With the wait gone, generation is counted where it
 happens and says so: `generated frames frame=1774 rendered=3 continuous=2
-generated=3 presents=4`, 8 s after the world's first upscale, then
+generated=3 presents=4`, 1.1 s after the world's first upscale, then
 `generated_for=300` over 300 presents at frame 2100.
 
 What is still open is where in the UI layer path the title stops. It is not the
@@ -1962,8 +1965,8 @@ and the latency frame generation adds) are in
 [retail-preset.md](retail-preset.md#measured-2026-12-03).
 
 The whole tracked series (150 patch files, highest 0173) applies in
-order on `c0d38c34` with plain `git am --keep-cr` (`logs/series-fgfix7.out`,
-`am exit=0`). The
+order on `c0d38c34` with plain `git am --keep-cr` (`logs/series-fgfix7.out`:
+150 `Applying` lines, `git am` exit 0). The
 runtime's unit tests are flaky, not red: the same commit `f87fd7aa` gives 535 of 537 on one
 run (`logs/test-fgfix6.log`) and **537 passed, 0 failed, 39 ignored** on another
 (`logs/test-audit7.log`); the failures are journals that are one per process —
