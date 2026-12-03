@@ -1020,11 +1020,13 @@ and returns to Rust. The thunks have a page of their own: the trampoline page
 is sized for the admitted set, and a thunk living among the trampolines would
 be overwritten as soon as the set grew past it.
 
-### The bug verify mode found first: its own restore
+### The two bugs verify mode found in itself
 
-The run before this one verified 0x596110 for 353 calls with no mismatch, then
-crashed in the restore: `write 0x7ffa482b9c90: read-only`, a 16-byte `memcpy`
-into the title image's `.rdata`. The range was one the table marks read+write,
+The first was the false PF above, from running the original on a copy of the
+stack. The second was the restore: an early full run verified 0x596110 for 353
+calls with no mismatch, then crashed in the restore (the run's log reads
+`write 0x7ffa482b9c90: read-only`), a 16-byte `memcpy` into the title image's
+`.rdata`. The range was one the table marks read+write,
 but that call need only have read it; the verifier wrote the old bytes into a
 page that is read-only in the image, which is a fault whether or not the
 native run had changed them.
@@ -1054,12 +1056,13 @@ the writer patch 0164), 600 s and then `kalaga` stops the game, report
 
 The other fourteen entries: four were declined for a dynamic write
 (`0x21c3bb0`, `0x332e2f0`, `0x4b99d10`, `0xf9bf10`; the last was entered once
-and verify mode did not compare it), and ten admitted functions the window
-never called. **0 mismatches, 0 functions disabled**: on every state this
-window produced, the recompiled C agreed with the title's own code — registers,
-flags, MXCSR, YMM and every snapshotted byte. That is evidence on real states,
-not a proof for all inputs, and no lifter bug surfaced in it. The one defect
-the exercise found was the verifier's own restore, above.
+and verify mode did not compare it; that one call is in the 835,002 total),
+and ten admitted functions the window never called. **0 mismatches, 0 functions
+disabled**: on every state it compared, the recompiled C agreed with the title's
+own code — registers, flags, MXCSR, YMM and every snapshotted byte. That is
+evidence on real states, not a proof for all inputs, and no lifter bug surfaced
+in it. The exercise found two defects, both in the verifier: the stack-copy PF
+false mismatch and the read-only restore, above; neither was a lifter bug.
 
 `0x124c260` is the one gap: 3 of its 66 calls arrived while another thread was
 inside the same pair, took the ordinary path and were not compared. The
@@ -1074,6 +1077,13 @@ compare: `0x4e95290` (11.99 s for 1,000 pairs, five ranges, two dynamic reads)
 and `0x596110` (7.76 s, seven ranges), against `0x7981d0`'s 66 ms and
 `0x124c260`'s 5.3 ms. That is the price of the check, not of playing: with
 `VICTORY_RECOMP_VERIFY` unset the verifier is not configured and no pair runs.
+
+Provenance: `recomp dll` at the committed recompiler source (`776caad`, branch
+`ranges`) regenerates the run's `dll_functions_00.c`, `dll_table.c`, the
+headers, `manifest.json` and `build.sh` byte for byte; `build.sh` then produces
+a DLL whose `.text` is identical (SHA-256 `ecf71d1f…`, 0 differing bytes), with
+only the linker's preferred image base and the absolute pointers that follow it
+different.
 
 An earlier full run on the verifier commit before the rebase (4,071 pairs) also
 read 0 mismatches; the run above is the shipped patch 0165, after the writer
