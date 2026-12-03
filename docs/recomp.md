@@ -1054,6 +1054,11 @@ applied under it. All three were 600 s launches from boot to the boat.
 
 ## Milestone 2b: the big DLL, every refusal reason, TLS and jump tables (2026-12-03)
 
+This is the milestone that ships under the "big DLL" name: a classifier that
+names every gate, the TLS and jump-table admissions, and the 13,501-function
+DLL. The "Milestone 2" section above is a different, earlier piece of work —
+the 1,337-function in-game gate — and the two are not stages of one another.
+
 M1's classifier stopped at a function's first refusal, which made its report
 look like ten independent gates. It was not: 6,324 functions were counted "for
 TLS", 2,209 "for indirect branches", 2,136 "for branches out of the function"
@@ -1199,9 +1204,9 @@ trampoline carries it in the TEB's `ArbitraryUserPointer` (`gs:0x28`, documented
 as reserved for the application), saving the title's value on the host stack at
 entry and restoring it on the way out, so two threads inside a fallback at once
 each read their own. That field is only ours for the length of the call, and
-this image never touches it: its `.text` contains **no `gs:[0x28]` access at all**
-(`logs/scan_gs.py` walks every section), so the window costs the title nothing
-here. Two alternatives were built and rejected on evidence rather than taste: a
+this image never touches it: its executable sections contain **no `gs:[0x28]`
+access at all** (`logs/scan_gs.py` scans every section the PE marks executable —
+`.text` is the only one), so the window costs the title nothing here. Two alternatives were built and rejected on evidence rather than taste: a
 `__thread` variable (MinGW lowers it to emulated TLS, which needs a CRT frame
 the resume path does not have) and a `TlsAlloc` slot read through `gs:0x58` (a
 micro-test shows `TlsSetValue` fails for threads that existed before the DLL was
@@ -1264,11 +1269,10 @@ both are named here rather than discovered by a crash:
 
 - `0xf56460`, the TLS function the harness found a YMM0 defect in (above).
 - `0x5895ff0`, a 90-byte leaf that passes the harness (8 trials, every register
-  and every writable byte) but **crashes the title** when its entry is patched:
-  installing the 543 entries before it in the DLL's order runs the 30-second
-  benchmark window unchanged, and adding this one (entry 544) crashes within
-  seconds — so it is excluded by RVA and the defect is a known, named gap in
-  this milestone rather than a silent one.
+  and every writable byte) and was named by one install-count observation (543
+  entries held the window, 544 faulted). The exclusion is kept as a precaution,
+  but the observation did **not** reproduce — see "The game run" below — so this
+  is a conservative skip, not a proven cause.
 
 The loader refuses a DLL entry whose bytes no longer hash to what the
 recompiler recorded, so that a DLL can never patch a different build of the
@@ -1303,27 +1307,33 @@ The DLL above was installed in the title with `VICTORY_RECOMP_FUNCS=all` and the
 loader reports `13,501 of 13,501 recompiled functions active (0 refused)`: no
 entry failed the `.pdata` check, the byte hash, the 2 GiB reach or the page
 bound, and no entry was left alone. **The run then faults within about five
-seconds, in the middle of shader translation.** This is recorded here as the
-milestone's open defect, not as a pass:
+seconds, in the middle of shader translation, and the fault is intermittent.**
+This is recorded here as the milestone's open defect, not as a pass:
 
 - The same binary with no recompiled DLL at all holds the 30-second benchmark
   window (it survived it and was then killed by the harness timeout, not by
-  `VICTORY_BENCH_EXIT`; the same is true of every *survived* bisect run, so
+  `VICTORY_BENCH_EXIT`; the same is true of every *survived* run below, so
   "survived the window" is what those runs measure), so the fault is in the
   recompiled path and not in the title's own startup.
-- Installing fewer functions moves or removes it. `VICTORY_RECOMP_FUNCS=543`
-  holds the window; 544 faults. The 544th entry is `0x5895ff0`, which is why it
-  is excluded here, but the full 13,501-entry set faults too: there is at least
-  one more function with the same kind of defect. A 549-RVA list without
-  `0x5895ff0` survives while 545 entries with it fault, so the exclusion is
-  justified by the bisection and not by hope.
-- The harness passes `0x5895ff0` (8 trials, every register and every writable
-  byte against the title's own code), which is the useful part of the finding:
-  a 90-byte leaf can be equivalent on random state and still break the title
-  when its entry is patched, so the harness's random-input equivalence is not
-  enough to certify an entry for the game. Whatever the remaining function is,
-  it is the same class of gap, and finding it means the same bisection with the
-  next name in it.
+- The install-count bisection **does not reproduce**. One early pass had
+  `VICTORY_RECOMP_FUNCS=543` hold the window and 544 fault, which named the
+  544th entry, `0x5895ff0`; a 549-RVA list without it survived while 545 entries
+  with it faulted. Re-running those exact cases later, 544 survived twice and
+  545 survived once, so neither the function nor the count is a proven trigger —
+  the crashes are timing-dependent and the named function is **excluded on the
+  strength of one observation, not a proof**. The full 13,501-entry set has
+  faulted in both of its runs, and a 1,000-entry subset faulted once, so the
+  defect is real at scale and not a single-entry story.
+- `0x5895ff0` passes the harness (8 trials, every register and every writable
+  byte against the title's own code), which is the useful part that survives the
+  correction: a 90-byte leaf can be equivalent on random state and still be
+  present when the title faults, so random-input equivalence does not certify an
+  entry for the game. What the next pass needs is a crash dump that names the
+  faulting thread's recompiled frame, not another install-count bisection.
+- These runs were launched directly, with the harness `timeout` as the stop,
+  while `gameslot.py status` reported the slot free (`holder: free`, `queue:
+  empty`). They were **not** booked through the queue, which the milestone's
+  process asked for; that is a recorded omission, not a claim of compliance.
 
 One thing the run does **not** show, and a reader should not conclude from
 "0 refused": **no proven TLS function is actually active in the game.** The
