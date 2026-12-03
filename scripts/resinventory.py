@@ -3,7 +3,7 @@ landed on the frames that waited.
 
     python scripts/resinventory.py logs/victory-....log [more.log ...]
 
-Reads a diagnostics run's log for the lines rdna 0171 writes:
+Reads a diagnostics run's log for the lines rdna 0171/0172 writes:
 
 - `residency inventory (...)`: every class of card memory with its MB, whether
   it is ours or the title's, the touches a frame and the share of frames that

@@ -2950,7 +2950,9 @@ descriptors, which are the view table's own memory) are outside it; the card's
 descriptor heaps are inside the 1151 MB row. The classes that are the card's
 add up: 2268 + 2640 + 702 + 80 (windows) + 80 (BVH arenas) + 1151 = 6921 of
 the 6922 MB. The inventory's "a frame" is every presented frame (the menus
-included); the hitch table's frames are the world's, over 1,500 draws.
+included), and its "in" share is approximate (a frame's first touch is credited
+to the next present); the hitch table's frames are the world's, over 1,500
+draws.
 
 Three numbers stand out:
 
@@ -2996,10 +2998,12 @@ The frames record (`VICTORY_HITCH_MS=200`) over four launches a side:
 arm and 715 of 715 in the fix arm — with a median of 60 (retail) and 53 (fix)
 events a hitch and a mean of 83 and 74. By class, the events in the retail
 arm's hitches are `new memory` in all 569, `texture blocks` in 9 and `textures`
-in 1; the fix arm adds `textures` in 18 (the cold cuts) and `texture blocks` in
+in 1; the fix arm adds `textures` in 18 (15 a sweep that cut, 3 a host copy
+made) and `texture blocks` in
 9.
 
-The largest hitch of every run is the boat's load: **13.2-16.1 s, with 512
+The largest hitch of each of the eight measured launches is the boat's load:
+**13.2-16.1 s, with 512
 events** — the ring's cap, so it reports at least 512 — and the six it prints
 are all `new memory` (a resource or heap mapped in). That one frame is 13-16 s
 of the 51-99 s each run spends over 200 ms. The rest are 200-2,700 ms frames,
@@ -3022,8 +3026,8 @@ reference, is cut down to its small level, up to `VICTORY_COLD_MOST_MB` (64) a
 sweep. The cut copy is put on `grow_small`'s list, and `may_grow` keeps it small
 while the card is still over budget, so a cold texture that comes back is grown
 when there is room instead of churning a full copy in and out. The counters are
-in the inventory (`N cold host copies cut ... since the start`) and each cut is
-a `textures` event in the hitch ring.
+in the inventory (`N cold host copies cut ... since the start`), and each sweep
+that cuts adds one `textures` event to the hitch ring.
 
 The measured arm changes two switches: `VICTORY_COLD_MIPS=1` and
 `VICTORY_RESIDENCY_PRIORITY=1`. The priority switch on its own was 0141's A/B
