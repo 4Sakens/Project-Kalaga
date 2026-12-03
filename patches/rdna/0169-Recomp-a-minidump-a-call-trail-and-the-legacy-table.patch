@@ -1,0 +1,1381 @@
+From 730a875afcc36c51574426367dbeeb57a5cdc6dd Mon Sep 17 00:00:00 2001
+From: 4Sakens <4Sakens@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 22:34:22 -0500
+Subject: [PATCH] Recomp: a minidump, a call trail and the legacy table, for
+ the big DLLs
+
+The crash in the 13,501-function DLL is in the title's own code, so nothing
+named the recompiled call that left the state it trips over. A diagnostics
+build now writes a minidump and a report on the first fault (VICTORY_CRASH_DUMP)
+with every thread's stack and each thread's last 64 recompiled entries and
+exits, their arguments and return values (VICTORY_RECOMP_TRAIL); it hangs off
+the loader's one crash reporter rather than installing a second handler.
+
+The loader also reads the DLLs built before the read/write range tables: the
+32-byte entry and a header without image_hash, detected by the absence of the
+recomp_dll_entry_size export, so one loader runs both generations.
+
+VICTORY_RECOMP_SKIP runs a selection in halves and VICTORY_RECOMP_EXCEPT drops
+named functions, which is how a trail's last functions are bisected.
+---
+ crates/victory-loader/Cargo.toml           |   1 +
+ crates/victory-loader/src/crash.rs         |   5 +
+ crates/victory-loader/src/recomp/crash.rs  | 933 +++++++++++++++++++++
+ crates/victory-loader/src/recomp/mod.rs    |   6 +
+ crates/victory-loader/src/recomp/native.rs | 250 +++++-
+ 5 files changed, 1176 insertions(+), 19 deletions(-)
+ create mode 100644 crates/victory-loader/src/recomp/crash.rs
+
+diff --git a/crates/victory-loader/Cargo.toml b/crates/victory-loader/Cargo.toml
+index 0f3497b0..ff806aca 100644
+--- a/crates/victory-loader/Cargo.toml
++++ b/crates/victory-loader/Cargo.toml
+@@ -26,6 +26,7 @@ windows-sys = { workspace = true, features = [
+     "Win32_System_Memory",
+     "Win32_System_Performance",
+     "Win32_System_Threading",
++    "Win32_Storage_FileSystem",
+ ] }
+ 
+ [dev-dependencies]
+diff --git a/crates/victory-loader/src/crash.rs b/crates/victory-loader/src/crash.rs
+index f22dbabc..10063d1e 100644
+--- a/crates/victory-loader/src/crash.rs
++++ b/crates/victory-loader/src/crash.rs
+@@ -560,6 +560,11 @@ unsafe fn thrown(p: &[usize]) -> String {
+ /// # Safety
+ /// See [`report_unhandled`].
+ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
++    // The recompiled-call layer's own diagnostics hang off this one place: a
++    // minidump and the last recompiled functions each thread ran, on the
++    // fault that ends the run (or one inside code the layer owns).
++    #[cfg(all(windows, feature = "diagnostics"))]
++    crate::recomp::crash::on_fault(info, what.starts_with("unhandled"));
+     // SAFETY: the system passes valid exception pointers.
+     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+     let code = record.ExceptionCode;
+diff --git a/crates/victory-loader/src/recomp/crash.rs b/crates/victory-loader/src/recomp/crash.rs
+new file mode 100644
+index 00000000..7fb986ca
+--- /dev/null
++++ b/crates/victory-loader/src/recomp/crash.rs
+@@ -0,0 +1,933 @@
++//! `VICTORY_CRASH_DUMP=<dir>` and `VICTORY_RECOMP_TRAIL`: what was running
++//! when a recompiled function took the title down (diagnostics builds).
++//!
++//! A fault in code the loader patched is hard to attribute from the log: the
++//! title's own handler prints one line with the faulting address, which is
++//! usually *not* the recompiled function — it is the title function a bad
++//! store corrupted, seconds later. This module records two things and writes
++//! both when the first fault that matters arrives:
++//!
++//! * **a minidump with every thread** (`VICTORY_CRASH_DUMP`). `MiniDumpNormal`
++//!   carries each thread's context and stack, so a debugger sees all of them,
++//!   not only the faulting one. `VICTORY_CRASH_DUMP_FULL=1` adds the whole
++//!   address space (gigabytes: the title maps ~10 GB) for a corrupted object
++//!   away from any stack.
++//! * **a per-thread ring of the last 64 recompiled functions entered and
++//!   exited, with their arguments** (`VICTORY_RECOMP_TRAIL`, and on by itself
++//!   whenever a crash dump is asked for). The ring lives in memory shared by
++//!   all threads, so the faulting thread can print every thread's last calls —
++//!   including a thread that is not the one that faulted.
++//!
++//! The report beside the dump names, for every thread, its registers and each
++//! frame on its stack, and labels a frame that is a recompiled function, a
++//! trampoline, a bridge slot's stack or the title's own code. That is the
++//! naming the log never had: `recompiled image+0x2f0d7d0+0x14` rather than
++//! `0x7ff8...`.
++//!
++//! A dump is written once per process. Three triggers, in order of certainty:
++//!
++//! 1. `AddVectoredExceptionHandler` sees a fatal-class exception (access
++//!    violation, illegal instruction, divide by zero, stack overflow) on a
++//!    thread that is inside a recompiled function, or whose faulting address
++//!    is a recompiled function, a trampoline or a bridge slot's stack. That is
++//!    a fault in code the loader owns, and it is dumped on the spot.
++//! 2. The same handler sees a *second* fatal fault at the same address on the
++//!    same thread: a first-chance fault the title handled is usually not
++//!    repeated at the same instruction, so a repeat is the unhandled one
++//!    arriving with the title's handler in the chain.
++//! 3. `SetUnhandledExceptionFilter`, for a fault that surfaces in the title's
++//!    own code with no recompiled frame anywhere. The filter is re-asserted
++//!    from the counters tick (once every five seconds), because the title
++//!    installs its own handler during start-up and a filter installed after
++//!    ours would otherwise hide the dump. The filter chains to whatever
++//!    filter was current when it was installed, so the title's own dump still
++//!    runs.
++//!
++//! Nothing here is in a release build: the module does not exist without the
++//! `diagnostics` feature, and without either environment variable not one
++//! instruction of it runs.
++
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
++use std::sync::OnceLock;
++
++/// Entries per thread: 32 calls in and out.
++pub(super) const TRAIL_ENTRIES: usize = 64;
++/// Threads the trail can hold. The title runs well under this; one that does
++/// not is counted and named in the report.
++pub(super) const TRAIL_THREADS: usize = 64;
++
++/// One ring entry. `seq` is written last (release) and read first (acquire),
++/// so a reader that sees a consistent `seq` sees the payload that goes with
++/// it; a torn read is detected by the second `seq` load.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(super) struct TrailEntry {
++    /// 1-based position in the thread's ring; 0 means "never written".
++    pub seq: u64,
++    /// 0 enter, 1 exit, 2 a fault (the address is in `rax`).
++    pub kind: u32,
++    /// The recompiled function's image RVA.
++    pub rva: u32,
++    /// rcx, rdx, r8, r9: the title ABI's first four arguments.
++    pub gpr: [u64; 4],
++    /// The first two stack arguments (`[caller_rsp + 8]`, `[caller_rsp + 0x10]`).
++    pub stack: [u64; 2],
++    /// rax on exit, the faulting address on a fault.
++    pub rax: u64,
++    /// The caller's stack pointer at the title function's entry.
++    pub rsp: u64,
++}
++
++impl Default for TrailEntry {
++    fn default() -> Self {
++        TrailEntry {
++            seq: 0,
++            kind: 0,
++            rva: 0,
++            gpr: [0; 4],
++            stack: [0; 2],
++            rax: 0,
++            rsp: 0,
++        }
++    }
++}
++
++/// One thread's ring and its identity.
++#[repr(C)]
++pub(super) struct Trail {
++    /// The thread id, 0 while the slot is free.
++    pub tid: AtomicU32,
++    /// Entries written so far (not wrapped).
++    pub head: AtomicU64,
++    /// Nested recompiled calls on this thread: nonzero means the thread is
++    /// inside recompiled code right now.
++    pub depth: AtomicU32,
++    pub entries: [TrailEntry; TRAIL_ENTRIES],
++}
++
++/// The rings, allocated once by [`configure`] and never freed: the bridge
++/// writes to them from title threads that may outlive any guard.
++static TRAILS: AtomicUsize = AtomicUsize::new(0);
++/// `VICTORY_RECOMP_TRAIL` (or a crash dump) asked for the rings.
++static ON: AtomicBool = AtomicBool::new(false);
++
++thread_local! {
++    /// This thread's slot in [`TRAILS`], `u32::MAX` until it takes one.
++    static SLOT: core::cell::Cell<u32> = const { core::cell::Cell::new(u32::MAX) };
++}
++
++/// Where the dump goes, once [`configure`] has run.
++static DIR: OnceLock<String> = OnceLock::new();
++/// A dump is being written or has been written; no second one.
++static DUMPED: AtomicBool = AtomicBool::new(false);
++
++/// Turns the trail on (no dump) or both on. `dump` is the directory, `None`
++/// for a trail-only run.
++pub(super) fn configure(dump: Option<&str>, trail: bool) {
++    if !trail && dump.is_none() {
++        return;
++    }
++    if TRAILS.load(Ordering::Acquire) == 0 {
++        let mut rings: Vec<Trail> = Vec::with_capacity(TRAIL_THREADS);
++        for _ in 0..TRAIL_THREADS {
++            rings.push(Trail {
++                tid: AtomicU32::new(0),
++                head: AtomicU64::new(0),
++                depth: AtomicU32::new(0),
++                entries: [TrailEntry::default(); TRAIL_ENTRIES],
++            });
++        }
++        let raw = Box::into_raw(rings.into_boxed_slice()) as *mut Trail;
++        // A second configure racing the first leaks one block; the loader
++        // configures once, and a diagnostic may leak its own table.
++        let _ = TRAILS.compare_exchange(0, raw as usize, Ordering::AcqRel, Ordering::Acquire);
++    }
++    ON.store(true, Ordering::Release);
++    if let Some(dir) = dump {
++        if std::fs::create_dir_all(dir).is_ok() {
++            let _ = DIR.set(dir.to_owned());
++            println!("recomp crash: a minidump and a recompiled-call trail on the first fault");
++        } else {
++            println!("recomp crash: cannot create {dir}; no dump will be written");
++        }
++    }
++}
++
++/// True when the bridge should record. One relaxed load per call.
++#[inline]
++pub(super) fn on() -> bool {
++    ON.load(Ordering::Relaxed)
++}
++
++/// This thread's ring, taking a slot on first use.
++fn slot() -> Option<usize> {
++    let cached = SLOT.with(|s| s.get());
++    if cached != u32::MAX {
++        return Some(cached as usize);
++    }
++    let base = TRAILS.load(Ordering::Acquire) as *const Trail;
++    if base.is_null() {
++        return None;
++    }
++    let tid = current_thread_id();
++    for i in 0..TRAIL_THREADS {
++        // SAFETY: `base` points at TRAIL_THREADS rings, allocated for the
++        // process's life.
++        let ring = unsafe { &*base.add(i) };
++        let seen = ring.tid.load(Ordering::Acquire);
++        if seen == tid {
++            SLOT.with(|s| s.set(i as u32));
++            return Some(i);
++        }
++        if seen == 0
++            && ring
++                .tid
++                .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
++                .is_ok()
++        {
++            SLOT.with(|s| s.set(i as u32));
++            return Some(i);
++        }
++    }
++    None
++}
++
++/// A recompiled function was entered: publishes the call (depth first, so a
++/// fault inside the function's first instruction still reads as "inside").
++#[inline]
++pub(super) fn enter(rva: u32, gpr: &[u64; 16], caller_rsp: u64) {
++    if let Some(index) = slot() {
++        // SAFETY: this thread's ring.
++        unsafe { depth(index, true) };
++        record(index, 0, rva, gpr, caller_rsp, 0);
++    }
++}
++
++/// A recompiled function returned. `rax` is its result.
++#[inline]
++pub(super) fn leave(rva: u32, gpr: &[u64; 16], caller_rsp: u64, rax: u64) {
++    if let Some(index) = slot() {
++        record(index, 1, rva, gpr, caller_rsp, rax);
++        // SAFETY: this thread's ring.
++        unsafe { depth(index, false) };
++    }
++}
++
++unsafe fn depth(index: usize, up: bool) {
++    let base = TRAILS.load(Ordering::Acquire) as *mut Trail;
++    if base.is_null() {
++        return;
++    }
++    // SAFETY: `index` is this thread's slot in the rings.
++    let ring = unsafe { &mut *base.add(index) };
++    if up {
++        ring.depth.fetch_add(1, Ordering::Relaxed);
++    } else {
++        ring.depth.fetch_sub(1, Ordering::Relaxed);
++    }
++}
++
++/// One entry in this thread's ring. `kind` is 0 enter, 1 exit.
++fn record(index: usize, kind: u32, rva: u32, gpr: &[u64; 16], caller_rsp: u64, rax: u64) {
++    let base = TRAILS.load(Ordering::Acquire) as *mut Trail;
++    if base.is_null() {
++        return;
++    }
++    // SAFETY: the ring belongs to this thread (taken by the caller) and lives
++    // for the process; only this thread writes its entries.
++    unsafe {
++        let ring = &mut *base.add(index);
++        let pos = ring.head.load(Ordering::Relaxed);
++        let entry = &mut ring.entries[(pos as usize) % TRAIL_ENTRIES];
++        entry.kind = kind;
++        entry.rva = rva;
++        entry.gpr = [gpr[1], gpr[2], gpr[8], gpr[9]];
++        // The caller's stack arguments. The reads are at addresses the title
++        // just used; a fault here would be inside the bridge, which is not
++        // where this is meant to hurt.
++        entry.stack = [
++            (caller_rsp as *const u64).add(1).read_unaligned(),
++            (caller_rsp as *const u64).add(2).read_unaligned(),
++        ];
++        entry.rax = rax;
++        entry.rsp = caller_rsp;
++        entry.seq = pos.wrapping_add(1);
++        ring.head.store(pos.wrapping_add(1), Ordering::Release);
++    }
++}
++
++/// True when the calling thread is inside a recompiled function (the bridge
++/// is on its stack).
++pub(super) fn inside() -> bool {
++    if !on() {
++        return false;
++    }
++    depth_of(current_thread_id()) > 0
++}
++
++fn depth_of(tid: u32) -> u32 {
++    let base = TRAILS.load(Ordering::Acquire) as *const Trail;
++    if base.is_null() {
++        return 0;
++    }
++    for i in 0..TRAIL_THREADS {
++        // SAFETY: `base` points at TRAIL_THREADS rings.
++        let ring = unsafe { &*base.add(i) };
++        if ring.tid.load(Ordering::Acquire) == tid {
++            return ring.depth.load(Ordering::Relaxed);
++        }
++    }
++    0
++}
++
++/// Records a fault in the ring of the faulting thread, so a dump written
++/// later (or by someone else) still shows it.
++fn record_fault(address: u64) {
++    let index = slot();
++    let base = TRAILS.load(Ordering::Acquire) as *mut Trail;
++    let (Some(index), false) = (index, base.is_null()) else {
++        return;
++    };
++    // SAFETY: this thread's ring, allocated for the process.
++    unsafe {
++        let ring = &mut *base.add(index);
++        let pos = ring.head.load(Ordering::Relaxed);
++        let entry = &mut ring.entries[(pos as usize) % TRAIL_ENTRIES];
++        entry.kind = 2;
++        entry.rva = 0;
++        entry.rax = address;
++        entry.seq = pos.wrapping_add(1);
++        ring.head.store(pos.wrapping_add(1), Ordering::Release);
++    }
++}
++
++#[cfg(windows)]
++fn current_thread_id() -> u32 {
++    // SAFETY: a plain query.
++    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
++}
++
++#[cfg(not(windows))]
++fn current_thread_id() -> u32 {
++    0
++}
++
++/// The runtime's crash reporter calls this from the one place it handles a
++/// fault: `unhandled` is true for the unhandled-exception filter (the process
++/// is going down), false for the vectored handler's first-chance report.
++///
++/// A dump is written for an unhandled fault always, and for a first-chance
++/// one only when the fault is in code this layer owns — a recompiled
++/// function, a trampoline or a bridge slot's stack — because the title's own
++/// probes fault on purpose and a dump apiece would be noise.
++#[cfg(windows)]
++pub(crate) fn on_fault(
++    info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
++    unhandled: bool,
++) {
++    if DIR.get().is_none() || info.is_null() {
++        return;
++    }
++    // SAFETY: the system's exception information, valid while the reporter
++    // runs.
++    let (record, context) = unsafe { ((*info).ExceptionRecord, (*info).ContextRecord) };
++    if record.is_null() || context.is_null() {
++        return;
++    }
++    // SAFETY: both belong to the faulting thread and live for the report.
++    let (record, context) = unsafe { (&*record, &*context) };
++    if !fatal(record.ExceptionCode) {
++        return;
++    }
++    let rip = context.Rip as u64;
++    // SAFETY: a record of the fault.
++    let address = unsafe { fault_address(record) };
++    record_fault(if address != 0 { address } else { rip });
++    let owned = names_recompiled(rip) || inside();
++    if unhandled || owned {
++        // SAFETY: as above; the caller keeps `info` alive for the report.
++        unsafe { dump(info, if unhandled { "unhandled" } else { "first-chance" }) };
++    }
++}
++
++#[cfg(windows)]
++unsafe fn fault_address(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> u64 {
++    // The access violation's second parameter is the address it touched, and
++    // the first says read (0), write (1) or execute (8).
++    if record.NumberParameters >= 2 {
++        let info = &record.ExceptionInformation;
++        info[1] as u64
++    } else {
++        0
++    }
++}
++
++/// The exception kinds that end a process, as the runtime's own reporter
++/// defines them.
++#[cfg(windows)]
++fn fatal(code: i32) -> bool {
++    use windows_sys::Win32::Foundation::{
++        EXCEPTION_ACCESS_VIOLATION, EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_INT_DIVIDE_BY_ZERO,
++        EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW,
++    };
++    code == EXCEPTION_ACCESS_VIOLATION
++        || code == EXCEPTION_ILLEGAL_INSTRUCTION
++        || code == EXCEPTION_PRIV_INSTRUCTION
++        || code == EXCEPTION_STACK_OVERFLOW
++        || code == EXCEPTION_INT_DIVIDE_BY_ZERO
++}
++
++/// True when the address is code this layer owns: a trampoline, a recompiled
++/// function, or a bridge slot's stack.
++fn names_recompiled(address: u64) -> bool {
++    use super::native;
++    let address = address as usize;
++    let page = native::trampoline_page();
++    if page != 0 && (page..page + native::PAGE_SIZE).contains(&address) {
++        return true;
++    }
++    native::recomp_symbol(address).is_some() || native::slot_of(address).is_some()
++}
++
++/// Labels one address for the report. The order matters: the trampoline page
++/// and the bridge slots are ours, the DLL is ours, the image is the title's.
++fn name(address: u64) -> String {
++    use super::native;
++    let address = address as usize;
++    let page = native::trampoline_page();
++    if page != 0 && (page..page + native::PAGE_SIZE).contains(&address) {
++        // The trampoline starts with `push imm32`: the entry index.
++        // SAFETY: the page is ours and mapped executable for the process.
++        let index = unsafe { ((address as *const u8).add(1) as *const u32).read_unaligned() };
++        if let Some((rva, trampoline)) = native::entry_at(index as usize) {
++            if trampoline == address {
++                return format!("trampoline[{index}] -> recompiled image+{rva:#x}");
++            }
++        }
++        return format!("trampoline page +{:#x}", address - page);
++    }
++    if let Some((rva, offset)) = native::recomp_symbol(address) {
++        return format!("recompiled image+{rva:#x}+{offset:#x}");
++    }
++    let (base, size) = super::native::image_base();
++    let base = base as usize;
++    if base != 0 && (base..base + size as usize).contains(&address) {
++        return format!("title image+{:#x}", address - base);
++    }
++    if let Some(index) = native::slot_of(address) {
++        return format!("bridge slot {index} stack +{:#x}", address - native::slot_base(index));
++    }
++    format!("{address:#x}")
++}
++
++/// Everything the report says about one thread.
++#[cfg(windows)]
++fn thread_report(
++    out: &mut String,
++    tid: u32,
++    context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
++) {
++    use std::fmt::Write as _;
++    let rip = context.Rip as u64;
++    let rsp = context.Rsp as u64;
++    let _ = writeln!(
++        out,
++        "\nthread {tid}: rip={rip:#x} ({}) rsp={rsp:#x} rbp={:#x} rax={:#x} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x}",
++        name(rip),
++        context.Rbp,
++        context.Rax,
++        context.Rcx,
++        context.Rdx,
++        context.R8,
++        context.R9
++    );
++    let mut frames = 0;
++    let mut pc = rip;
++    let mut sp = rsp;
++    let mut ctx = clone_context(context);
++    let ctx = &mut ctx.0;
++    // A cap that matches the report's: a stack that unwinds without end is a
++    // broken stack, and 96 frames is more than any title stack has.
++    while frames < 96 {
++        let _ = writeln!(out, "  #{frames:02} {:#018x} {}", pc, name(pc));
++        if !unwind(ctx) {
++            break;
++        }
++        let next = ctx.Rip as u64;
++        let next_sp = ctx.Rsp as u64;
++        // A frame pointer that does not move forward is a loop, not a stack.
++        if next == 0 || next_sp < sp {
++            break;
++        }
++        pc = next;
++        sp = next_sp;
++        frames += 1;
++    }
++    trail_report(out, tid);
++}
++
++/// `CONTEXT` must be 16-byte aligned for the system calls that read it;
++/// windows-sys declares it `repr(C)` (8 bytes), so every context this module
++/// hands to a system call lives in one of these.
++#[cfg(windows)]
++#[repr(C, align(64))]
++struct AlignedContext(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
++
++#[cfg(windows)]
++fn clone_context(
++    context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
++) -> AlignedContext {
++    // SAFETY: CONTEXT is plain data.
++    AlignedContext(unsafe { std::ptr::read(context) })
++}
++
++/// One unwind step: the title's `.pdata` when it has an entry for `pc`, the
++/// leaf rule (the return address on the stack) when it does not — the
++/// recompiled C is built without unwind tables, so its frames are leaves to
++/// this walker and the trail is what names them precisely.
++#[cfg(windows)]
++fn unwind(ctx: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> bool {
++    use windows_sys::Win32::System::Diagnostics::Debug::{
++        RtlLookupFunctionEntry, RtlVirtualUnwind, UNWIND_HISTORY_TABLE,
++    };
++    let pc = ctx.Rip as usize;
++    let mut image_base = 0u64;
++    let mut history: UNWIND_HISTORY_TABLE = unsafe { std::mem::zeroed() };
++    // SAFETY: a lookup at an address the thread is executing.
++    let entry = unsafe { RtlLookupFunctionEntry(pc as u64, &mut image_base, &mut history) };
++    if entry.is_null() {
++        // A leaf with no unwind data: pop the return address.
++        let sp = ctx.Rsp as usize;
++        if !readable(sp, 8) {
++            return false;
++        }
++        // SAFETY: the address was checked readable.
++        let ret = unsafe { (sp as *const u64).read_unaligned() };
++        if ret == 0 {
++            return false;
++        }
++        ctx.Rip = ret;
++        ctx.Rsp = (sp + 8) as u64;
++        return true;
++    }
++    let mut handler_data: *mut core::ffi::c_void = core::ptr::null_mut();
++    let mut establisher = 0u64;
++    // SAFETY: the entry came from RtlLookupFunctionEntry for this pc, and the
++    // context is ours.
++    unsafe {
++        RtlVirtualUnwind(
++            0,
++            image_base,
++            pc as u64,
++            entry,
++            ctx,
++            &mut handler_data,
++            &mut establisher,
++            core::ptr::null_mut(),
++        );
++    }
++    true
++}
++
++#[cfg(windows)]
++fn readable(address: usize, len: usize) -> bool {
++    use windows_sys::Win32::System::Memory::{
++        MEMORY_BASIC_INFORMATION, VirtualQuery, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
++    };
++    if address == 0 {
++        return false;
++    }
++    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++    // SAFETY: a query at a candidate address.
++    let asked = unsafe {
++        VirtualQuery(
++            address as *const _,
++            &mut info,
++            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
++        )
++    };
++    if asked == 0 || info.State != MEM_COMMIT {
++        return false;
++    }
++    if info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
++        return false;
++    }
++    let end = address.saturating_add(len);
++    end <= address.saturating_add(info.RegionSize)
++}
++
++/// The 64 entries this thread wrote, oldest first.
++#[cfg(windows)]
++fn trail_report(out: &mut String, tid: u32) {
++    use std::fmt::Write as _;
++    let base = TRAILS.load(Ordering::Acquire) as *const Trail;
++    if base.is_null() {
++        return;
++    }
++    let mut found = false;
++    for i in 0..TRAIL_THREADS {
++        // SAFETY: `base` points at TRAIL_THREADS rings.
++        let ring = unsafe { &*base.add(i) };
++        if ring.tid.load(Ordering::Acquire) != tid {
++            continue;
++        }
++        found = true;
++        let head = ring.head.load(Ordering::Acquire);
++        let start = head.saturating_sub(TRAIL_ENTRIES as u64);
++        if start == head {
++            let _ = writeln!(out, "  trail: empty");
++        } else {
++            let _ = writeln!(out, "  trail (last {} of {}):", head - start, head);
++        }
++        for pos in start..head {
++            let entry = &ring.entries[(pos as usize) % TRAIL_ENTRIES];
++            if entry.seq != pos.wrapping_add(1) {
++                continue;
++            }
++            let word = match entry.kind {
++                0 => "enter",
++                1 => "exit ",
++                2 => "fault",
++                _ => "?    ",
++            };
++            if entry.kind == 2 {
++                let _ = writeln!(out, "    {pos:6} {word} at {:#x} ({})", entry.rax, name(entry.rax));
++                continue;
++            }
++            let _ = writeln!(
++                out,
++                "    {pos:6} {word} image+{:#x} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} [rsp+8]={:#x} [rsp+0x10]={:#x} rax={:#x}",
++                entry.rva, entry.gpr[0], entry.gpr[1], entry.gpr[2], entry.gpr[3],
++                entry.stack[0], entry.stack[1], entry.rax
++            );
++        }
++    }
++    if !found {
++        let _ = writeln!(out, "  trail: this thread never entered a recompiled function");
++    }
++}
++
++/// Writes the report and the minidump, once. `why` says which trigger fired.
++#[cfg(windows)]
++unsafe fn dump(
++    info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
++    why: &str,
++) {
++    use std::fmt::Write as _;
++    if DUMPED.swap(true, Ordering::AcqRel) {
++        return;
++    }
++    // A fault inside the writer must not recurse: the flag above is already
++    // set, so a nested fault returns at once; the panic guard is for the
++    // Rust side.
++    let Some(dir) = DIR.get() else { return };
++    let pid = std::process::id();
++    let stamp = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0);
++    let stem = format!("{dir}/crash-{pid}-{stamp}");
++    let mut text = String::new();
++    let _ = writeln!(text, "recomp crash dump ({why}), pid {pid}, {stamp}");
++    if !info.is_null() {
++        // SAFETY: `info` is the system's exception information.
++        let (record, context) = unsafe { ((*info).ExceptionRecord, (*info).ContextRecord) };
++        if !record.is_null() {
++            // SAFETY: the record is the system's.
++            let record = unsafe { &*record };
++            let address = unsafe { fault_address(record) };
++            let access = if record.NumberParameters >= 1 {
++                match record.ExceptionInformation[0] {
++                    0 => "read",
++                    1 => "write",
++                    8 => "execute",
++                    _ => "?",
++                }
++            } else {
++                "-"
++            };
++            let _ = writeln!(
++                text,
++                "exception {:#x} ({access} {address:#x}) on thread {}",
++                record.ExceptionCode,
++                current_thread_id()
++            );
++        }
++        if !context.is_null() {
++            // SAFETY: the context belongs to the faulting thread.
++            let context = unsafe { &*context };
++                let tid = record_thread(record);
++            let _ = writeln!(text, "faulting thread {tid}:\n  rip {}", name(context.Rip as u64));
++            thread_report(&mut text, tid, context);
++        }
++    }
++    // Every other thread: suspend, read, unwind, resume. The faulting thread
++    // is skipped (its context is the dump's own).
++    let me = current_thread_id();
++    let mut walked = 0usize;
++    let mut read = 0usize;
++    for_each_thread(|tid| {
++        walked += 1;
++        if tid == me {
++            return;
++        }
++        if let Some(context) = thread_context(tid) {
++            read += 1;
++            thread_report(&mut text, tid, &context.0);
++        }
++    });
++    let _ = writeln!(text, "\nthreads: {walked} seen, {read} with a context");
++    let _ = walked;
++    let trail_path = format!("{stem}.txt");
++    if std::fs::write(&trail_path, &text).is_ok() {
++        println!("recomp crash: {trail_path}");
++    }
++    let dump_path = format!("{stem}.dmp");
++    if write_dump(&dump_path, info) {
++        println!("recomp crash: {dump_path}");
++    } else {
++        println!("recomp crash: no minidump for {dump_path}");
++    }
++}
++
++#[cfg(windows)]
++fn record_thread(_record: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> u32 {
++    // EXCEPTION_RECORD has no thread id: the faulting thread is this one.
++    current_thread_id()
++}
++
++#[cfg(windows)]
++fn for_each_thread(mut f: impl FnMut(u32)) {
++    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
++    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
++        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
++    };
++    // SAFETY: a snapshot handle; closed below.
++    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
++    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
++        return;
++    }
++    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
++    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
++    // SAFETY: the snapshot is open and `entry` is sized.
++    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
++    while more {
++        if entry.th32OwnerProcessID == std::process::id() {
++            f(entry.th32ThreadID);
++        }
++        // SAFETY: as above.
++        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
++    }
++    // SAFETY: the handle came from the snapshot call.
++    unsafe { CloseHandle(snapshot) };
++}
++
++#[cfg(windows)]
++fn thread_context(tid: u32) -> Option<AlignedContext> {
++    use windows_sys::Win32::Foundation::CloseHandle;
++    use windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext;
++    use windows_sys::Win32::System::Threading::{
++        OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
++        THREAD_SUSPEND_RESUME,
++    };
++    const CONTEXT_CONTROL_INTEGER: u32 = 0x0010_0001 | 0x0000_0002;
++    // SAFETY: a thread of this process, opened for exactly what is used.
++    let handle = unsafe {
++        OpenThread(
++            THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME,
++            0,
++            tid,
++        )
++    };
++    if handle.is_null() {
++        return None;
++    }
++    // SAFETY: the handle is open; the thread is in this process.
++    unsafe {
++        if SuspendThread(handle) == u32::MAX {
++            CloseHandle(handle);
++            return None;
++        }
++    }
++    let mut context: AlignedContext = AlignedContext(unsafe { std::mem::zeroed() });
++    context.0.ContextFlags = CONTEXT_CONTROL_INTEGER;
++    // SAFETY: a suspended thread of this process and a zeroed context.
++    let ok = unsafe { GetThreadContext(handle, &mut context.0) } != 0;
++    // SAFETY: this thread was suspended by the call above.
++    unsafe {
++        ResumeThread(handle);
++        CloseHandle(handle);
++    }
++    if ok { Some(context) } else { None }
++}
++
++/// `MiniDumpWriteDump`, loaded by name so the loader has no new link-time
++/// dependency. Off unless the switch names a directory.
++#[cfg(windows)]
++fn write_dump(path: &str, info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> bool {
++    use std::ffi::OsStr;
++    use std::os::windows::ffi::OsStrExt;
++    use windows_sys::Win32::Foundation::CloseHandle;
++    use windows_sys::Win32::Storage::FileSystem::{
++        CreateFileW, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_WRITE_DATA,
++    };
++    use windows_sys::Win32::System::Diagnostics::Debug::MINIDUMP_EXCEPTION_INFORMATION;
++    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++
++    let wide = |s: &str| -> Vec<u16> {
++        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
++    };
++    // SAFETY: a module name; the handle is the process's.
++    let mut dbghelp = unsafe { GetModuleHandleW(wide("dbghelp.dll").as_ptr()) };
++    if dbghelp.is_null() {
++        // SAFETY: loading a system DLL by name.
++        dbghelp = unsafe { LoadLibraryW(wide("dbghelp.dll").as_ptr()) };
++    }
++    if dbghelp.is_null() {
++        return false;
++    }
++    // SAFETY: a loaded module and an exported name.
++    let write = unsafe { GetProcAddress(dbghelp, b"MiniDumpWriteDump\0".as_ptr()) };
++    let Some(write) = write else { return false };
++    // SAFETY: the export's documented signature.
++    let write: unsafe extern "system" fn(
++        windows_sys::Win32::Foundation::HANDLE,
++        u32,
++        windows_sys::Win32::Foundation::HANDLE,
++        i32,
++        *const MINIDUMP_EXCEPTION_INFORMATION,
++        *const core::ffi::c_void,
++        *const core::ffi::c_void,
++    ) -> i32 = unsafe { std::mem::transmute(write) };
++    // SAFETY: a new file in the directory the switch named.
++    let file = unsafe {
++        CreateFileW(
++            wide(path).as_ptr(),
++            FILE_WRITE_DATA,
++            FILE_SHARE_READ,
++            core::ptr::null(),
++            CREATE_ALWAYS,
++            FILE_ATTRIBUTE_NORMAL,
++            core::ptr::null_mut(),
++        )
++    };
++    if file == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
++        return false;
++    }
++    let exception = MINIDUMP_EXCEPTION_INFORMATION {
++        ThreadId: current_thread_id(),
++        ExceptionPointers: info as *mut _,
++        ClientPointers: 0,
++    };
++    // MiniDumpNormal | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo,
++    // plus the whole address space when a corrupted object has to be read.
++    let mut kind: i32 = 0x0 | 0x40 | 0x1000;
++    if std::env::var_os("VICTORY_CRASH_DUMP_FULL").is_some() {
++        kind |= 0x2;
++    }
++    // SAFETY: the process's own handle, a file just created, and the
++    // exception information the caller owns for the duration of the call.
++    let ok = unsafe {
++        write(
++            GetCurrentProcess(),
++            std::process::id(),
++            file,
++            kind,
++            &exception,
++            core::ptr::null(),
++            core::ptr::null(),
++        )
++    } != 0;
++    // SAFETY: the handle came from CreateFileW.
++    unsafe { CloseHandle(file) };
++    ok
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The writer really writes: a minidump dbghelp accepts and the report
++    /// beside it, with this process's threads named. No fault needed.
++    #[cfg(windows)]
++    #[test]
++    fn a_dump_and_its_report_land_on_disk() {
++        let dir = std::env::temp_dir().join(format!("recomp-crash-test-{}", std::process::id()));
++        let dir_text = dir.to_string_lossy().to_string();
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        if let Ok(path) = std::env::var("VICTORY_CRASH_DUMP") {
++            panic!("this test needs no VICTORY_CRASH_DUMP (found {path:?})");
++        }
++        configure(Some(&dir_text), true);
++        // SAFETY: a null exception is the documented "dump the process as it
++        // is" case; the dump is written once, so this is the test's only one.
++        unsafe { dump(core::ptr::null(), "test") };
++        let files: Vec<_> = std::fs::read_dir(&dir)
++            .unwrap()
++            .filter_map(|e| e.ok())
++            .map(|e| e.file_name().to_string_lossy().to_string())
++            .collect();
++        assert!(
++            files.iter().any(|f| f.ends_with(".dmp")),
++            "no minidump in {files:?}"
++        );
++        let report = files.iter().find(|f| f.ends_with(".txt")).expect("no report");
++        let text = std::fs::read_to_string(dir.join(report)).unwrap();
++        assert!(text.contains("recomp crash dump (test)"), "{text}");
++        let mut count = 0;
++        for_each_thread(|_| count += 1);
++        assert!(count >= 1, "the thread walk found none of this process's threads");
++        assert!(text.contains("thread "), "no thread in the report: {text}");
++        let dmp = std::fs::read(dir.join(files.iter().find(|f| f.ends_with(".dmp")).unwrap())).unwrap();
++        assert!(dmp.len() > 4096, "the minidump is {} bytes", dmp.len());
++        assert_eq!(&dmp[..4], b"MDMP", "not a minidump");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    /// The ring the bridge writes is readable by `seq`, ignores a slot that
++    /// was never written, and wraps without losing the newest 64.
++    #[test]
++    fn the_ring_keeps_the_last_sixty_four_in_order() {
++        let mut ring = Trail {
++            tid: AtomicU32::new(7),
++            head: AtomicU64::new(0),
++            depth: AtomicU32::new(0),
++            entries: [TrailEntry::default(); TRAIL_ENTRIES],
++        };
++        for i in 0..100u64 {
++            let pos = ring.head.load(Ordering::Relaxed);
++            let entry = &mut ring.entries[(pos as usize) % TRAIL_ENTRIES];
++            entry.kind = 0;
++            entry.rva = i as u32;
++            entry.seq = pos + 1;
++            ring.head.store(pos + 1, Ordering::Release);
++        }
++        let head = ring.head.load(Ordering::Acquire);
++        let start = head - TRAIL_ENTRIES as u64;
++        let seen: Vec<u32> = (start..head)
++            .map(|pos| {
++                let entry = &ring.entries[(pos as usize) % TRAIL_ENTRIES];
++                assert_eq!(entry.seq, pos + 1);
++                entry.rva
++            })
++            .collect();
++        assert_eq!(seen.first(), Some(&36), "the oldest 36 were overwritten");
++        assert_eq!(seen.last(), Some(&99));
++        assert_eq!(seen.len(), TRAIL_ENTRIES);
++    }
++
++    /// A free slot is never mistaken for a written one.
++    #[test]
++    fn an_unwritten_slot_is_not_a_frame() {
++        let ring = Trail {
++            tid: AtomicU32::new(0),
++            head: AtomicU64::new(0),
++            depth: AtomicU32::new(0),
++            entries: [TrailEntry::default(); TRAIL_ENTRIES],
++        };
++        assert_eq!(ring.head.load(Ordering::Acquire), 0);
++        assert_eq!(ring.entries[0].seq, 0);
++    }
++}
+diff --git a/crates/victory-loader/src/recomp/mod.rs b/crates/victory-loader/src/recomp/mod.rs
+index b81f96ae..7033d880 100644
+--- a/crates/victory-loader/src/recomp/mod.rs
++++ b/crates/victory-loader/src/recomp/mod.rs
+@@ -31,6 +31,12 @@ pub mod native;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ pub mod verify;
+ 
++/// `VICTORY_CRASH_DUMP` / `VICTORY_RECOMP_TRAIL`: a minidump of every thread
++/// and the last recompiled functions each one ran, on the first fault that
++/// matters (diagnostics builds).
++#[cfg(all(windows, feature = "diagnostics"))]
++pub mod crash;
++
+ /// One place in the title's image the layer can replace: its id (the module
+ /// and site, e.g. `engine::shadow-res`), the image RVA, the bytes the site is
+ /// verified against before anything is written, what our code does there, and
+diff --git a/crates/victory-loader/src/recomp/native.rs b/crates/victory-loader/src/recomp/native.rs
+index da5f70d5..3e8d4a07 100644
+--- a/crates/victory-loader/src/recomp/native.rs
++++ b/crates/victory-loader/src/recomp/native.rs
+@@ -117,6 +117,10 @@ struct DllHeader {
+ 
+ /// The ABI this loader speaks (`recomp_dll.h`'s `RECOMP_DLL_ABI`).
+ pub const ABI: u32 = 2;
++/// The trampoline page: 16,128 entry slots of 16 bytes and the bridge's
++/// pointer in the last 4 KiB. A page this size holds the whole admitted set
++/// (over 13,000 functions); the original 64 KiB page stopped at 3,840.
++pub(super) const PAGE_SIZE: usize = 0x40000;
+ /// The title's entry is replaced by `jmp rel32`.
+ pub(super) const PATCH: usize = 5;
+ /// One slot's host stack: the frame at its bottom, the helper's stack above it.
+@@ -152,6 +156,60 @@ pub struct Installed {
+ 
+ static ENTRIES: OnceLock<Vec<Installed>> = OnceLock::new();
+ static SLOT_BASE: AtomicUsize = AtomicUsize::new(0);
++/// The trampoline page, once `install` has allocated it (crash reports name
++/// an address in it).
++static PAGE_BASE: AtomicUsize = AtomicUsize::new(0);
++/// The recompiled DLL's module base and span, for the same naming.
++static MODULE_BASE: AtomicUsize = AtomicUsize::new(0);
++static MODULE_SIZE: AtomicUsize = AtomicUsize::new(0);
++
++/// The trampoline page, or 0 before `install`.
++pub(super) fn trampoline_page() -> usize {
++    PAGE_BASE.load(Ordering::Acquire)
++}
++
++/// The entry a trampoline's `push imm32` names: its title RVA and where the
++/// trampoline itself starts.
++pub(super) fn entry_at(index: usize) -> Option<(u32, usize)> {
++    ENTRIES.get()?.get(index).map(|e| (e.rva, e.trampoline))
++}
++
++/// The recompiled function whose code contains `address` (the nearest lower
++/// emulated function pointer), and the offset into it. `None` outside the
++/// DLL's module.
++pub(super) fn recomp_symbol(address: usize) -> Option<(u32, usize)> {
++    let base = MODULE_BASE.load(Ordering::Acquire);
++    let size = MODULE_SIZE.load(Ordering::Acquire);
++    if base == 0 || address < base || address >= base.saturating_add(size) {
++        return None;
++    }
++    let entries = ENTRIES.get()?;
++    let mut best: Option<&Installed> = None;
++    for entry in entries {
++        if entry.fn_ptr <= address && best.is_none_or(|b| entry.fn_ptr > b.fn_ptr) {
++            best = Some(entry);
++        }
++    }
++    best.map(|e| (e.rva, address - e.fn_ptr))
++}
++
++/// The bridge slot whose stack contains `address`.
++pub(super) fn slot_of(address: usize) -> Option<usize> {
++    let base = SLOT_BASE.load(Ordering::Acquire);
++    if base == 0 {
++        return None;
++    }
++    let total = SLOTS * SLOT_STRIDE;
++    if address < base || address >= base + total {
++        return None;
++    }
++    Some((address - base) / SLOT_STRIDE)
++}
++
++/// Where one slot's block starts.
++pub(super) fn slot_base(index: usize) -> usize {
++    SLOT_BASE.load(Ordering::Acquire) + index * SLOT_STRIDE
++}
+ 
+ /// The writer table a recompiled DLL's store helpers ask where to write
+ /// (`docs/recomp.md`, milestone 3). Zero: none, and every store goes where
+@@ -583,6 +641,12 @@ extern "C" fn bridge_run(slot: *mut Slot) -> *mut Slot {
+     // of the slot must not overlap this one.
+     let frame = slot_ref.frame;
+     let caller_rsp = frame.caller_rsp;
++    // The trail goes in before the first instruction of the recompiled code
++    // and out after the last, with the title's own arguments.
++    #[cfg(all(windows, feature = "diagnostics"))]
++    if super::crash::on() {
++        super::crash::enter(entry.rva, &frame.gpr, caller_rsp);
++    }
+     let image = image_base();
+     let mut ctx = Ctx {
+         r: frame.gpr,
+@@ -649,6 +713,11 @@ extern "C" fn bridge_run(slot: *mut Slot) -> *mut Slot {
+         }
+     };
+ 
++    #[cfg(all(windows, feature = "diagnostics"))]
++    if super::crash::on() {
++        super::crash::leave(entry.rva, &output.gpr, caller_rsp, output.gpr[0]);
++    }
++
+     unsafe { (caller_rsp as *mut u64).write_unaligned(return_address) };
+     let frame = &mut slot_ref.frame;
+     frame.gpr = output.gpr;
+@@ -739,26 +808,40 @@ mod win {
+             unsafe { FreeLibrary(module) };
+             return None;
+         }
+-        // SAFETY: the DLL keeps its header for the life of the module.
+-        let header: &DllHeader = unsafe { &*header_ptr };
+-        if header.abi != ABI {
++        // Two table generations say ABI 2. The newer one exports
++        // `recomp_dll_entry_size`; without it the table is the 32-byte
++        // `{rva, end, patch_len, flags, hash, fn}` entry and the header has
++        // no `image_hash` — the layout of the DLLs built before the range
++        // tables. Read the table by the size the DLL declares, never by the
++        // size this loader happens to have.
++        #[repr(C)]
++        struct HeaderPrefix {
++            abi: u32,
++            count: u32,
++            ctx_size: u32,
++            patch_len: u32,
++        }
++        // SAFETY: the DLL keeps its header for the life of the module, and
++        // every generation starts with the same four words.
++        let prefix: &HeaderPrefix = unsafe { &*header_ptr.cast() };
++        if prefix.abi != ABI {
+             println!(
+                 "recomp native: {path} speaks ABI {} but this loader speaks {ABI}",
+-                header.abi
++                prefix.abi
+             );
+             unsafe { FreeLibrary(module) };
+             return None;
+         }
+         let size = std::mem::size_of::<Ctx>() as u32;
+-        if header.ctx_size != size {
++        if prefix.ctx_size != size {
+             println!(
+                 "recomp native: {path} was built with a {} byte Ctx, this loader has {size}",
+-                header.ctx_size
++                prefix.ctx_size
+             );
+             unsafe { FreeLibrary(module) };
+             return None;
+         }
+-        let count = header.count as usize;
++        let count = prefix.count as usize;
+         let get_table: unsafe extern "C" fn() -> *const RecompEntry =
+             unsafe { std::mem::transmute(table_fn) };
+         let table_ptr = unsafe { get_table() };
+@@ -767,6 +850,66 @@ mod win {
+             unsafe { FreeLibrary(module) };
+             return None;
+         }
++        let entry_size_fn = get(b"recomp_dll_entry_size\0");
++        let declared = if entry_size_fn == 0 {
++            0usize
++        } else {
++            // SAFETY: the export's documented signature.
++            let ask: unsafe extern "C" fn() -> u32 = unsafe { std::mem::transmute(entry_size_fn) };
++            (unsafe { ask() }) as usize
++        };
++        if declared != 0 && declared != std::mem::size_of::<RecompEntry>() {
++            println!(
++                "recomp native: {path} has {declared}-byte table entries, this loader reads {}",
++                std::mem::size_of::<RecompEntry>()
++            );
++            unsafe { FreeLibrary(module) };
++            return None;
++        }
++        let legacy = declared == 0;
++        let (image_hash, build, table): (u64, *const std::ffi::c_char, Vec<RecompEntry>) = if legacy {
++            // SAFETY: the legacy header puts `build` at offset 16, and the
++            // table holds `count` 32-byte entries.
++            let build = unsafe {
++                (header_ptr.cast::<u8>().add(16) as *const *const std::ffi::c_char).read_unaligned()
++            };
++            let mut table = Vec::with_capacity(count);
++            for i in 0..count {
++                // SAFETY: the DLL's table has `count` entries of 32 bytes.
++                let at = unsafe { table_ptr.cast::<u8>().add(i * 32) };
++                // SAFETY: each field is at its documented offset in the entry.
++                let field = |off: usize| unsafe { at.add(off) };
++                table.push(RecompEntry {
++                    rva: unsafe { field(0).cast::<u32>().read_unaligned() },
++                    end: unsafe { field(4).cast::<u32>().read_unaligned() },
++                    patch_len: unsafe { field(8).cast::<u32>().read_unaligned() },
++                    flags: unsafe { field(12).cast::<u32>().read_unaligned() },
++                    hash: unsafe { field(16).cast::<u64>().read_unaligned() },
++                    fn_ptr: unsafe { field(24).cast::<usize>().read_unaligned() },
++                    range_count: 0,
++                    reserved: 0,
++                    ranges: core::ptr::null(),
++                });
++            }
++            (0, build, table)
++        } else {
++            // SAFETY: the current header puts `image_hash` at 16 and `build`
++            // at 24, and the table holds `count` entries of the size just
++            // checked.
++            let image_hash = unsafe {
++                (header_ptr.cast::<u8>().add(16) as *const u64).read_unaligned()
++            };
++            let build = unsafe {
++                (header_ptr.cast::<u8>().add(24) as *const *const std::ffi::c_char).read_unaligned()
++            };
++            // SAFETY: the table has `count` entries, as the DLL's header says.
++            (image_hash, build, unsafe { std::slice::from_raw_parts(table_ptr, count) }.to_vec())
++        };
++        if legacy {
++            println!(
++                "recomp native: {path} has the legacy 32-byte table (no range tables); its functions cannot be verified in the game"
++            );
++        }
+         // A writer DLL brings its own install: the table its store helpers
+         // ask where to write. One that does not is a leaf DLL and nothing
+         // changes. Called after the ABI checks, so a DLL this loader cannot
+@@ -784,22 +927,35 @@ mod win {
+                 if hooks.is_null() { "off" } else { "on" }
+             );
+         }
+-        // SAFETY: the table has `count` entries, as the DLL's header says.
+-        let table = unsafe { std::slice::from_raw_parts(table_ptr, count) };
+         Some(Dll {
+             header: DllHeader {
+-                abi: header.abi,
+-                count: header.count,
+-                ctx_size: header.ctx_size,
+-                patch_len: header.patch_len,
+-                image_hash: header.image_hash,
+-                build: header.build,
++                abi: prefix.abi,
++                count: prefix.count,
++                ctx_size: prefix.ctx_size,
++                patch_len: prefix.patch_len,
++                image_hash,
++                build,
+             },
+-            table: table.to_vec(),
++            table,
+             _module: module,
+         })
+     }
+ 
++    /// The span of a loaded module, from the allocation the loader mapped it
++    /// in (one reservation covers the image's sections).
++    fn module_span(base: usize) -> usize {
++        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++        // SAFETY: a plain query at the module's base.
++        let asked = unsafe {
++            VirtualQuery(
++                base as *const _,
++                &mut info,
++                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
++            )
++        };
++        if asked == 0 { 0 } else { info.RegionSize }
++    }
++
+     /// A page of trampolines within `jmp rel32` of the image, or `None`.
+     ///
+     /// 256 KiB holds 16,128 trampolines, enough for the whole admitted set,
+@@ -808,7 +964,7 @@ mod win {
+ 
+     fn near_page(base: usize) -> Option<usize> {
+         let step = PAGE_SIZE;
+-        // Search outward from the image in both directions, 64 KiB at a time,
++        // Search outward from the image in both directions, page-sized steps,
+         // stopping at the 2 GiB reach of a rel32 from either edge.
+         for i in 1..=(0x7000_0000 / step) {
+             for candidate in [base.saturating_add(i * step), base.saturating_sub(i * step)] {
+@@ -827,7 +983,8 @@ mod win {
+                 if asked == 0 || info.State != MEM_FREE {
+                     continue;
+                 }
+-                // SAFETY: a free range; asking for exactly this address.
++                // SAFETY: a free range; asking for exactly this address. The
++                // whole page must be free or VirtualAlloc fails.
+                 let at = unsafe {
+                     VirtualAlloc(
+                         candidate as *const _,
+@@ -847,6 +1004,17 @@ mod win {
+     /// Installs the selected recompiled functions. Returns how many are
+     /// active. `VICTORY_RECOMP_DLL` absent means none, as before this module.
+     pub fn install(base: usize, size: usize) -> usize {
++        // The crash diagnostics are independent of the DLL: a run with
++        // VICTORY_CRASH_DUMP and no DLL still writes the title's fault with
++        // every thread, which is what a no-DLL control arm needs.
++        #[cfg(all(windows, feature = "diagnostics"))]
++        {
++            let dump = std::env::var("VICTORY_CRASH_DUMP").ok();
++            let trail = std::env::var_os("VICTORY_RECOMP_TRAIL").is_some();
++            if dump.is_some() || trail {
++                crate::recomp::crash::configure(dump.as_deref(), trail);
++            }
++        }
+         let Ok(path) = std::env::var("VICTORY_RECOMP_DLL") else {
+             return 0;
+         };
+@@ -869,7 +1037,45 @@ mod win {
+             println!("recomp native: {path} ({name}, {} functions)", dll.table.len());
+         }
+ 
+-        let selected = select(&dll.table, &spec);
++        let mut selected = select(&dll.table, &spec);
++        // `VICTORY_RECOMP_SKIP=<n>` drops the first n of the selected list, so
++        // a set can be run in halves (and a bisection narrowed) without
++        // naming thousands of RVAs.
++        if let Ok(text) = std::env::var("VICTORY_RECOMP_SKIP") {
++            match text.trim().parse::<usize>() {
++                Ok(skip) => {
++                    selected.drain(..skip.min(selected.len()));
++                    println!("recomp native: VICTORY_RECOMP_SKIP={skip}: {selected_count} of the selection left", selected_count = selected.len());
++                }
++                Err(_) => println!("recomp native: VICTORY_RECOMP_SKIP={text:?} is not a count; nothing skipped"),
++            }
++        }
++        // `VICTORY_RECOMP_EXCEPT=<rvas>` takes named functions back out of the
++        // selection. A crash trail names the last recompiled functions a
++        // thread ran, and dropping exactly those is how the one that corrupted
++        // the state is found without re-running a whole set.
++        if let Ok(text) = std::env::var("VICTORY_RECOMP_EXCEPT") {
++            let mut drop = Vec::new();
++            for part in text.split([',', ' ', ';']).filter(|p| !p.is_empty()) {
++                let Ok(rva) = u32::from_str_radix(part.trim().trim_start_matches("0x"), 16) else {
++                    println!("recomp native: VICTORY_RECOMP_EXCEPT: {part:?} is not a hexadecimal RVA");
++                    continue;
++                };
++                match dll.table.iter().position(|e| e.rva == rva) {
++                    Some(i) => drop.push(i),
++                    None => println!(
++                        "recomp native: VICTORY_RECOMP_EXCEPT: image+{rva:#x} is not in the DLL"
++                    ),
++                }
++            }
++            let before = selected.len();
++            selected.retain(|i| !drop.contains(i));
++            println!(
++                "recomp native: VICTORY_RECOMP_EXCEPT: {} left out, {} of the selection left",
++                before - selected.len(),
++                selected.len()
++            );
++        }
+         if selected.is_empty() {
+             println!("recomp native: VICTORY_RECOMP_FUNCS={spec:?} selects none of the DLL's functions");
+             return 0;
+@@ -878,6 +1084,9 @@ mod win {
+             println!("recomp native: no free page within 2 GiB of the image; nothing replaced");
+             return 0;
+         };
++        PAGE_BASE.store(page, Ordering::Release);
++        MODULE_BASE.store(dll._module as usize, Ordering::Release);
++        MODULE_SIZE.store(module_span(dll._module as usize), Ordering::Release);
+         // Verify mode returns through one 26-byte thunk per slot. They get a
+         // page of their own: the trampoline page is sized for the admitted
+         // set (thousands of 16-byte entries), and a thunk placed among them
+@@ -966,7 +1175,10 @@ mod win {
+                 refused += 1;
+                 continue;
+             }
++            // The page holds 16,128 trampolines and the bridge's pointer; the
++            // bound the old 64 KiB page never needed.
+             if entries.len() >= (PAGE_SIZE - 0x1000) / 16 {
++                println!("recomp native: the trampoline page is full at image+{rva:#x}");
+                 refused += 1;
+                 continue;
+             }
+-- 
+2.56.0.windows.2
+

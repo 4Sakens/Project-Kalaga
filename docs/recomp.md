@@ -1350,3 +1350,141 @@ loader's own build hash refuses (it rewrites their `_tls_index` before
 installing), and `0xf56460` is excluded, so every TLS function in this run
 executes on the title's own code. The TLS work's evidence is the harness's
 `tls` mode above, not this run.
+## The crash hunter (2026-12-03)
+
+Milestone 2b's open defect asked for "a crash dump that names the faulting
+thread's recompiled frame, not another install-count bisection". This pass adds
+that dump and the trail beside it, catches the first real fault with them, and
+names one lifter bug outright from the emitted C.
+
+### A minidump and a trail on the first fault
+
+Diagnostics builds only, both off unless asked for:
+
+- `VICTORY_CRASH_DUMP=<dir>`: on the first fault that matters, a minidump
+  (`MiniDumpNormal | MiniDumpWithIndirectlyReferencedMemory |
+  MiniDumpWithThreadInfo`; `VICTORY_CRASH_DUMP_FULL=1` adds `FullMemory`) and
+  a text report beside it. The report names the exception, its address and the
+  thread, every thread's stack with the layer's own frames named
+  (`DLL image+…`, `trampoline`, `bridge slot n`), and each thread's last 64
+  recompiled entries and exits with their arguments, the return value in
+  `rax`, and the two stack words above the frame. An unhandled fault always
+  writes one; a first-chance fault only when the faulting address is code the
+  layer owns.
+- `VICTORY_RECOMP_TRAIL=1`: keeps the ring and puts it in an existing crash
+  report, without writing dumps of its own.
+
+One handler, not two: the loader's crash reporter
+(`crates/victory-loader/src/crash.rs`, which already owns the vectored handler
+and `SetUnhandledExceptionFilter`) calls `recomp::crash::on_fault(info,
+unhandled)` from `report`, so a title that installs its own filter later is
+still covered by the chain that reporter keeps. The ring is 64 threads × 64
+entries and lock-free; an entry is a thread-local look up and two stores. The
+stack walk is `RtlLookupFunctionEntry`/`RtlVirtualUnwind` with a leaf fallback,
+on a 64-byte-aligned copy of the context (`GetThreadContext` answers
+`ERROR_NOACCESS` on the unaligned `CONTEXT` windows-sys declares).
+
+### The crash the trail names
+
+One `gameslot` run of the 13,501-function legacy DLL
+(`D:/kalaga-out/dll-full/recomp_leafs.dll`, `VICTORY_RECOMP_FUNCS=all`): exit 4
+after the fault, `logs/crash-hunt-run1.log`, game log
+`logs/victory-20261202-221220.log`. It loads with **0 refused** at
+03:12:26.370 and the dump is written at 03:12:31.256 — **4.9 s after install**,
+in the title's own code. The report is
+`logs/crash-dumps/crash-28348-1796267549.txt` (2,103 lines) beside the 1.15 MB
+`.dmp`:
+
+| field | value |
+| --- | --- |
+| exception | `0xc0000005`, **read at `0xe`** |
+| thread | 29276, of **83 seen, 82 with a context** |
+| rip | title `image+0x56edab` = `mov 0xe(%rax),%al`, **`rax=0`** |
+| the call before it | title `image+0x28cd220`, which is not one of the 13,501 and appears in no trail entry, returned 0 |
+| stack | `#00 +0x56edab #01 +0x258e252 #02 +0x1def3d3 #03 +0x1dee5b2 #04 +0x275b3d1 #05 +0x21b901a #06 +0x63e78 #07 +0x4eaa05a #08 +0x221c29c #09 +0x2215eca` |
+| trail | 16,982 calls that thread; the last 64 are `0x55b2600` ×11, `0x5520ac0` ×8, `0x5305ee0` ×7, then `0x1331670`, `0x1fb2260`, `0x1fb22a0`, `0x28c8c90`, `0x4daa2e0` |
+
+Two things the dump settles. First, the fault is a null object plus a field
+offset, not a wild pointer: the caller got 0 back from a lookup and read its
+field at `0xe` anyway. Second, **no recompiled function is on the faulting
+stack**: the last one entered, `0x4daa2e0` (a frame-time updater), *returned*
+(`rax=0x33d6bf95`, 0.1 as a float) before the fault. The damage is therefore
+in the data a recompiled call left behind, not in an instruction of ours —
+which is why every "where does it fault" answer so far was title code, and why
+the install-count bisection had nothing stable to stand on.
+
+The stack's `#08 +0x221c29c` / `#09 +0x2215eca` sit in the same title function
+the framegen abort and the 30-second watchdog work named (`+0x2215c35`), so the
+place these runs die is not specific to a recompiled set.
+
+### The lifter bug the emitted C shows
+
+`0x4da09d0` is the first mismatch Milestone 2's verifier recorded (above:
+`rax` 0xc -> 0x0, `ymm5` differs, bytes 4–11 of the 16-byte slot at
+`0xf1c9efe964` zeroed where the original wrote `5ccd133f5ccd133f`, inputs
+`rax=0xd08cd9fb0 rcx=0x2 rdx=0xf1c9efe920 r8=0x7ffa70f9e8f0
+r9=0xf1c9efe960 flags=0x44`). Reading its emitted C against the disassembly
+names the bug at its first vector unpack:
+
+    04da0a7f vunpcklps xmm8,xmm5,xmm7
+    before:  c->v[8] = unpacklo_ps(c->v[8], c->v[7])   // the destination
+    after:   c->v[8] = unpacklo_ps(c->v[5], c->v[7])
+
+VEX.NDS names its first source as operand 1; only the legacy two-operand
+`unpcklps xmm1,xmm2` keeps it in the destination. The handler read `c->v[d]`
+unconditionally, so every VEX unpack whose source was not also the destination
+unpacked the register it was about to overwrite. `vshufps`/`vshufpd`'s 128-bit
+path had the same mistake in its *second* half, taken from the destination
+instead of src2. Both are fixed in the private recompiler's `src/emit.rs`
+("the destination used where a source was meant"), and the regenerated C for
+`0x4da09d0` reads `c->v[5]`/`c->v[7]`.
+
+That is the data behind the recorded bytes: the wrong sources feed the
+transposed matrix, the dot products and `xmm7`, which is what the guarded
+16-byte store writes, and `ymm5`; lanes 1–2 of the stored value are the ones
+the report says were zeroed. The AF-only mismatch (`0x52fecb0`, flags 0x55 ->
+0x45) is not this bug: x86 leaves AF undefined after multiply, divide and
+shift, so an AF difference there is more likely the comparison than the
+lifter; it is recorded, not explained.
+
+### The largest set that can be verified
+
+The 13,501 DLL predates the range tables, so verify mode cannot run on it at
+all — the loader now says so in the log:
+`recomp native: … has the legacy 32-byte table (no range tables); its
+functions cannot be verified in the game`. Regenerated with the fixed emitter
+and `--closed 2 --proven target/logs/proven-leaves.txt`:
+
+| | functions |
+| --- | ---: |
+| closed, level 1 | 1,036 |
+| closed, level 2 | 330 |
+| proven leaf callees | 572 |
+| **installed** | **1,938** |
+| did not lift | 0 |
+
+477,349 bytes of C, a read/write range table on every entry, and
+`recomp_dll_entry_size` exported so the loader checks the entry layout instead
+of assuming it (`target/logs/crash-closed2.log`,
+`generated/crash-closed/manifest.json`). The loader reads both table
+generations now: the legacy 32-byte entry and the ranged one, by the size the
+DLL declares.
+
+### Two tools for the next run
+
+`VICTORY_RECOMP_SKIP=<n>` runs the selection in halves (the first n left out),
+and `VICTORY_RECOMP_EXCEPT=<rvas>` takes named functions back out of a
+selection. The trail names the last dozen functions a thread ran, so dropping
+exactly those is the bisection when the crash has no faulting instruction of
+ours to point at.
+
+### Where this stands
+
+The verify run of the 1,938-function set is queued behind the slot's other
+work (config `logs/rdna-config.verify.toml`, `VICTORY_RECOMP_VERIFY=4`, report
+`logs/recomp-verify-c1.txt`, queue log `logs/crash-hunt-verify1.log`), so this
+pass has **no mismatch table and no crash-free window for the new set yet**.
+What it does have: a dump and a trail from a real fault, one lifter bug named
+and fixed generally, the second (AF cleared) still open and probably a
+comparison artifact, and a set nearly three times Milestone 2's that can be
+verified at all.
