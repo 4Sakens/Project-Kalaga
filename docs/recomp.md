@@ -715,6 +715,47 @@ the recomp arm completes a 1,200 + 400-frame window without a crash does
 this milestone's A/B get run and reported. Until then, milestone 2 is not
 done, whatever the offline evidence says.
 
+
+### The verifier on the M2 set (2026-12-03)
+
+The in-game differential verifier (rdna 0165) needs a read/write range table
+the M2 DLL does not have, so this chat re-emitted the closure pool (1,938
+functions, 477,349 body bytes) with the clean recompiler's `ranges.rs` ported
+into the M2 tree (`--closed 2 --proven target/logs/proven-leaves.txt`), and
+ran the leaves set (410) with `VICTORY_RECOMP_VERIFY=8`. Report:
+`logs/recomp-verify-leaves.txt`.
+
+| leaves | value |
+| --- | ---: |
+| functions active | 410 |
+| calls into them | 8,087,397 |
+| pairs compared | 1,323 |
+| **mismatches / disabled** | **3 / 3** |
+| contended (not compared) | 1,582 |
+| skipped range entries | 7,970 |
+
+Three functions disagreed on their first call, with the inputs recorded:
+
+- `0x4da09d0` (vector, 715 B; 22 range entries, 3 dynamic): `rax`
+  0xc -> 0x0, `ymm5` `3f3b67d9…` -> 0, and the 16 bytes at
+  `0xf1c9efe964` stayed zero where the original wrote `5ccd133f…`; inputs
+  `rax=0xd08cd9fb0 rcx=0x2 rdx=0xf1c9efe920 r8=0x7ffa70f9e8f0
+  r9=0xf1c9efe960 flags=0x44`.
+- `0x19ad510` (179 B; 8 entries, 3 dynamic): `rax` 0x111 -> 0x555 and AF
+  cleared (flags 0x14 -> 0x4); inputs `rcx=0x5e37caeb r8=0x3c r9=0x40`.
+- `0x52fecb0` (120 B; 7 entries, 3 dynamic): AF cleared (flags 0x55 ->
+  0x45); inputs `rax=0x3e329e3e rcx=0xf783dde3`.
+
+The run reached frame 1,526 (63 s, past the A/B's ~44 s fault) with the
+three left native after their first call, and ended there with no crash
+trace in the log; the bench window (1,600) did not complete. That is
+suggestive, not proof: the A/B crashed at ~44 s, and with the three native
+this run went 19 s past it, so the three — above all `0x4da09d0`, whose
+missed 16-byte store into a caller's structure is the kind of corruption
+the worker-pool fault showed — are the prime suspects. Next: fix them in
+the lifter (AF in the flag model, and whatever `0x4da09d0` does before its
+first store), replay their recorded inputs in the differential harness, and
+rerun the A/B with four launches a arm.
 ## Milestone 3: the writers behind "preparing" (2026-12-02)
 
 `preparing` is the frame line's word for what the submitting thread does
