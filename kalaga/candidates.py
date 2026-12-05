@@ -34,6 +34,14 @@ REPOS = (
     "fxceless/victory-fork",
     "Marvisak/VIctory",
     "DexNom/VIctory",
+    # AMD forks read on 2026-12-05 (patches/UPSTREAM-PRS.md); most of the
+    # names above could no longer be fetched that day.
+    "ReTerryDavis/ReVIctory",
+    "VGLALALA/ReVictory-RDNA3",
+    "xSavunBeyHD/Nextena",
+    "MTrv0/VIctory-AMD-UM",
+    "GrandBigC/BigC",
+    "elaboratecl/VIctory-AMD-4K",
 )
 # More commits than this: a rework, not a pick (and slow to fetch).
 MAX_COMMITS = 30

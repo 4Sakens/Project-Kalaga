@@ -1,0 +1,124 @@
+From 230d353af9c300727ae0948173d29c041495eec4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 17:46:44 -0500
+Subject: [PATCH 179/180] views: a placed buffer view whose resource has no
+ width is taken over the view's own range (VICTORY_PLACED_BY_VIEW, from
+ BigC/ReVIctory)
+
+The title's culling programs for props and trees (CS_Prop_BatchCull,
+CS_Tree_BatchCull, CS_Tree_BatchCull_ImposterOnly) store the records of
+what they let through into a placed buffer view whose resource description
+says width 0, and count them into two views that do have a width. Without
+a width the view's host copy was not looked up by its buffer: the records
+were lost while the counts were kept, and what came after drew by right
+counts over records nobody had written, so props, plants and trees were
+there or not by where the camera pointed (the tree flicker reported on
+RX 6000). VICTORY_PLACED_BY_VIEW=1 gives such a view the width up to the
+end of the elements it shows. Off by default and in no preset; each power
+of two of such views is said in the log with the switch's state.
+
+From GrandBigC/BigC patch 28, itself ReVIctory cac3d3c (zeex64) after
+Zelbrad/VIda 471c423 and MTrv0/VIctory-AMD-UM (GPL-3.0).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01G6tkVHCftUUQbGm5NirGaG
+---
+ crates/victory-gpu/src/descriptor/host.rs | 78 +++++++++++++++++++++--
+ 1 file changed, 74 insertions(+), 4 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 06ac68ae..7ea7e99f 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -4117,14 +4117,84 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
+             let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+             Some((data as u64, len))
+         }
+-        View::Placed(_, resource, desc) if resource[0] == 1 => Some((
+-            u64::from(desc[10]) | u64::from(desc[11]) << 32,
+-            u64::from(resource[4]) | u64::from(resource[5]) << 32,
+-        )),
++        View::Placed(_, resource, desc) if resource[0] == 1 => {
++            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
++            Some((
++                u64::from(desc[10]) | u64::from(desc[11]) << 32,
++                if width == 0 { placed_width(view) } else { width },
++            ))
++        }
+         _ => None,
+     }
+ }
+ 
++/// Whether a placed buffer view whose resource description has
++/// no width is made over the view's own range instead of null
++/// (`VICTORY_PLACED_BY_VIEW=1`; off by default). From GrandBigC/BigC patch 28.
++/// Read at each such view: the width is a property of the view made then,
++/// and a slot made while the switch was off is remade when its record
++/// changes, as any other.
++fn placed_by_view() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("VICTORY_PLACED_BY_VIEW").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// The bytes of a buffer the title placed whose resource description has no
++/// width (0), by its view: up to the end of the elements the view shows; 0
++/// where the view shows none either, or with the switch off
++/// ([`placed_by_view`]). Ported from ReVIctory cac3d3c (zeex64), which has
++/// it from Zelbrad/VIda 471c423 and MTrv0's VIctory-AMD-UM.
++///
++/// The title's culling programs for props and trees (`CS_Prop_BatchCull`,
++/// `CS_Tree_BatchCull`, `CS_Tree_BatchCull_ImposterOnly`) store the records
++/// of what they let through into such a view (their UAV at root 1, dword
++/// 16; four dwords a record), and count them into two others that do have a
++/// width. Made null, the records were lost and the counts were not: what
++/// came after drew by right counts over records nobody had written, and
++/// props, plants and trees were there or not by where the camera pointed
++/// (the tree flicker reported on RX 6000). Said in the log at
++/// each power of two of such views, with the switch's state.
++fn placed_width(view: &View) -> u64 {
++    use std::sync::atomic::Ordering::Relaxed;
++    static SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++    let View::Placed(unordered, resource, desc) = view else {
++        return 0;
++    };
++    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
++    let width = buffer_range(view)
++        .filter(|&(start, bytes)| bytes != 0 && start >= base)
++        .map_or(0, |(start, bytes)| start - base + bytes);
++    let with = width != 0;
++    let on = placed_by_view();
++    let seen = SEEN[usize::from(with)].fetch_add(1, Relaxed) + 1;
++    if seen.is_power_of_two() {
++        tracing::info!(
++            unordered,
++            address = format_args!("{base:#x}"),
++            width,
++            on,
++            without_elements = SEEN[0].load(Relaxed),
++            with_elements = SEEN[1].load(Relaxed),
++            "placed buffer views whose description has no width (VICTORY_PLACED_BY_VIEW=1: made by the view's range; off: null): resource {resource:?}, view {:?}",
++            &desc[..10]
++        );
++    }
++    if on && with {
++        static FIRST: std::sync::Once = std::sync::Once::new();
++        FIRST.call_once(|| {
++            tracing::info!(
++                unordered,
++                address = format_args!("{base:#x}"),
++                width,
++                "the first placed buffer view without a width made over the view's own range instead of null (VICTORY_PLACED_BY_VIEW=1)"
++            );
++        });
++        width
++    } else {
++        0
++    }
++}
++
+ /// Whether a buffer view is brought up to date in the host copy its slot
+ /// shows ([`buffer_copy`]). On by default; `VICTORY_VIEW_EXTENT=0` looks the
+ /// copy up by the view's range alone, as before.
+-- 
+2.43.0
+

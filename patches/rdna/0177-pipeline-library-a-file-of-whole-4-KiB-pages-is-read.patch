@@ -1,0 +1,97 @@
+From 3d124ba31eb10b80f48ab0ac0e286431ccbb931a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 17:44:08 -0500
+Subject: [PATCH 177/180] pipeline library: a file of whole 4 KiB pages is read
+ with a page of room, not mapped (VICTORY_LIBRARY_PAGE_SAFE, from BigC)
+
+The AMD driver reads a little past the end of the pipeline library blob it
+is given. When the mapped file's length is an exact multiple of 4 KiB the
+mapping ends on a page boundary and that read is an access violation while
+the library is made: a crash at start, on whatever save happens to land on
+such a length (one in 4,096). Such a file is now read into memory with
+4 KiB of room after it. On by default (it only acts on that rare length);
+VICTORY_LIBRARY_PAGE_SAFE=0 maps it as before.
+
+From GrandBigC/BigC patch 32b, after tshadofr/Leila 0017; with a test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01G6tkVHCftUUQbGm5NirGaG
+---
+ crates/victory-gpu/src/pipeline/library.rs | 41 +++++++++++++++++++++-
+ 1 file changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index f22b5c08..15c21098 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -86,6 +86,23 @@ fn mapped() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_MAP").is_none_or(|v| v != "0"))
+ }
+ 
++/// Whether a library file whose length is a whole number of 4 KiB pages is
++/// read into memory, with a page of room after it, instead of mapped (on;
++/// `VICTORY_LIBRARY_PAGE_SAFE=0`: mapped as before). The AMD driver reads a
++/// little past the end of the blob it is given; a mapping that ends exactly
++/// on a page boundary makes that an access violation when the library is
++/// made, a crash at start. Any save can land on such a length (one in 4,096).
++/// From GrandBigC/BigC patch 32b, after tshadofr/Leila 0017.
++fn page_safe() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_PAGE_SAFE").is_none_or(|v| v != "0"))
++}
++
++/// Whether a file of `len` bytes is read rather than mapped ([`page_safe`]).
++fn whole_pages(len: u64) -> bool {
++    len > 0 && len.is_multiple_of(4096)
++}
++
+ /// Whether the mapped library file's handle is kept open while it is
+ /// mapped (see the module's notes: without it a save in the same run turns
+ /// the mapping's pages into zeros as they leave memory). On by default;
+@@ -214,13 +231,26 @@ impl Blob {
+         if next.exists() && std::fs::rename(&next, &path).is_err() {
+             tracing::warn!("the host pipeline library saved last could not take the old one's place");
+         }
++        let read_whole = page_safe() && std::fs::metadata(&path).is_ok_and(|m| whole_pages(m.len()));
+         if mapped()
++            && !read_whole
+             && let Some(file) = Mapped::open(&path)
+         {
+             return Blob::Mapped(file);
+         }
+         match std::fs::read(&path) {
+-            Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
++            Ok(mut bytes) if !bytes.is_empty() => {
++                if read_whole {
++                    // The driver's read past the end lands in this room.
++                    bytes.reserve_exact(4096);
++                    tracing::info!(
++                        bytes = bytes.len(),
++                        "the host pipeline library file is a whole number of 4 KiB pages: read into memory with a page \
++                         of room after it, not mapped (VICTORY_LIBRARY_PAGE_SAFE=0: mapped)"
++                    );
++                }
++                Blob::Held(bytes)
++            }
+             _ => Blob::None,
+         }
+     }
+@@ -821,6 +851,15 @@ pub(crate) fn note_used(key: &str) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn only_a_length_of_whole_pages_is_read_rather_than_mapped() {
++        assert!(whole_pages(4096));
++        assert!(whole_pages(1 << 20));
++        assert!(!whole_pages(0));
++        assert!(!whole_pages(1_421_160));
++        assert!(!whole_pages(4095));
++    }
++
+     #[test]
+     fn distinct_concurrent_names_do_not_wait_on_the_same_stripe() {
+         use std::sync::mpsc;
+-- 
+2.43.0
+
