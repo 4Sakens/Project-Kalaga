@@ -37,9 +37,9 @@ class GellhornEnvTests(unittest.TestCase):
         # A blank line ends a comment: the header is no line's reason.
         self.assertNotIn("header", " ".join(why for _, _, why in lines))
 
-    def test_threads_scale_to_this_pc_and_translators_follow_extreme(self) -> None:
+    def test_threads_scale_to_this_pc_as_its_launcher_does(self) -> None:
         env = presets.gellhorn_env(TEXT, threads=12)
-        self.assertEqual(env["VICTORY_THIN_THREADS"], "12")  # extreme's 12 on 12 threads
+        self.assertEqual(env["VICTORY_THIN_THREADS"], "8")  # 20 * 12 // 28
         self.assertEqual(env["VICTORY_WIDE_THREADS"], "4")  # 10 * 12 // 28
         self.assertEqual(env["VICTORY_DSTORAGE_WORKERS"], "5")
         tiny = presets.gellhorn_env(TEXT, threads=2)
@@ -66,6 +66,10 @@ class GellhornEnvTests(unittest.TestCase):
         self.assertEqual(main.env["VICTORY_FSR_FRAMEGEN"], "1")
         self.assertEqual(presets.get("rx7600-revictory-nofg").env["VICTORY_FSR_FRAMEGEN"], "0")
         self.assertEqual(presets.get("rx7600-revictory-x").console, "series-x")
+        extreme = presets.get("rx7600-revictory-extreme").env
+        self.assertEqual((extreme["VICTORY_THIN_THREADS"], extreme["VICTORY_THIN_SPLIT"]), ("6", "1"))
+        self.assertEqual(extreme["VICTORY_CARD_WINDOWS_MB"], "2048")
+        self.assertEqual(extreme["VICTORY_VIEW_HEAP"], main.env["VICTORY_VIEW_HEAP"])  # the rest is Port Gellhorn's
 
 
 class SeriesTests(unittest.TestCase):
@@ -73,7 +77,7 @@ class SeriesTests(unittest.TestCase):
         series = upstream.load("revictory")
         self.assertEqual(series.commit, "44406e7aafc7b2185bd691c17f81d053223223b9")
         self.assertIn("ReTerryDavis/ReVIctory", series.repo)
-        self.assertEqual(len(series.patches), 1)
+        self.assertGreaterEqual(len(series.patches), 1)
         head = series.patches[0].read_text(encoding="utf-8", errors="replace")[:400]
         self.assertTrue(head.startswith("From "), "git am needs a mailbox patch")
         self.assertIn("From: luannzin", head)

@@ -1,0 +1,119 @@
+From 91f5babbe384ea36f478355782b0c083d3922be9 Mon Sep 17 00:00:00 2001
+From: zeex64 <57286172+ReTerryDavis@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 02:51:00 -0600
+Subject: [PATCH 4/4] gpu: default VICTORY_GUARD_HOT=200ms, parallelize
+ big-heap refreshes, guard handed_textures, lift AMD pipeline worker cap
+
+(cherry picked from commit ef81a86f62bcf59e094970272c1a136c82893397)
+---
+ crates/victory-gpu/src/draw.rs          | 14 ++++++++++
+ crates/victory-gpu/src/host/refresh.rs  | 35 ++++++++++++++++++++-----
+ crates/victory-gpu/src/pipeline/make.rs |  4 +--
+ crates/victory-gpu/src/watch.rs         |  2 +-
+ 4 files changed, 46 insertions(+), 9 deletions(-)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 595fa52..fcd80b9 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -1530,6 +1530,20 @@ fn handed_textures(list: &HostList, heap: &crate::descriptor::Heap, host: &crate
+     if ms == 0 || host.handed.lock().unwrap_or_else(|e| e.into_inner()).len() == 0 {
+         return;
+     }
++    // Keep at most one thin translating thread in texture handback at a time:
++    // without this guard, multiple thin workers enter concurrently before
++    // SPENT_US updates and burn 20+ ms of thin-list budget during cruise.
++    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if BUSY.swap(true, Ordering::Acquire) {
++        return;
++    }
++    struct Guard;
++    impl Drop for Guard {
++        fn drop(&mut self) {
++            BUSY.store(false, Ordering::Release);
++        }
++    }
++    let _busy = Guard;
+     static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+     static SPENT_US: AtomicU64 = AtomicU64::new(0);
+     let frame = crate::frame::current();
+diff --git a/crates/victory-gpu/src/host/refresh.rs b/crates/victory-gpu/src/host/refresh.rs
+index 09cad0b..88cb262 100644
+--- a/crates/victory-gpu/src/host/refresh.rs
++++ b/crates/victory-gpu/src/host/refresh.rs
+@@ -1048,15 +1048,38 @@ impl Batch {
+                         crate::soft::guard_views_ranges(&sr);
+                     }
+                 }
+-                refresh_each(refreshes.len(), move |i| {
+-                    let (shadow, from, to) = &refreshes[i];
+-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
++                // Leading multi-megabyte refreshes (the big heaps, sorted
++                // longest_first) would otherwise run on a single thread inside
++                // `refresh_each` (`IN_WIDE=true` blocks `Shadow::take_all`
++                // fan-out), straggling for 3-4 ms while the other threads sit
++                // idle. Run up to 2 huge ones first with `IN_WIDE=false` so
++                // `take_all` spreads their 128 KiB runs across all threads.
++                const BIG_FANOUT: usize = 4 << 20;
++                let total = refreshes.len();
++                let big = refreshes
++                    .iter()
++                    .take(2)
++                    .take_while(|(_, from, to)| to.saturating_sub(*from) >= BIG_FANOUT)
++                    .count();
++                for (shadow, from, to) in refreshes.drain(..big) {
++                    if (total > FEW || beside) && shadow.nothing_new(from, to - from) {
+                         #[cfg(feature = "diagnostics")]
+                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+-                        return;
++                        continue;
+                     }
+-                    Self::update(shadow, *from, *to);
+-                });
++                    Self::update(&shadow, from, to);
++                }
++                if !refreshes.is_empty() {
++                    refresh_each(refreshes.len(), move |i| {
++                        let (shadow, from, to) = &refreshes[i];
++                        if (total > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
++                            #[cfg(feature = "diagnostics")]
++                            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
++                            return;
++                        }
++                        Self::update(shadow, *from, *to);
++                    });
++                }
+             } else {
+                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
+                     .refreshes
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index 632bf48..4019174 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -693,8 +693,8 @@ const SCREEN_WORKERS: usize = 2;
+ /// multi-second compiles, so lifting the quarter-worker cap once `early` is
+ /// empty lets all workers finish startup 4x faster instead of idling 75% of
+ /// the pool. Unchanged when `VICTORY_NVIDIA` is off or on a cold cache.
+-fn effective_slow_limit(base_limit: usize, nvidia_mode: bool, has_loaded_blob: bool) -> usize {
+-    if nvidia_mode && has_loaded_blob { usize::MAX } else { base_limit }
++fn effective_slow_limit(base_limit: usize, _nvidia_mode: bool, has_loaded_blob: bool) -> usize {
++    if has_loaded_blob { usize::MAX } else { base_limit }
+ }
+ 
+ fn next(screens_only: bool) -> Arc<Pending> {
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 0b561e5..657f6a8 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -3696,7 +3696,7 @@ fn hot_rest() -> std::time::Duration {
+     }
+     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+     let ms = *MS.get_or_init(|| {
+-        std::env::var("VICTORY_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(1000)
++        std::env::var("VICTORY_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(200).min(1000)
+     });
+     if ms == 0 || !port_guard() {
+         return std::time::Duration::ZERO;
+-- 
+2.43.0
+

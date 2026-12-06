@@ -429,11 +429,22 @@ _BEST_LIGHT = {
 # Its settings are Port Gellhorn's own preset file, vendored unchanged as
 # patches/revictory/rx7600.txt, read here as its launcher reads it: every
 # NAME=value line, with the "Threads" lines scaled to this PC's share of the
-# 28 threads they were measured on (at least 2). The translating threads are
-# the exception: extremista13/extreme measured 12 on a 12-thread i5-12400F with
-# the same card (~28 fps in the heavy city), so they get min(20, threads), not
-# the scaled 8. Owner's measurement on an RX 7600 8 GB, Series S, 1280x720
+# 28 threads they were measured on (at least 2): 8 translating threads on a
+# 12-thread 5600X. Owner's measurement on an RX 7600 8 GB, Series S, 1280x720
 # drawn and 1920x1080 shown: 26.6-27.2 fps in the first room. Not run here.
+#
+# extremista13/extreme ran the same base on an RX 7600 with a 12-thread
+# i5-12400F and 32 GB (~28 fps standing in the heavy city, 8 h with no driver
+# reset) with fewer translating threads that split big lists, a card budget
+# kept at 80 % (88 % for textures: its long sessions lost fps without), and 2 GB
+# of title memory on the card: _EXTREME, the rx7600-revictory-extreme preset.
+_EXTREME = {
+    "VICTORY_THIN_THREADS": "6",
+    "VICTORY_THIN_SPLIT": "1",
+    "VICTORY_VRAM_TARGET_PERCENT": "80",
+    "VICTORY_TEXTURE_ROOM_PERCENT": "88",
+    "VICTORY_CARD_WINDOWS_MB": "2048",
+}
 _GELLHORN_FILE = REPO_ROOT / "patches" / "revictory" / "rx7600.txt"
 _GELLHORN_THREADS = 28
 
@@ -462,10 +473,8 @@ def gellhorn_env(text: str, threads: int, console: str = "series-s") -> dict[str
     env: dict[str, str] = {}
     for name, value, why in gellhorn_lines(text):
         if why.startswith("Threads") and threads < _GELLHORN_THREADS and value.isdigit():
-            if name == "VICTORY_THIN_THREADS":
-                value = str(min(int(value), max(threads, 2)))
-            else:
-                value = str(max(int(value) * threads // _GELLHORN_THREADS, 2))
+            # Its launcher's rule: the same share of the processor, at least 2.
+            value = str(max(int(value) * threads // _GELLHORN_THREADS, 2))
         env[name] = value
     if console == "series-x":
         # Its larger picture needs the card's room (their measurement: 1.1 fps
@@ -667,6 +676,13 @@ PRESETS: dict[str, Preset] = {
             checkout="revictory",
             console="series-s",
             env=_gellhorn("series-s", VICTORY_FSR_FRAMEGEN="0"),
+        ),
+        Preset(
+            name="rx7600-revictory-extreme",
+            summary="rx7600-revictory with extreme's settings from the same card and a 12-thread i5: 6 translating threads splitting big lists, card budget at 80 %, 2 GB windows (A/B arm)",
+            checkout="revictory",
+            console="series-s",
+            env=_gellhorn("series-s", **_EXTREME),
         ),
         Preset(
             name="rx7600-revictory-x",

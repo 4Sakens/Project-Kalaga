@@ -376,7 +376,7 @@ DEFAULT_SESSION = {
     "belobug": ["rx7600-belobug", "rx7600-belobug-6core", "rx7600-belobug-fast"],
     "fork": ["rx7600-fork"],
     # ReVIctory 0.5.0 + Port Gellhorn (patches/revictory): drawn, then shown.
-    "revictory": ["rx7600-revictory-nofg", "rx7600-revictory"],
+    "revictory": ["rx7600-revictory-nofg", "rx7600-revictory-extreme", "rx7600-revictory"],
 }
 
 
