@@ -407,3 +407,157 @@ VICTORY_PARALLEL_PRELUDES      (not present in this tree)
    parallel preludes there, not on the boat.
 5. Keep `D:\portwatch` out of the repository; re-clone by commit if a
    follow-up needs the sources.
+
+## Second pass, 2026-12-06: what is still online, and two RX 7600 references
+
+Read from a cloud session on 2026-12-06 (no game, no PC: nothing below was run
+here). Every figure is the owner's, from their README or logs, at the commit
+named. `python scripts/portwatch.py --amd --live` makes the same survey from the
+tracker at any time, and the **PortWatch watch** job of
+`.github/workflows/runtimes.yml` runs it daily.
+
+### The upstreams are gone
+
+PortWatch records Take-Two DMCA notices on 2026-12-01 (Marvisak/VIctory with 38
+repositories, victory-gta6 with 13, VIctory-NVIDIA, AnyXboxX and others) and
+2026-12-03 (kelvaroq, xcl, Xbox2Windows, TuxBox, OpenScarlett), and a ToS removal
+of Belobug and avatarmanz on 2026-11-27. `git ls-remote` now asks for a login
+for **XaviFortes/VIctory-RDNA (this series' pin `c0d38c34`)**, Marvisak,
+fxceless/victory-fork, DexNom, trustno1-coder/VIctory-NVIDIA, xcl-dev/xcl,
+stellarr-studio/kelvaroq and Zettrox/ztrx. Consequences:
+
+- The pin exists only in `D:\VIctory-RDNA` and its worktrees. **Keep a backup
+  of that clone on another disk**: `python scripts/pinbundle.py rdna
+  D:\VIctory-RDNA E:\backup` writes and verifies a `git bundle` of
+  `c0d38c34` (likewise `belobug`). A new machine cannot fetch it, and this
+  repository still does not re-host it (`*.bundle` is git-ignored).
+- CI's rdna legs skip; the series is checked only by agents on the PC.
+- The pin was not sought in reposts of the taken-down repositories.
+
+### Still online, measured on this card
+
+| Repository (commit) | Base | Their PC | What they report |
+|---|---|---|---|
+| `luannzin/port-gellhorn` (`77c5ada`) | ReVIctory 0.5.0 + one patch (`patches/rx7600.patch`, 84 files) | **RX 7600 8 GB, driver 32.0.32029.2010** (ours), Xeon E5-2680 v4, 16 GB, Win 10, PCIe 3.0 x8 | Series S profile (1280x720 → 1080p): **26.6-27.2 fps** in the first room, 24-28 standing in the city, 8-16 in the prologue cutscene; FSR frame generation 30-40 shown with the HUD kept out; 1440p→4K (Series X) 10-11 fps. "Gone Fishing" played to the end. Moving to larp's AMD channel next (larp: 19.3 fps at the same city spot, interiors lit by working RT) |
+| `extremista13/extreme` (`1595002`) | ReVIctory 0.5.0 + ReVIctory PRs #41/#51/#69/#77/#113 + VGLALALA/ReVictory-RDNA3 fixes | RX 7600 8 GB, i5-12400F, 32 GB, Win 10 | Series S: **~28 fps** heavy city standing (~56 with FG), 26.0 avg / 11.4 1 %-low with FSR Quality, ~5.5 GB VRAM; 8 h 17 min over four sessions with no game error or driver reset. ReVIctory v0.6.0 and `main` of 12-06 measured *slower* (23.9-25.5) |
+| `gamingwithhomie/larp` (`ed3d31d`, AMD channel `amd-v1.1.8`) | VIctory (Marvisak) community fork, 996 PRs | — | Working RT, all pipelines made at the menu; `series-s.cmd` for 8-12 GB cards |
+| `caiocpl/victory-low-end` (`6fa8ab7`) | VI-BR-PORT | RX 7600 8 GB, 4C/8T | Reviewed at `738b5f9` above; since then an aperture back-off and a descriptor-kind fix |
+
+The comparison that matters: our play2 build measured **12.4 fps** at
+`rx7600-rdna-retail` (Series X, 4K output at dynamic 1080-1440). Both RX 7600
+references run the **Series S** profile, so the gap is part profile and part
+runtime. The cheapest way to separate them is one run of our series with
+`--console series-s` at 1080p output, in the same window as the bench.
+
+### Port list for agents on the PC (rdna 0181+)
+
+Not ported here: this session has no copy of `c0d38c34`, and a patch that
+cannot be applied or tested is not one. Each row names the source exactly.
+Order is expected value on this card; each needs its own switch, default off,
+and a bench A/B.
+
+| # | What | Source | Notes / their measurement |
+|---|---|---|---|
+| 1 | Small view heap that fits the CPU-writable part of the card (`VICTORY_VIEW_HEAP=small`) | port-gellhorn `rx7600.patch`, `descriptor/host.rs` | 43.8 → 39.2-41.1 ms a frame without ReBAR. We have no `GPU_UPLOAD` heap on this card either (`docs/performance.md`), so this is the same situation |
+| 2 | Shader writes to big copies stay on the card (`VICTORY_CARD_KEEP_MB=4`) | port-gellhorn, `host.rs` | 17-22 MB a frame not read back; 52-58 ms vs 57-65 in ten of ten pairs. Our wall is 71-74 MB/frame of readback: the most direct match |
+| 3 | Write-watched memory for big default-allocator blocks (`VICTORY_ALLOC_WATCHED_KB=1024`) | port-gellhorn, `xmem.rs` | One 21 MB buffer compared whole 2.1×/frame (11.7 ms); submit 66-71 → 56-59 ms |
+| 4 | Quiet watched memory sleeps (`VICTORY_ASK_SLEEP=1`) | port-gellhorn, `watch/quiet.rs` (468 lines) | 110 asks/frame over 840 MB; submit 36.5 → 34.6 ms |
+| 5 | Uniform-branch hint for the shader compiler (`VICTORY_UNIFORM_BRANCH=1`) | port-gellhorn, `victory-shader` emit | One pass 140,925 → 67,851 instructions, 1.5 → 0.8 ms, same picture. Check against our `docs/shader-coverage.md` first |
+| 6 | Packed small textures (`VICTORY_POOL_SMALL=1`), tight alignment (`VICTORY_POOL_TIGHT`) | port-gellhorn, `pool.rs` | 6,606 → 5,370 MB of card in the cell. Compare with our 0135 (`VICTORY_TEXTURE_FIT`) before porting |
+| 7 | Opus decode off the mixer thread (`VICTORY_APU_ASYNC`, on there) | port-gellhorn `audio.rs`; caiocpl "Opus off the mixer thread" | Sound 68-97 % → 97-100 % of real time |
+| 8 | "Gone Fishing" hang guard (`VICTORY_VIEW_FINISH_GUARD`) | port-gellhorn `victory-loader/src/view_finish.rs` (415 lines), after larp PR #103 | Pairs with our 0180 (range allocator), which is the other half of the same hang family |
+| 9 | Heap indices read as one value per wave on AMD | ReVIctory PR #205 (`087d7d9`) | RDNA 2 device loss; check whether RDNA 3 needs it |
+| 10 | Never make a sampler in a view slot, or a view in a sampler slot | caiocpl `f7872e9` (38+/15−, `descriptor/host.rs`, `host.rs`) | Small; a device-loss class fix |
+| 11 | Aperture back-off: flights land while a memory segment is near full (`VICTORY_SEGMENT_TIGHT`) | caiocpl `58f3e23`, `b084391`, `6fa8ab7` | For the 8 GB card's over-budget runs (`docs/performance.md`: 7,767 of 6,432 MB) |
+| 12 | Barrier dedupe/collapse | larp PRs #1430 (`7774086`), #1485 (`17cbb1e`), #1508 (`4baa512`) | Our measured cost is barrier *entries* (`docs/performance.md`), which is what these remove |
+| 13 | Tiered WDDM residency priorities | larp PR #1450 (`e834d67`) | Our 0141 measured +2 % inside the spread; read it for what differs |
+| 14 | Pipeline hitches: never budget-drop one-time LUT/decoration pipelines; warm last runs' pipelines first | ReVIctory PRs #195 (`2396423`), #214 (`f7cb056`); larp #1277, #1344 | With our 0175 (urgent pipeline workers) |
+| 15 | FSR 4 ML camera from the title's velocity pass | ReVIctory PR #169 (`02baf5c`) | For the frame-generation chat; port-gellhorn's FG runs on ReVIctory 0.4.0+ with the Series S profile |
+
+Already here, so not to port again: the range allocator fix (0180), the
+placed-view width (0179), the ordered clamp, `VICTORY_INPLACE`/card windows
+(ours differ: `VICTORY_INPLACE_MB`), and a BC7 dictionary fix (0049). Check
+0049 against port-gellhorn's BC7 note (*"skipped two bytes of a dictionary and
+read 31 index words where there are 32"*, 2,101,646 of 2,866,176 blocks wrong)
+before assuming they are the same fix.
+
+### What not to spend runs on (their measurements, this card)
+
+From port-gellhorn's "What didn't work" and extreme's "Testado sem ganho":
+`lodScale`/`grassLod`/motion blur in `settings.xml` (the console build ignores
+them); `VICTORY_OUTPUT=1280x720` (divide by zero at world load); a texture pool
+of 1,536 MB (endless reload) or 2,048 MB (frozen cutscene cast: use 3,072);
+frame generation on a compute queue (driver closes the game); 960x540; light
+passes every second frame (flicker); kernel mitigations off; profile-guided and
+`target-cpu=native`/fat-LTO builds; `VICTORY_SUBMIT_FRAMES=2`/`SUBMIT_DEPTH=128`;
+256 snapshot buffers instead of 64; keeping the card awake between jobs.
+
+### Decision owed by the owner
+
+The runtime under Kalaga sits on a base that cannot be fetched, at 4-12 fps,
+while two RX 7600 owners report 19-28 fps on ReVIctory 0.5.0 and larp. The
+options, in order of effort:
+
+1. Keep `kalaga-prs` and port rows 1-8 above (weeks, measured one at a time).
+2. Add ReVIctory 0.5.0 + `port-gellhorn/patches/rx7600.patch` as a second
+   runtime (`patches/revictory/UPSTREAM.toml`, a preset with its
+   `presets/rx7600.txt`), and bench it against play3 at matched profiles.
+3. The same with larp's AMD channel, which is the one with working RT
+   (black shadows are this project's open picture bug).
+
+Option 2 is one evening's bench and answers whether option 1 is worth it.
+
+### Option 2, ready to run: the `revictory` runtime (2026-12-06)
+
+`patches/revictory/` is ReVIctory 0.5.0 (`44406e7`, `UPSTREAM.toml`) plus one
+patch: Port Gellhorn's `rx7600.patch` at `77c5ada`, unchanged, as a mailbox patch
+with its author kept. `python -m kalaga patches --runtime revictory --strict`
+applies it to a clean `44406e7` checkout (84 files, +11,302/−526, the counts
+its README gives). It was **not built here** (this session cannot build
+downloaded code); CI's three `revictory` legs now build it on Windows, and the
+`gnu` leg says whether the no-Visual-Studio build works for it. If it does not,
+Port Gellhorn's own route is the MSVC build (`setup.ps1`: VS Build Tools).
+
+The presets read Port Gellhorn's preset file, vendored as
+`patches/revictory/rx7600.txt`, the way its launcher does (thread counts
+scaled to this PC; the translating threads at 12 on the 5600X, as extreme
+measured on a 12-thread i5 with this card):
+
+| Preset | What |
+|---|---|
+| `rx7600-revictory` | Series S, FSR Quality, FSR 3.1 frame generation, 30 fps cap. Their numbers: ~27 drawn, 30-40 shown |
+| `rx7600-revictory-nofg` | The same without frame generation: what the runtime draws, for the bench |
+| `rx7600-revictory-x` | Series X (1440p drawn, 4K shown): the sharper picture at 10-11 fps (theirs) |
+
+Saves: these presets use their own folder,
+`%LOCALAPPDATA%\victory\data-revictory`, because ReVIctory migrates the saves it
+finds to its own layout. `kalaga launch` warns when a config points
+`VICTORY_DATA_DIR` anywhere else (e.g. the play build's `logs\pc-data`).
+
+On the PC, in a **copied** config (never `logs\rdna-config.toml`; `home`
+writes `victory_dir` into the config it is given):
+
+```powershell
+copy logs\rdna-config.toml logs\revictory-config.toml   # then delete its VICTORY_DATA_DIR line
+python -m kalaga home --checkout revictory --runtime-dir D:\ReVIctory --config logs\revictory-config.toml
+python scripts\gameslot.py run --name revictory --minutes 20 -- python -m kalaga launch --preset rx7600-revictory-nofg --config logs\revictory-config.toml
+```
+
+The first launch translates every shader and warms the pipelines (Port
+Gellhorn holds input until its counter reaches 100 %): measure from the second.
+Compare with play3 in the same window of `scripts\bench.py`, at matched
+profiles: `rx7600-revictory-nofg` against `rx7600-rdna` (Series S), and
+`rx7600-revictory-x` against `rx7600-rdna-retail`.
+
+### Bug review of rdna 0174-0180 (2026-12-06, read, not run)
+
+| Patch | Finding | Done |
+|---|---|---|
+| 0178 | `placed_twins` took the placed-texture lock and looked the texture up on **every** texture copy and then threw the result away when `VICTORY_PLACED_COPIED` was off (the default): a hot-path cost for nothing, and its comment named a `twin_would` counter that does not exist | **fixed**: returns at once with the switch off (same line count, hunks re-checked) |
+| 0180 | Checked: `hash` in `run.rs` is the executable's plain hex digest (0012), and this PC's boot log shows `b99f876b74d4a77f…`, so the build check matches. The wrapper's three arguments match the Win64 registers the prologue reads (`rcx`, `edx`, `r8`) | nothing to fix; confirm `range allocator: slot ensure wrapped` in the first log with the switch on |
+| 0175 | A draw can raise a worker just after it finished the pipeline: that worker then makes one more, unrelated pipeline at normal priority before dropping back. Harmless. Its test reads a process-wide counter, so it can fail if another test makes a pipeline wait at the same moment | noted; rerun alone if it fails |
+| 0177 | The room after the library is `Vec` capacity: safe as long as the bytes are not copied into a new `Vec` (a clone keeps only the length) | noted; check `Blob::Held`'s users if the crash returns |
+| 0179 | With the switch off, every width-0 view still works out its range for the log line | noted; cheap, kept for the diagnosis it gives |
+| 0174, 0176 | Nothing found | — |
+| `scripts/portwatch.py` | "Known" matched prefixes (`foo/bar` inside `foo/barbaz`) | **fixed**, with a test |
+| `scripts/pinbundle.py` | Left a `kalaga-pin-*` branch in the PC's clone | **fixed**: the ref is removed after bundling, with a test |

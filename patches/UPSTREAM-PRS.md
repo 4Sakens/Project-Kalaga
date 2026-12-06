@@ -1930,3 +1930,104 @@ card's memory, the picture) and the rest of ReVIctory's RT work ranked by what
 it would do here — the unified BVH arena pool, the cold-arena `GetWriteWatch`
 skip, the GPU fault sink and the v11 DXIL traversal were read and are not
 ported, each for a stated reason.
+
+## 2026-12-05: the new repositories since 2 December, and six ports (rdna 0174-0179)
+
+**The upstreams are gone.** `git ls-remote` asks for credentials (private, deleted or
+taken down) for XaviFortes/VIctory-RDNA (this series' pin), Marvisak/VIctory,
+trustno1-coder/VIctory-NVIDIA, readmet3xt-lab/foxhound, fxceless/victory-fork,
+DexNom/VIctory, eikkapine/victory-amd and avatarmanz/VIctory-7900XTX. ReTerryDavis/ReVIctory
+still answers.
+
+What that means here:
+- **CI no longer builds anything for rdna.** The rdna legs skip themselves (`available=false`)
+  every day since, so a green "rdna (patched)" proves nothing now.
+- **The six patches below were checked another way.** They were type-checked for
+  `x86_64-pc-windows-gnu`, tests included, with `cargo check -Zbuild-std` (Rust 1.97 and the
+  standard library's source from rust-lang/rust 1.97.0) on the whole series plus them. They
+  have not been run.
+- **The PC's own `D:\VIctory-RDNA` still holds the pinned commit.** Builds there are
+  unaffected. A new machine cannot fetch it, and this repository does not re-host it: the pin
+  carries the BCPack tables.
+
+**Surveyed.** GitHub search, repositories updated since 2026-12-01, matching "VIctory", "Xbox
+Series compatibility layer", "game_scarlett" and the like: 139 found, nearly all new.
+
+Not read further:
+- Launchers and trackers (Launcher-do-rafa, ViceLauncher, i95, VILauncher, portwatch copies).
+- Re-uploads and backups of VIctory-NVIDIA (about 30).
+- NVIDIA/Intel/RDNA4-only tunes (Turing, 1080 Ti, Arc, 9070 XT, RTX 50xx…).
+- Linux/Proton ports.
+- **Repositories that hand out the game's executable** (CODE-THEJ/game-scarlett-master,
+  MxyEI and shrddr's game_scarlett_master) — not opened.
+
+Read, the AMD runtime forks:
+
+| Repository | Base | What it has that matters here | Taken |
+|---|---|---|---|
+| VGLALALA/ReVictory-RDNA3 | ReVIctory 0.5.0 | RX 7900 XTX 30 fps at 4K FSR; Zen 5 AVX-512 recompiled title kernels; packed DXIL cache | no: AVX-512 is Zen 4/5 only (the 5600X has none); the rest is ReVIctory's architecture |
+| xSavunBeyHD/Nextena | eikkapine/victory-amd | RX 6600 8 GB: 0 OOM in 26 min, 7.8 → 5.8 GB, 10.7 → 17.1 fps; textures parked in L0 (our 0083/0095), DirectStorage coalescing, small-buffer pool | **0176** (thread-priority ceiling); the rest is allocator work on another base, by idea only |
+| MTrv0/VIctory-AMD-UM | avatarmanz/VIctory-7900XTX | RX 9070 XT: even frame pacing, the first-shot freeze, draw caches | **0174** (show floor), **0175** (urgent pipeline workers) |
+| GrandBigC/BigC | eikkapine/victory-amd + 34 patches | tattoos/prints, tree blinking, crash guards, by eye on RX 6000 | **0177** (library page-safe), **0178** (placed copies: tattoos/prints), **0179** (placed by view: tree/prop blink) |
+| elaboratecl/VIctory-AMD-4K | eikkapine/victory-amd | RX 6800 24 fps; frame-table caches, DXR 1.1, ReBAR pools | no: its #11 fix reverts its own deferred residency (we make textures resident at once); ReBAR needs `GPU_UPLOAD`, which this card lacks |
+| realKarasu/enVI, NootNoot1234/ReVictory-RDNA2, Giorma1/Giorma-VI, Dathinel/victory-4gb, EpicCrash05/victory-amd-6700xt | jaxe, ReVIctory, VIctory-NVIDIA | sample-mask twins, RDNA2 cache isolation, stretched triangles, 4 GB card | not yet: each is a rework on another base; enVI's `OMSetSampleMaskX` twins are the next to read |
+
+**The six ports**, each behind a switch with a test where the source had one, and checked as
+above:
+
+| Patch | Switch | Default | What |
+|---|---|---|---|
+| 0174 | `VICTORY_SHOW_FLOOR=1` | off | Holds a short frame's present to 95 % of the median of the last eight, at most 30 ms. Short/long frames in turn (30/60 ms) settle at the mean. |
+| 0175 | `VICTORY_PIPELINE_URGENT` | **on** (`=0` off) | A draw waiting for a pipeline raises the worker making it from lowest to normal priority. This is the freeze at the first shot or a new effect. |
+| 0176 | `VICTORY_TITLE_PRIORITY_MAX=<n>` | off | Caps the title's thread priorities (time-critical audio is kept). |
+| 0177 | `VICTORY_LIBRARY_PAGE_SAFE` | **on** (`=0` off) | A pipeline library file of whole 4 KiB pages is read with a page of room, not mapped. The AMD driver reads past the end: a crash at start. |
+| 0178 | `VICTORY_PLACED_COPIED=1` | off | A GPU copy into a title texture also goes into the views placed over it, laid out alike, level by level. These are the decoration bake's tattoos, prints and lettering, which never showed. |
+| 0179 | `VICTORY_PLACED_BY_VIEW=1` | off | A placed buffer view with no width takes the view's range. The tree and prop culling's records were lost, so props and trees blinked with the camera angle. |
+
+None is in a preset: 0174, 0176, 0178 and 0179 change what is drawn or when, and need the
+game's own A/B. 0175 and 0177 are on by default because they only act where the old path
+stalls or crashes.
+
+Why 0178/0179 first, when the game slot is free: the retail picture is the goal, and both
+are picture fixes BigC's tester saw by eye. Run them in `rx7600-rdna-retail` with
+`VICTORY_PLACED_COPIED=1 VICTORY_PLACED_BY_VIEW=1`: a character with a tattoo or printed
+shirt, and the trees at the boat, are what to look at.
+
+### The open pull requests of every live repository (same day), and rdna 0180
+
+The GitHub API is not open to this session for other repositories, so pull requests were read
+over git (`refs/pull/*/head`). That gives no open/closed state; "not merged" means not an
+ancestor of the repository's main. The repositories and how many such pull requests each had,
+counting only heads committed since 2 December:
+- lobomfz/VIctory-xmem 205
+- ReTerryDavis/ReVIctory 116
+- dyshay/VCStore 112
+- VGLALALA/ReVictory-RDNA3 6
+- NootNoot1234/ReVictory-RDNA2, GrandBigC/BigC, Zelbrad/VIda: 1 each
+- MTrv0/VIctory-AMD-UM, elaboratecl/VIctory-AMD-4K, SlaktarnVI: none
+
+Nextena, enVI, Giorma-VI and VIctory-Plus have no pull requests.
+
+They were read by subject for AMD, 8 GB, crash, hang, black, flicker, tattoo, trees and
+water. What came of it:
+
+| Pull request | Verdict |
+|---|---|
+| **ReVIctory #153** (range allocator, from xmem #466) | **taken as 0180.** The title's long-session hang/0xc0000005 in its range allocator, patched only on build `b99f876b` (the one this PC plays), opt-in `VICTORY_RANGE_ALLOCATOR_FIX=1`. Uses `resolution::matches`/`write` in place of ReVIctory's `constant_ring`. |
+| ReVIctory #186 (water mosaic) | already here: `first_thread_init` is in our `emit/lower.rs` |
+| ReVIctory #175 (three AMD device removals) | not needed: no zero-copy R9G9B9E5 alias here, and our `ID3D12GraphicsCommandList7` cast is already behind `enhanced` (`host/place.rs`) |
+| ReVIctory #78 (R9G9B9E5 cast, black city on 7900 XTX) | same alias; not in this tree |
+| ReVIctory #29 (VIda tree flicker) | its placed-views-by-range part is 0179 |
+| ReVIctory #148 (8 GB VRAM policy), #108/#157 (copy filter), #89 (GPU detile) | not taken: built on ReVIctory's vram.rs/shadow rework. Our GPU detile was measured worse (2026-11). |
+| ReVictory-RDNA3 #81 (recomp shift) | no `victory-recomp` crate here |
+| VCStore (112) | its own runtime ("vcs-*" crates); nothing applies by patch |
+| xmem (205) | mostly Linux/vkd3d/RADV, HWRT and CI. #466 came in via ReVIctory #153; #551 castable aliases and #306 tight texture alignment are allocator work on another base. |
+
+**Bug check across the series and Kalaga:**
+- The seven new patches pass `cargo clippy --tests` for windows-gnu (`-Zbuild-std`), with
+  nothing left in their own lines.
+- The whole series 0001–0180 (157 patches) applies with plain `git am --keep-cr` on
+  `c0d38c34` and gives the same tree as the checked one.
+- Kalaga's Python suite passes in full on Linux too. `scripts/slotboard.py` read the game's
+  `D:\...` command line with the host's path rules, so its worktree column was empty
+  anywhere but Windows; it now reads it as a Windows path.

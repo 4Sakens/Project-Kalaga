@@ -459,6 +459,8 @@ class LaunchTests(TempCase):
             "rx7600-rdna-bestlight"
         )
         for name, preset in presets.PRESETS.items():
+            if preset.checkout == "revictory":
+                continue  # Port Gellhorn's preset sizes its pools to the PC (tests/test_revictory.py)
             env = presets.environment(preset)
             self.assertEqual("VICTORY_THIN_THREADS" in env, sized(name), name)
             self.assertNotIn("VICTORY_PIPELINE_WORKERS", env, name)

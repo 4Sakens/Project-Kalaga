@@ -1,0 +1,471 @@
+From d0ae9dd0c07d1f124f3294318e5685ad6b03c859 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 17:46:00 -0500
+Subject: [PATCH 178/180] textures: a GPU copy into a title texture also goes
+ into the views placed over it (VICTORY_PLACED_COPIED, from BigC/lobomfz)
+
+The title's decoration bake copies its result (a character's make-up,
+stubble, tattoos, the prints on clothes, jersey lettering) into a
+block-compressed texture and samples it through a view placed at the same
+address, often in another block format or with fewer levels (a BC3 texture
+of 11 levels written, a BC7 view of 9 read). On the console those are the
+same bytes. Here the view has a host copy of its own (texture_at), filled
+from title memory, which the GPU copy never reaches: no tattoo or print is
+ever seen. With VICTORY_PLACED_COPIED=1 every copy into a title texture
+(CopyTextureRegion and CopyResource) is made into the host copies of the
+views placed over it that are laid out alike (same dimension, size, layers,
+block size, no more levels), through a buffer since the two may be two
+block formats; the title subresource is mapped to the host copy's own level
+(held levels), such a view then counts as host-written so title memory
+never fills it again, and its slots are made again once the copy has run.
+Off by default and in no preset: not yet looked at in game here.
+
+From GrandBigC/BigC patch 34 (by eye: tattoos and prints back on RX 6000),
+itself from lobomfz/VIctory-xmem 914276d after trustno1-coder/VIctory-NVIDIA
+e530c003 and 523485ba (GPL-3.0).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01G6tkVHCftUUQbGm5NirGaG
+---
+ crates/victory-gpu/src/list.rs     |  37 +++++
+ crates/victory-gpu/src/resource.rs | 111 +++++++++++++
+ crates/victory-gpu/src/texture.rs  | 241 +++++++++++++++++++++++++++++
+ 3 files changed, 389 insertions(+)
+
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index 977a34d0..9c379761 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -1097,6 +1097,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
+             list.pass_op(crate::host::PassOp::Copy);
+             // SAFETY: an open list and live textures.
+             unsafe { list.list.CopyResource(to, from) };
++            // As for a region copy: every level (`VICTORY_PLACED_COPIED`).
++            twin_copies(list, dst, None);
+         } else if let (Some((to, a)), Some((from, b))) = (
+             crate::resource::buffer_bytes(dst),
+             crate::resource::buffer_bytes(src),
+@@ -1327,11 +1329,46 @@ extern "system" fn copy_texture_region(
+                 host_box,
+             )
+         };
++        // The views placed over the destination have textures of their own:
++        // they take the level too (`VICTORY_PLACED_COPIED`; else nothing).
++        twin_copies(list, dst.resource, Some(dst.footprint.offset as u32));
+     }
+     #[cfg(not(windows))]
+     let _ = (this, dst, x, y, z, src, source_box);
+ }
+ 
++/// After `list` copied into title texture `dst` (title subresource
++/// `sub`, or every one): the same goes into the textures of the views placed
++/// over it ([`crate::resource::placed_twins`], `VICTORY_PLACED_COPIED`;
++/// nothing without the switch). The first ones are said.
++#[cfg(windows)]
++fn twin_copies(list: &crate::host::HostList, dst: This, sub: Option<u32>) {
++    // (As a draw's read of the view leaves it: `crate::draw` `readable`.)
++    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
++    for (twin, levels) in crate::resource::placed_twins(dst) {
++        let copied = crate::texture::twin_copy(list, twin, levels, dst, sub);
++        if copied {
++            ensure_state(list, twin, SHADER_RESOURCE);
++        }
++        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++        if n <= 16 || n.is_power_of_two() {
++            let shape = crate::resource::texture_memory(dst).map(|(_, d)| d.shape());
++            tracing::info!(
++                texture = ?dst,
++                view = ?twin,
++                subresource = ?sub,
++                shape = ?shape,
++                view_levels = levels,
++                copied,
++                copies = n,
++                "a copy into a title texture goes into the view placed over it too (VICTORY_PLACED_COPIED)"
++            );
++        }
++    }
++}
++
++
+ /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
+ /// into `list`, or says why not.
+ #[cfg(windows)]
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 106e7ba4..bdeae8a5 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -4228,6 +4228,117 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
+     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
++/// The placed textures made at exactly `address` so far, as (description
++/// without its filler, resource) ([`texture_at`]).
++#[cfg(windows)]
++pub(crate) fn placed_views_at(address: u64) -> Vec<([u32; 14], usize)> {
++    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
++    map.range((address, [0; 14])..=(address, [u32::MAX; 14])).map(|((_, desc), &r)| (*desc, r)).collect()
++}
++
++/// Patch 34: whether a copy into a title texture also goes into the
++/// textures of the views placed over it before (`VICTORY_PLACED_COPIED=1`;
++/// off by default; also a `VICTORY_AB` name, though a run-level A/B is the
++/// honest one: a view copied into once stays host-written for the run).
++///
++/// The title's decoration bake copies its result (a character's make-up,
++/// stubble, tattoos, the prints on its clothes) into a block-compressed
++/// texture and samples it through a view placed at the same address, often
++/// in another block format or with fewer levels (a BC3 texture of 11 levels
++/// written, a BC7 view of 9 sampled). On the console those are the same
++/// bytes. Here the view has a texture of its own ([`texture_at`]), filled
++/// from title memory, which the copy never reaches: the shirt or the face
++/// shows zeros, or whatever lay in that memory before, where the bake's
++/// result belongs. Big C's user has never seen a print or a tattoo on
++/// anyone (2026-12-05); patch 29's alias line shows the pairs.
++///
++/// With the switch each copy into a title texture is made into the textures
++/// of the views placed over it that are laid out alike ([`placed_twins`],
++/// `crate::texture::twin_copy`), those are never filled from title memory
++/// again, and the slots that show them are made again once the copy has
++/// run. Ported from lobomfz/VIctory-xmem 914276d (psy), itself after
++/// trustno1-coder/VIctory-NVIDIA e530c003 and 523485ba (the twin's own
++/// level: [`host_subresource`]); the copy goes through a buffer, since the
++/// host copies between two block formats in no other way. Not covered: a
++/// view placed after the last copy into the texture under it still fills
++/// from title memory (upstream's `seed_later`; not ported).
++#[cfg(windows)]
++pub(crate) fn placed_copied() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("VICTORY_PLACED_COPIED").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// Patch 34: the levels of a view's texture with description words `view`
++/// if it is laid out as the texture with words `written` at the same
++/// address, so that a copy into a level of that one is a copy into the same
++/// level of this one: the same dimension, width, height and layers,
++/// elements or blocks of the same size, and no more levels. `None` if not.
++fn twin_levels(view: &[u32; 14], written: &[u32; 14]) -> Option<u32> {
++    let block = |f: u32| element(pc_format(f));
++    let levels = view[7] >> 16;
++    (view[0] == written[0]
++        && (view[4], view[5], view[6]) == (written[4], written[5], written[6])
++        && view[7] & 0xFFFF == written[7] & 0xFFFF
++        && (1..=written[7] >> 16).contains(&levels)
++        && block(view[8]).is_some()
++        && block(view[8]) == block(written[8]))
++    .then_some(levels)
++}
++
++/// Patch 34: the textures [`texture_at`] made for views placed where title
++/// texture `this` lies, laid out alike ([`twin_levels`]), each with its
++/// levels: what a copy into `this` is made into as well ([`placed_copied`]).
++/// With the switch off nothing is looked up (every texture copy comes
++/// here) and none is given.
++#[cfg(windows)]
++pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
++    if this.is_null() || !placed_copied() {
++        return Vec::new();
++    }
++    let Some((at, d)) = texture_memory(this) else {
++        return Vec::new();
++    };
++    if at.is_null() {
++        return Vec::new();
++    }
++    // SAFETY: 56 bytes in the description's layout.
++    let words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
++    let twins: Vec<(This, u32)> = placed_views_at(at as u64)
++        .into_iter()
++        .filter(|&(_, r)| r != this as usize)
++        .filter_map(|(k, r)| twin_levels(&k, &words).map(|levels| (r as This, levels)))
++        .collect();
++    if !placed_copied() {
++        return Vec::new();
++    }
++    twins
++}
++
++/// Patch 34 (after 523485ba): the subresource of a host copy that holds
++/// title subresource `sub` of a texture of `levels` levels a slice, when
++/// the copy begins at title level `base` ([`HostTexture::base`]: held
++/// levels) and holds `host_levels` levels a slice: level - base of the same
++/// slice. `None` where the copy does not hold that level (below its base,
++/// or past its last level). Without it a bake's copy into level 0 of a
++/// 1024x1024 texture went into a held copy's 128x128 level 0, which D3D12
++/// refuses: the list did not close (0x80070057).
++pub(crate) fn host_subresource(sub: u32, levels: u32, base: u32, host_levels: u32) -> Option<u32> {
++    let (levels, host_levels) = (levels.max(1), host_levels.max(1));
++    let (level, slice) = (sub % levels, sub / levels);
++    let held = level.checked_sub(base)?;
++    (held < host_levels).then_some(held + slice * host_levels)
++}
++
++/// Patch 34: the subresource of title texture `this`'s host copy (of
++/// `host_levels` levels a slice) that holds the title's subresource `sub`
++/// ([`host_subresource`]); `None` where the copy does not hold it.
++#[cfg(windows)]
++pub(crate) fn host_sub_of(this: This, sub: u32, host_levels: u32) -> Option<u32> {
++    let (_, d) = texture_memory(this)?;
++    let base = made_copy(this).map_or(0, |c| c.base);
++    host_subresource(sub, d.shape()[3], base, host_levels)
++}
++
+ /// The resource for a texture placed at `address` with the resource
+ /// description `desc` (as words), made on first use.
+ #[cfg(windows)]
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index 41287ac2..6702fc54 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -780,6 +780,247 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
+     }
+ }
+ 
++/// Patch 34: `view`, the texture of a view the title placed over a texture
++/// the host copied into, holds that texture's levels now ([`twin_copy`]):
++/// it counts as written by the host ([`host_wrote`]), so nothing fills it
++/// from title memory again. Not entered by address ([`HOST_WRITTEN_AT`]):
++/// the texture at that address the title copies into stays the one the
++/// views placed there read.
++pub(crate) fn host_written_view(view: This) {
++    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
++    set.get_or_insert_with(Default::default).insert(view as usize);
++}
++
++/// Patch 34: a level and layer of a title texture the host copied into and
++/// the same level and layer of the texture of a view placed over it, each
++/// with its rows in the buffer [`twin_copy`] copies through: (written host
++/// subresource, its rows, view subresource, its rows).
++type TwinPart = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT);
++
++/// The buffer [`twin_copy`] copies through, with the two host copies it was
++/// made for (their addresses) and every level and layer of the view's.
++struct Twin {
++    from: usize,
++    to: usize,
++    buffer: ID3D12Resource,
++    parts: Vec<TwinPart>,
++}
++
++// SAFETY: a device-local buffer only lists record copies with.
++unsafe impl Send for Twin {}
++// SAFETY: as above.
++unsafe impl Sync for Twin {}
++
++/// The copy buffers of [`twin_copy`], by the placed view's texture.
++static TWINS: Mutex<Option<HashMap<usize, Arc<Twin>>>> = Mutex::new(None);
++
++/// Patch 34 (`VICTORY_PLACED_COPIED`): `list` has just copied into title
++/// subresource `source_sub` (`None`: every one) of title texture `source`:
++/// the same goes into `placed`, the texture of a view of `levels` levels the
++/// title placed over it, laid out alike (`crate::resource::placed_twins`),
++/// through a buffer, since the two may be of two block formats. The first
++/// time, and whenever either host copy is another than the one the buffer
++/// was made for, every level of `placed` is copied, made whole first: it
++/// was filled from title memory, which the copy never reached. `placed`
++/// then counts as written by the host ([`host_written_view`]): no upload
++/// from title memory goes over it. False if nothing was recorded. Ported
++/// from lobomfz 914276d; the title's subresource is mapped to the host
++/// copy's own level (523485ba's concern, `crate::resource::host_sub_of`),
++/// and a level the copy does not hold gets no copy.
++pub(crate) fn twin_copy(list: &HostList, placed: This, levels: u32, source: This, source_sub: Option<u32>) -> bool {
++    const COPY_DEST: u32 = 0x400;
++    const COPY_SOURCE: u32 = 0x800;
++    let first = !host_wrote(placed as usize);
++    if first {
++        crate::resource::want_level(placed, 0);
++    }
++    let (Some(to), Some(from)) = (crate::resource::host_resource(placed), crate::resource::host_resource(source)) else {
++        return false;
++    };
++    let Some(host) = host() else { return false };
++    let (to_key, from_key) = (windows::core::Interface::as_raw(to) as usize, windows::core::Interface::as_raw(from) as usize);
++    let kept = {
++        let map = TWINS.lock().unwrap_or_else(|e| e.into_inner());
++        map.as_ref()
++            .and_then(|map| map.get(&(placed as usize)))
++            .filter(|twin| twin.from == from_key && twin.to == to_key)
++            .cloned()
++    };
++    let (twin, made) = match kept {
++        Some(twin) => (twin, false),
++        None => {
++            let Some(twin) = twin_parts(host, placed, source, from, to, levels) else {
++                twin_copy_left_out(placed, source_sub, "the two host copies are not laid out alike");
++                return false;
++            };
++            let twin = Arc::new(twin);
++            TWINS
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .get_or_insert_with(HashMap::new)
++                .insert(placed as usize, twin.clone());
++            (twin, true)
++        }
++    };
++    let parts: Vec<&TwinPart> = match source_sub {
++        Some(sub) if !first && !made => {
++            // SAFETY: a live texture.
++            let host_levels = u32::from(unsafe { from.GetDesc() }.MipLevels);
++            // The title's subresource is the host copy's own level, which
++            // may begin at a later title level (held levels).
++            let Some(host_sub) = crate::resource::host_sub_of(source, sub, host_levels) else {
++                twin_copy_left_out(placed, source_sub, "the written texture's host copy does not hold that level");
++                return false;
++            };
++            match twin.parts.iter().find(|part| part.0 == host_sub) {
++                Some(part) => vec![part],
++                // A level the view does not show.
++                None => {
++                    twin_copy_left_out(placed, source_sub, "a level the view does not show");
++                    return false;
++                }
++            }
++        }
++        _ => twin.parts.iter().collect(),
++    };
++    crate::list::ensure_state(list, source, COPY_SOURCE);
++    crate::list::ensure_state(list, placed, COPY_DEST);
++    let part = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
++        // SAFETY: a borrowed pointer the location never releases.
++        pResource: unsafe { std::mem::transmute_copy(texture) },
++        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
++    };
++    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
++        // SAFETY: as above.
++        pResource: unsafe { std::mem::transmute_copy(&twin.buffer) },
++        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *row },
++    };
++    let (common, read, written) =
++        (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
++    #[cfg(feature = "diagnostics")]
++    list.note_op(|| format!("twin copy of {source:?} subresource {source_sub:?} into {placed:?} ({} parts)", parts.len()));
++    // SAFETY: an open list and live resources in the states set above; the
++    // buffer holds every part's rows and rests in the common state between
++    // copies, as in `alias`.
++    unsafe {
++        list.list.ResourceBarrier(&[crate::host::transition(&twin.buffer, common, written)]);
++        for &&(from_sub, ref of_written, _, _) in &parts {
++            list.list.CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, from_sub), None);
++        }
++        list.list.ResourceBarrier(&[crate::host::transition(&twin.buffer, written, read)]);
++        for &&(_, _, to_sub, ref of_read) in &parts {
++            list.list.CopyTextureRegion(&part(to, to_sub), 0, 0, 0, &rows(of_read), None);
++        }
++        list.list.ResourceBarrier(&[crate::host::transition(&twin.buffer, read, common)]);
++    }
++    list.keep(&twin.buffer);
++    host_written_view(placed);
++    // The slots that show the view are made again once the copy has run:
++    // its host copy may be a new one, made whole above.
++    if made && let Some((at, _)) = crate::resource::texture_memory(placed) {
++        crate::descriptor::host::levels_changed_after(at as u64);
++    }
++    true
++}
++
++/// Patch 34: a copy into a view placed over a texture the host copied into
++/// was left out, said for the first few and counted (`twin_left_out`).
++fn twin_copy_left_out(placed: This, sub: Option<u32>, why: &str) {
++    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++    if n <= 16 || n.is_power_of_two() {
++        tracing::info!(
++            view = ?placed,
++            subresource = ?sub,
++            left_out = n,
++            why,
++            "a copy into a view placed over a texture the host copied into is left out (VICTORY_PLACED_COPIED)"
++        );
++    }
++}
++
++/// The parts and the buffer of [`twin_copy`] for host copies `from` (of
++/// title texture `source`) and `to` (of `placed`, a view of `levels`
++/// levels): the same dimension and layers, `to` whole and of no more levels
++/// than `from`, and each pair of parts laid out alike. `None` if not.
++fn twin_parts(
++    host: &crate::host::Host,
++    placed: This,
++    source: This,
++    from: &ID3D12Resource,
++    to: &ID3D12Resource,
++    levels: u32,
++) -> Option<Twin> {
++    // SAFETY: live textures.
++    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
++    // (A volume's slices are one part.)
++    let layers = |d: &D3D12_RESOURCE_DESC| {
++        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) }
++    };
++    let (from_levels, to_levels) = (u32::from(of_from.MipLevels), u32::from(of_to.MipLevels));
++    let parts = to_levels * layers(&of_to);
++    if of_from.Dimension != of_to.Dimension
++        || layers(&of_from) != layers(&of_to)
++        || to_levels != levels
++        || to_levels > from_levels
++        || parts == 0
++        || parts > ALIAS_PARTS
++    {
++        return None;
++    }
++    // Each pair laid out apart, at the placement alignment, so the two
++    // chains need not line up as wholes.
++    let mut pairs = Vec::with_capacity(parts as usize);
++    let mut offset = 0u64;
++    for layer in 0..layers(&of_to) {
++        for level in 0..to_levels {
++            let (from_sub, to_sub) = (layer * from_levels + level, layer * to_levels + level);
++            let mut rows = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
++            let mut bytes = [0u64; 2];
++            // SAFETY: plain queries; the out pointers are ours and hold one
++            // layout each.
++            unsafe {
++                host.device.GetCopyableFootprints(&of_from, from_sub, 1, 0, Some(&mut rows[0]), None, None, Some(&mut bytes[0]));
++                host.device.GetCopyableFootprints(&of_to, to_sub, 1, 0, Some(&mut rows[1]), None, None, Some(&mut bytes[1]));
++            }
++            let (fa, fb) = (rows[0].Footprint, rows[1].Footprint);
++            if bytes[0] == 0
++                || bytes[0] != bytes[1]
++                || (fa.Width, fa.Height, fa.Depth, fa.RowPitch) != (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
++            {
++                return None;
++            }
++            rows[0].Offset = offset;
++            rows[1].Offset = offset;
++            pairs.push((from_sub, rows[0], to_sub, rows[1]));
++            offset = offset.checked_add(bytes[0])?.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
++        }
++    }
++    let buffer = host.uav_buffer(offset)?;
++    crate::host::name(&buffer, || {
++        format!("twin copy {}x{} f{} to f{}", of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0)
++    });
++    tracing::info!(
++        view = ?placed,
++        texture = ?source,
++        width = of_from.Width,
++        height = of_from.Height,
++        parts,
++        written_levels = from_levels,
++        written_as = of_from.Format.0,
++        read_as = of_to.Format.0,
++        "a view placed over a texture the host copies into: the copies go into its texture too (VICTORY_PLACED_COPIED)"
++    );
++    Some(Twin {
++        from: windows::core::Interface::as_raw(from) as usize,
++        to: windows::core::Interface::as_raw(to) as usize,
++        buffer,
++        parts: pairs,
++    })
++}
++
+ /// Whether the host GPU wrote `resource` by a copy or resolve
+ /// ([`host_written`]): its host copy cannot be made again from title
+ /// memory.
+-- 
+2.43.0
+

@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -131,11 +131,13 @@ def build_folder(argv: str) -> str:
         text = text[1:end] if end > 0 else text[1:]
     else:
         text = text.split(" ")[0]
-    path = Path(text)
+    # The game's command line is always a Windows path, also when this is
+    # read elsewhere (a copied log, the tests on Linux).
+    path = PureWindowsPath(text)
     parts = list(path.parts)
     lowered = [part.casefold() for part in parts]
     if "target" in lowered:
-        return str(Path(*parts[: lowered.index("target")]))
+        return str(PureWindowsPath(*parts[: lowered.index("target")]))
     return str(path.parent) if path.parent != path else ""
 
 
@@ -171,7 +173,7 @@ def summarise_log(path: Path, *, mtime: float | None = None) -> dict:
         "path": str(path),
         "started": started,
         "duration_seconds": duration,
-        "worktree": Path(head_facts["build"]).name if head_facts["build"] else "",
+        "worktree": PureWindowsPath(head_facts["build"]).name if head_facts["build"] else "",
         "worktree_path": head_facts["build"],
         "argv": head_facts["argv"],
         "fps": median_world_fps(frames),

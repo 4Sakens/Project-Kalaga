@@ -6,12 +6,18 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import numpy as np
-from PIL import Image
+try:  # The report's own tools; CI's Kalaga job installs neither.
+    import numpy as np
+    from PIL import Image
 
-from scripts.retailreport import HUD, WORLD, box, compare, last_capture, mae, sharpness
+    from scripts.retailreport import HUD, WORLD, box, compare, last_capture, mae, sharpness
+except ImportError as exc:  # pragma: no cover - depends on the machine
+    MISSING = str(exc)
+else:
+    MISSING = ""
 
 
+@unittest.skipIf(MISSING, f"needs numpy and Pillow ({MISSING})")
 class RetailReportTests(unittest.TestCase):
     def test_boxes_are_fractions_of_the_frame(self) -> None:
         self.assertEqual(box((1920, 1080), WORLD), (384, 216, 1536, 864))

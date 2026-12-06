@@ -11,6 +11,7 @@ RX 7600 8 GB). Why these runtimes and values: docs/hardware-pick.md.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 from .config import REPO_ROOT
@@ -20,7 +21,8 @@ from .config import REPO_ROOT
 class Preset:
     name: str
     summary: str
-    # Which VIctory checkout the switches belong to ("rdna", "belobug" or "fork"),
+    # Which VIctory checkout the switches belong to ("rdna", "belobug",
+    # "revictory" or "fork"),
     # or "leonida" for mandy's own runtime, whose switches are LEONIDA_*.
     # Switches one fork reads are ignored by another, so a mismatch is
     # harmless but does nothing.
@@ -423,6 +425,74 @@ _BEST_LIGHT = {
     "VICTORY_AMBIENT_SPECULAR": "0",
 }
 
+# ReVIctory 0.5.0 + luannzin/port-gellhorn's RX 7600 patch (patches/revictory).
+# Its settings are Port Gellhorn's own preset file, vendored unchanged as
+# patches/revictory/rx7600.txt, read here as its launcher reads it: every
+# NAME=value line, with the "Threads" lines scaled to this PC's share of the
+# 28 threads they were measured on (at least 2). The translating threads are
+# the exception: extremista13/extreme measured 12 on a 12-thread i5-12400F with
+# the same card (~28 fps in the heavy city), so they get min(20, threads), not
+# the scaled 8. Owner's measurement on an RX 7600 8 GB, Series S, 1280x720
+# drawn and 1920x1080 shown: 26.6-27.2 fps in the first room. Not run here.
+_GELLHORN_FILE = REPO_ROOT / "patches" / "revictory" / "rx7600.txt"
+_GELLHORN_THREADS = 28
+
+
+def gellhorn_lines(text: str) -> list[tuple[str, str, str]]:
+    """(name, value, the comment above it) for each NAME=value line."""
+
+    out: list[tuple[str, str, str]] = []
+    why: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("#"):
+            why.append(line[1:].strip())
+        elif "=" in line:
+            name, value = line.split("=", 1)
+            out.append((name.strip(), value.strip(), " ".join(why).strip()))
+            why = []
+        else:
+            why = []
+    return out
+
+
+def gellhorn_env(text: str, threads: int, console: str = "series-s") -> dict[str, str]:
+    """Port Gellhorn's preset for a PC with ``threads`` hardware threads."""
+
+    env: dict[str, str] = {}
+    for name, value, why in gellhorn_lines(text):
+        if why.startswith("Threads") and threads < _GELLHORN_THREADS and value.isdigit():
+            if name == "VICTORY_THIN_THREADS":
+                value = str(min(int(value), max(threads, 2)))
+            else:
+                value = str(max(int(value) * threads // _GELLHORN_THREADS, 2))
+        env[name] = value
+    if console == "series-x":
+        # Its larger picture needs the card's room (their measurement: 1.1 fps
+        # with 2.5 GB of title memory on the card, 10.2-11.1 without).
+        env.pop("VICTORY_CARD_WINDOWS_MB", None)
+    else:
+        # The Series S output the title's upscaler has tables for; another size
+        # divides by zero at world load (0xC0000094 at +0x28f03e8).
+        env["VICTORY_OUTPUT"] = "1920x1080"
+    # Keyboard and mouse, as its launcher sets them unless switched off.
+    env.update({
+        "VICTORY_KBM_GTA": "1",
+        "VICTORY_KBM_MOUSE": "1",
+        "VICTORY_KBM_DRIVE": "1",
+        "VICTORY_PROMPTS": "keyboard",
+    })
+    return env
+
+
+def _gellhorn(console: str = "series-s", **extra: str) -> dict[str, str]:
+    try:
+        text = _GELLHORN_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return dict(extra)
+    return {**gellhorn_env(text, os.cpu_count() or 4, console), **extra}
+
+
 PRESETS: dict[str, Preset] = {
     p.name: p
     for p in (
@@ -583,6 +653,27 @@ PRESETS: dict[str, Preset] = {
             console="series-x",
             env=dict(_FORK_PC_TEST),
             amd_skips=True,
+        ),
+        Preset(
+            name="rx7600-revictory",
+            summary="ReVIctory 0.5.0 + Port Gellhorn's RX 7600 patch, Series S, FSR Quality + frame generation, 30 fps cap (owner: ~27 fps drawn, 30-40 shown)",
+            checkout="revictory",
+            console="series-s",
+            env=_gellhorn("series-s"),
+        ),
+        Preset(
+            name="rx7600-revictory-nofg",
+            summary="rx7600-revictory without frame generation: the frame rate the runtime itself draws (for the bench)",
+            checkout="revictory",
+            console="series-s",
+            env=_gellhorn("series-s", VICTORY_FSR_FRAMEGEN="0"),
+        ),
+        Preset(
+            name="rx7600-revictory-x",
+            summary="rx7600-revictory on Series X (1440p drawn, 4K shown): the sharper picture, owner measured 10-11 fps",
+            checkout="revictory",
+            console="series-x",
+            env=_gellhorn("series-x", VICTORY_FSR_FRAMEGEN="0"),
         ),
     )
 }
