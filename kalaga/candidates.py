@@ -42,6 +42,12 @@ REPOS = (
     "MTrv0/VIctory-AMD-UM",
     "GrandBigC/BigC",
     "elaboratecl/VIctory-AMD-4K",
+    # Read on 2026-12-06 (docs/portwatch-integration-review.md, second pass):
+    # the live AMD trees measured on an RX 7600 8 GB, and larp, whose AMD
+    # channel Port Gellhorn moved to. scripts/portwatch.py lists the rest.
+    "gamingwithhomie/larp",
+    "caiocpl/victory-low-end",
+    "extremista13/extreme",
 )
 # More commits than this: a rework, not a pick (and slow to fetch).
 MAX_COMMITS = 30

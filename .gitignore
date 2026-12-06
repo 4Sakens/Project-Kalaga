@@ -67,3 +67,6 @@ desktop.ini
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Pin backups (scripts/pinbundle.py) are for the owner's own disk, never this repository.
+*.bundle

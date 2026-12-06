@@ -74,6 +74,15 @@ evidence and a diagnostic report.
 
 ## Which runtime for this PC
 
+> **2026-12-06: XaviFortes/VIctory-RDNA can no longer be fetched** (taken down
+> with most VIctory repositories; back up `D:\VIctory-RDNA`, which holds the
+> pin `c0d38c34`). Two RX 7600 8 GB owners report 26-28 fps with the Series S
+> profile on ReVIctory 0.5.0, which is still online. The comparison, the port
+> list and the decision it asks for are in
+> [docs/portwatch-integration-review.md](docs/portwatch-integration-review.md)
+> ("Second pass"); `python scripts/portwatch.py --amd --live` shows what is
+> online now.
+
 For the RX 7600 / 32 GiB machine, the pick is **XaviFortes/VIctory-RDNA**
 (VIctory-7900XTX tuned for RDNA3: 23.1 fps median upstream vs ~4 fps on our
 fork base), with **Belobug/VIctory-Belobug-AMD** as the second choice, both

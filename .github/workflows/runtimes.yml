@@ -24,6 +24,7 @@ on:
       - "patches/*/KNOWN-FAILING.txt"
       - "kalaga/upstream.py"
       - "kalaga/candidates.py"
+      - "scripts/portwatch.py"
       - ".github/workflows/runtimes.yml"
   schedule:
     - cron: "17 9 * * *" # daily, ~4 am New York: catches upstream drift
@@ -51,6 +52,20 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m unittest discover -s tests -v
+
+  # What PortWatch tracks that this repository has not read yet, AMD first,
+  # and which upstreams it records as taken down. Report only.
+  portwatch:
+    name: PortWatch watch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python scripts/portwatch.py --amd --live
 
   # New PRs in the repos we pick from, tried on top of our patched series:
   # which apply cleanly (worth a build), which conflict, which we have.
