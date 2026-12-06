@@ -130,6 +130,12 @@ def shared_saves_dir() -> str:
     return str(Path(local) / "victory" / "data")
 
 
+def revictory_saves_dir() -> str:
+    """ReVIctory's save/settings folder, beside the shared one, never in it."""
+
+    return str(Path(shared_saves_dir()).parent / "data-revictory")
+
+
 PREPARED_FILE = "prepared.json"
 
 
@@ -219,9 +225,23 @@ def victory_env(cfg: Config, preset: presets.Preset | None) -> tuple[dict[str, s
     if preset:
         if preset.checkout in ("rdna", "belobug"):
             env.setdefault("VICTORY_DATA_DIR", shared_saves_dir())
+        elif preset.checkout == "revictory":
+            # Its own folder: ReVIctory migrates saves to its own layout, and
+            # the RDNA saves must stay readable by the play build. Copy saves
+            # across by hand to carry a game over.
+            env.setdefault("VICTORY_DATA_DIR", revictory_saves_dir())
     if cfg.runtime.dxc_dir:
         env["VICTORY_DXC_DIR"] = cfg.runtime.dxc_dir
     env.update(cfg.launch.extra_env)
+    if preset and preset.checkout == "revictory":
+        data = env.get("VICTORY_DATA_DIR", "")
+        if data and os.path.normcase(os.path.normpath(data)) != os.path.normcase(
+                os.path.normpath(revictory_saves_dir())):
+            notes.append(
+                f"warning : VICTORY_DATA_DIR is {data}, not ReVIctory's own folder "
+                f"({revictory_saves_dir()}): ReVIctory migrates the saves it finds to its own "
+                "layout, so a folder the RDNA play build uses may not load there again. "
+                "Use a copied config without it, or a copy of the saves.")
     return env, notes
 
 

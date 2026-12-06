@@ -107,8 +107,10 @@ def known_names(root: Path = ROOT) -> str:
 
 
 def mark_known(items: list[Entry], text: str) -> None:
+    """Known: named as a whole (``foo/bar`` is not ``foo/barbaz``)."""
     for item in items:
-        item.known = item.repo.lower() in text
+        name = re.escape(item.repo.lower())
+        item.known = re.search(rf"(?<![\w.-]){name}(?![\w-]|\.\w)", text) is not None
 
 
 def answers(repo: str, timeout: int = 40) -> bool:

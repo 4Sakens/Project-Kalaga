@@ -375,6 +375,8 @@ DEFAULT_SESSION = {
              "rx7600-rdna-quality"],
     "belobug": ["rx7600-belobug", "rx7600-belobug-6core", "rx7600-belobug-fast"],
     "fork": ["rx7600-fork"],
+    # ReVIctory 0.5.0 + Port Gellhorn (patches/revictory): drawn, then shown.
+    "revictory": ["rx7600-revictory-nofg", "rx7600-revictory"],
 }
 
 
@@ -1305,7 +1307,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("home", parents=[common],
                        help="first evening at the PC: clone, patch, build, prepare, first run, session")
-    p.add_argument("--checkout", choices=["rdna", "belobug"], default="rdna")
+    p.add_argument("--checkout", choices=["rdna", "belobug", "revictory"], default="rdna")
     p.add_argument("--runtime-dir", help="where the runtime is or goes (default: [runtime] victory_dir)")
     p.add_argument("--minutes", type=float, default=4.0, help="minutes in the world per session run")
     p.add_argument("--first-run-minutes", type=float, default=12.0)

@@ -506,3 +506,58 @@ options, in order of effort:
    (black shadows are this project's open picture bug).
 
 Option 2 is one evening's bench and answers whether option 1 is worth it.
+
+### Option 2, ready to run: the `revictory` runtime (2026-12-06)
+
+`patches/revictory/` is ReVIctory 0.5.0 (`44406e7`, `UPSTREAM.toml`) plus one
+patch: Port Gellhorn's `rx7600.patch` at `77c5ada`, unchanged, as a mailbox patch
+with its author kept. `python -m kalaga patches --runtime revictory --strict`
+applies it to a clean `44406e7` checkout (84 files, +11,302/−526, the counts
+its README gives). It was **not built here** (this session cannot build
+downloaded code); CI's three `revictory` legs now build it on Windows, and the
+`gnu` leg says whether the no-Visual-Studio build works for it. If it does not,
+Port Gellhorn's own route is the MSVC build (`setup.ps1`: VS Build Tools).
+
+The presets read Port Gellhorn's preset file, vendored as
+`patches/revictory/rx7600.txt`, the way its launcher does (thread counts
+scaled to this PC; the translating threads at 12 on the 5600X, as extreme
+measured on a 12-thread i5 with this card):
+
+| Preset | What |
+|---|---|
+| `rx7600-revictory` | Series S, FSR Quality, FSR 3.1 frame generation, 30 fps cap. Their numbers: ~27 drawn, 30-40 shown |
+| `rx7600-revictory-nofg` | The same without frame generation: what the runtime draws, for the bench |
+| `rx7600-revictory-x` | Series X (1440p drawn, 4K shown): the sharper picture at 10-11 fps (theirs) |
+
+Saves: these presets use their own folder,
+`%LOCALAPPDATA%\victory\data-revictory`, because ReVIctory migrates the saves it
+finds to its own layout. `kalaga launch` warns when a config points
+`VICTORY_DATA_DIR` anywhere else (e.g. the play build's `logs\pc-data`).
+
+On the PC, in a **copied** config (never `logs\rdna-config.toml`; `home`
+writes `victory_dir` into the config it is given):
+
+```powershell
+copy logs\rdna-config.toml logs\revictory-config.toml   # then delete its VICTORY_DATA_DIR line
+python -m kalaga home --checkout revictory --runtime-dir D:\ReVIctory --config logs\revictory-config.toml
+python scripts\gameslot.py run --name revictory --minutes 20 -- python -m kalaga launch --preset rx7600-revictory-nofg --config logs\revictory-config.toml
+```
+
+The first launch translates every shader and warms the pipelines (Port
+Gellhorn holds input until its counter reaches 100 %): measure from the second.
+Compare with play3 in the same window of `scripts\bench.py`, at matched
+profiles: `rx7600-revictory-nofg` against `rx7600-rdna` (Series S), and
+`rx7600-revictory-x` against `rx7600-rdna-retail`.
+
+### Bug review of rdna 0174-0180 (2026-12-06, read, not run)
+
+| Patch | Finding | Done |
+|---|---|---|
+| 0178 | `placed_twins` took the placed-texture lock and looked the texture up on **every** texture copy and then threw the result away when `VICTORY_PLACED_COPIED` was off (the default): a hot-path cost for nothing, and its comment named a `twin_would` counter that does not exist | **fixed**: returns at once with the switch off (same line count, hunks re-checked) |
+| 0180 | Checked: `hash` in `run.rs` is the executable's plain hex digest (0012), and this PC's boot log shows `b99f876b74d4a77f…`, so the build check matches. The wrapper's three arguments match the Win64 registers the prologue reads (`rcx`, `edx`, `r8`) | nothing to fix; confirm `range allocator: slot ensure wrapped` in the first log with the switch on |
+| 0175 | A draw can raise a worker just after it finished the pipeline: that worker then makes one more, unrelated pipeline at normal priority before dropping back. Harmless. Its test reads a process-wide counter, so it can fail if another test makes a pipeline wait at the same moment | noted; rerun alone if it fails |
+| 0177 | The room after the library is `Vec` capacity: safe as long as the bytes are not copied into a new `Vec` (a clone keeps only the length) | noted; check `Blob::Held`'s users if the crash returns |
+| 0179 | With the switch off, every width-0 view still works out its range for the log line | noted; cheap, kept for the diagnosis it gives |
+| 0174, 0176 | Nothing found | — |
+| `scripts/portwatch.py` | "Known" matched prefixes (`foo/bar` inside `foo/barbaz`) | **fixed**, with a test |
+| `scripts/pinbundle.py` | Left a `kalaga-pin-*` branch in the PC's clone | **fixed**: the ref is removed after bundling, with a test |

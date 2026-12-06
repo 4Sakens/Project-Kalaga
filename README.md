@@ -81,7 +81,9 @@ evidence and a diagnostic report.
 > list and the decision it asks for are in
 > [docs/portwatch-integration-review.md](docs/portwatch-integration-review.md)
 > ("Second pass"); `python scripts/portwatch.py --amd --live` shows what is
-> online now.
+> online now. That runtime is now in Kalaga as `patches/revictory` with the
+> `rx7600-revictory` presets: `python -m kalaga home --checkout revictory`
+> (with a copied config; see the doc's "Option 2").
 
 For the RX 7600 / 32 GiB machine, the pick is **XaviFortes/VIctory-RDNA**
 (VIctory-7900XTX tuned for RDNA3: 23.1 fps median upstream vs ~4 fps on our

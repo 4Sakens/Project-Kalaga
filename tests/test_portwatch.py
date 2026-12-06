@@ -51,6 +51,13 @@ class PortWatchTests(unittest.TestCase):
         portwatch.mark_known(items, "we read reterrydavis/revictory on 2 december")
         self.assertEqual([e.known for e in items], [True, False, False])
 
+    def test_known_is_the_whole_name_not_a_prefix(self) -> None:
+        items = portwatch.entries(TRACKER)
+        portwatch.mark_known(items, "see luannzin/port-gellhorn-old and xreterrydavis/revictory")
+        self.assertEqual([e.known for e in items], [False, False, False])
+        portwatch.mark_known(items, "(luannzin/port-gellhorn). and `ReTerryDavis/ReVIctory`".lower())
+        self.assertEqual([e.known for e in items], [True, False, True])
+
     def test_known_names_reads_docs_and_candidates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

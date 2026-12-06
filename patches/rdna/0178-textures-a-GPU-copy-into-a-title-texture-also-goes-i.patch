@@ -160,11 +160,11 @@ index 106e7ba4..bdeae8a5 100644
 +/// Patch 34: the textures [`texture_at`] made for views placed where title
 +/// texture `this` lies, laid out alike ([`twin_levels`]), each with its
 +/// levels: what a copy into `this` is made into as well ([`placed_copied`]).
-+/// With the switch off the twins are only counted (`twin_would`) and none
-+/// is given.
++/// With the switch off nothing is looked up (every texture copy comes
++/// here) and none is given.
 +#[cfg(windows)]
 +pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
-+    if this.is_null() {
++    if this.is_null() || !placed_copied() {
 +        return Vec::new();
 +    }
 +    let Some((at, d)) = texture_memory(this) else {

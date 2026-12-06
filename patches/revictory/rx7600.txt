@@ -1,0 +1,186 @@
+# Vendored from luannzin/port-gellhorn presets/rx7600.txt at 77c5ada (GPL-3.0),
+# unchanged below this header. kalaga/presets.py reads it for the rx7600-revictory
+# presets and scales the "Threads" lines to this PC as the Port Gellhorn launcher does.
+#
+# The settings of one small PC: Radeon RX 7600 (8 GB), Xeon E5-2680 v4 (28 threads), 16 GB of RAM, Windows 10.
+#
+# It is what scripts\play-rx7600.ps1 with -Fsr4K quality -FrameGen sets for the plain build. A test in launcher\
+# holds the two together. The game also runs with the Series S profile (--console series-s), which is an argument
+# and not a variable.
+#
+# Every line is NAME=value with its reason above it. A reason that starts with "This card only" marks a line that
+# is left out on another card. One that starts with "Threads" marks a count that is made smaller on a processor
+# with fewer than 28 threads. "Measured" means a run of this repository; RESEARCH.md has the numbers.
+
+# --- What the menu in the game (F1) changes too. The launcher keeps these four in overlay.txt. ---
+
+# FSR draws 1280x720 and shows 1920x1080.
+VICTORY_FSR_4K=quality
+# FSR 3.1. Version 4 loads on this card too, but nobody has compared its picture yet.
+VICTORY_FSR_VERSION=3
+# Frame generation: one made frame between every two of the game's. Measured: 15 to 20 drawn, 30 to 40 shown.
+VICTORY_FSR_FRAMEGEN=1
+# The game's own cap of 30 frames a second, which keeps the pace even.
+VICTORY_FRAME_INTERVAL_MS=33.333
+
+# --- Threads ---
+
+# Threads that translate the game's command lists. Measured: 12 of them left 142 lists a frame waiting.
+VICTORY_THIN_THREADS=20
+# Threads for work the submitting thread waits for. The default is sized for 4 to 6.
+VICTORY_WIDE_THREADS=10
+# Threads, as the line above.
+VICTORY_UNDER_THREADS=8
+# Threads, as the line above.
+VICTORY_VIEW_THREADS=8
+# Threads, as the line above.
+VICTORY_LAND_THREADS=6
+# Threads that load game data from disk.
+VICTORY_DSTORAGE_WORKERS=12
+
+# --- Memory: 8 GB on the card, 16 GB in the PC ---
+
+# Keeps to the card's memory budget.
+VICTORY_RESIDENCY=1
+# Memory the game gives back is let go at once.
+VICTORY_KEEP_FREED=0
+# The same for big blocks.
+VICTORY_BIG_KEEP=0
+# How many spare copy buffers are kept.
+VICTORY_SNAPSHOT_POOL=64
+# How many half-used texture blocks are kept ready.
+VICTORY_RIPE_BLOCKS=2
+# How much spare upload memory is kept, in MB.
+VICTORY_UP_QUEUE_KEEP_MB=64
+# The game's texture limit in MB. Measured: at 2048 the cast of the first cutscene freezes, at 3072 it does not.
+VICTORY_TITLE_TEX_POOL_MB=3072
+# Big blocks of the game's memory are watched for writes. Measured: 56 to 59 ms of the submit thread for 66 to 71.
+VICTORY_ALLOC_WATCHED_KB=1024
+# This card only: what shaders write to big copies stays on the card. Measured: 52 to 58 ms a frame for 57 to 65.
+VICTORY_CARD_KEEP_MB=4
+# This card only: up to 2.5 GB of the game's memory on the card. Measured: 2 GB 35.5 ms for 36.5 with 1.5; 3 GB no faster.
+VICTORY_CARD_WINDOWS_MB=2560
+# This card only: textures keep room for those 2.5 GB. Measured: 34.8 and 32.4 ms a frame for 36.2 and 36.1.
+VICTORY_CARD_ROOM_FOR_WINDOWS=1
+# This card only: the card reads the game's memory where it lies. Measured: 21.4 frames a second for 18.8.
+VICTORY_INPLACE=2
+# This card only: textures seen in two formats are kept once. Measured: 76 copies a frame gone, the same frame rate.
+VICTORY_ALIAS_CAST=1
+# This card only: the list of views in half the size, which fits the card here. Measured: 39 to 41 ms a frame for 43.8.
+VICTORY_VIEW_HEAP=small
+# Windows is not asked about memory the game leaves alone. Measured: 34.6 ms of the submit thread for 36.5.
+VICTORY_ASK_SLEEP=1
+# Single writes of the game into guarded memory take a short way. Measured: 0.5 ms a frame.
+VICTORY_STORE_BESIDE=1
+# The game's constants ring, memory classes, locks and detail scales in native code. Measured: its preparing 12 ms for 19.
+VICTORY_RECOMP=ring,readback,sync,alloc,lod
+
+# --- Picture ---
+
+# The card is told which jumps a group of threads takes as one. Measured: one pass 0.8 ms for 1.5, the same picture.
+VICTORY_UNIFORM_BRANCH=1
+# Constants are read once for a whole group of threads, where the game wrote them. Measured: 36.6 ms a frame for 38.8.
+VICTORY_PORT_CBV=1
+# A lighter set of shaders. Measured: the card 77 to 84 % busy for 92 to 99. Shaders and pipelines are made for it.
+VICTORY_LEGACY_MUL=data
+# Half floats where the card has them. Measured: 0.15 ms a frame, ahead in three pairs of three, the same pictures.
+VICTORY_NATIVE_FP16=1
+# The shaders' clean-up without its last pass, as in every measured run of this engine. With it: 0.15 ms, within noise.
+VICTORY_SHADER_OPT=63
+# No added light, only its limits. Measured: the added light made haze and halos in the first cutscene.
+VICTORY_AMBIENT=bounds
+
+# --- ReVIctory's own set (scripts\play.ps1), which every run here was played with ---
+
+# A texture that is not there yet does not hold up the frame.
+VICTORY_TEXTURE_NO_WAIT=1
+# Refreshes of copies go on a thread of their own, two frames deep.
+VICTORY_RELAY=2
+# The relay's thread makes the copies too.
+VICTORY_RELAY_COPY=1
+# Small steps are done on the card and not on the processor after a wait.
+VICTORY_CARD_STEPS=2
+# Checks of counts that shaders wrote are done in batches.
+VICTORY_INDIRECT_BATCH=2
+# One thread maps memory pages, which is enough.
+VICTORY_MAP_THREADS=1
+# The game's own thread priorities are not taken.
+VICTORY_TITLE_PRIORITIES=0
+# The card is kept from sleeping between jobs.
+VICTORY_CARD_AWAKE=1
+# A workaround: trees and props vanished for a frame in some sessions with it on.
+VICTORY_TABLE_TEMPLATES=0
+# Command lists are recorded first and translated by other threads.
+VICTORY_THIN=1
+# A submission is sent in up to 8 parts.
+VICTORY_JOIN_PARTS=8
+# Textures are uploaded ahead of their first use.
+VICTORY_UPLOAD_AHEAD=1
+# NVIDIA's upscaler off: FSR is the one here.
+VICTORY_DLSS=0
+# And NVIDIA's frame generation.
+VICTORY_DLSS_FRAMEGEN=0
+# Renderer port 6: memory guards cost less.
+VICTORY_PORT_GUARD=1
+# Renderer port 7: writes are noted in a journal.
+VICTORY_PORT_JOURNAL=1
+# Renderer port 2: the game writes its descriptors where the PC reads them.
+VICTORY_PORT_DESCRIPTORS=1
+# Renderer port 1: constants are read in the game's own memory.
+VICTORY_PORT_CONSTANTS=1
+# Card copies from 1 MB.
+VICTORY_CARD_BUFFERS_MIN_MB=1
+# Uploads on a queue of their own.
+VICTORY_UP_QUEUE=1
+# Barriers that can be one are joined.
+VICTORY_JOIN_BARRIERS=1
+# Helper threads wait awake for 200 microseconds.
+VICTORY_WIDE_SPIN=200
+# A copy at its place in a list no longer holds up the whole submission.
+VICTORY_PLACED_ORDER=1
+# The game's render targets are left to the card.
+VICTORY_GPU_ONLY=1
+# The game's page mapping runs beside its render thread.
+VICTORY_ASYNC_ALIAS=1
+# At most 50 ms a frame is waited for new pipelines.
+VICTORY_PIPELINE_WAIT_MS=50
+# Pipelines are written down, so that a warm can make them ahead.
+VICTORY_PIPELINE_BOOK=1
+# Loading gives way to drawing.
+VICTORY_DSTORAGE_PRIORITY=below
+# Buffers that shaders write through picked views come back to the game's memory.
+VICTORY_PICKED_WRITES=2
+# Precise barriers: about 120 full stops of the card a frame instead of 750.
+VICTORY_PRECISE_BARRIERS=1
+# The game's constants on 256 bytes, read in place.
+VICTORY_TITLE_CBV_ALIGN=256
+# The ring of those constants, twice as big.
+VICTORY_TITLE_RING_PAGES=64
+# The game lets finished texture batches go before it starts more.
+VICTORY_TITLE_PUMP_RETIRE=1
+# Its batch ring is looked at whether a list is issued or not.
+VICTORY_TITLE_PUMP_POLL=1
+# Its lock is tried for 1.5 ms at most.
+VICTORY_TITLE_PUMP_WAIT_US=1500
+# And once more a frame on the main thread.
+VICTORY_TITLE_POLL_MID=1
+# The end of each submission on a thread of its own.
+VICTORY_SEND_STAGE=1
+# The game's cache list goes in the call of the lists around it.
+VICTORY_TITLE_SUBMIT_MERGE=1
+# Wider batches of the checks above.
+VICTORY_INDIRECT_BATCH_WIDE=1
+# The checks are found with one scan.
+VICTORY_CLAMP_SCAN=1
+# Parts that were prepared together are sent in one call.
+VICTORY_JOIN_SEND=1
+# A batch ring of 32 for the game's streaming.
+VICTORY_TITLE_STREAM_RING=32
+# Texture job lists twice as big.
+VICTORY_TITLE_TEX_JOB_CAPS=2
+# Streaming through a page table in software.
+VICTORY_SOFT_PAGES=1
+# The game's scattered maps without a system call.
+VICTORY_SOFT_TITLE_MAPS=2
+# Loaded data is written straight into the pages.
+VICTORY_SOFT_WRITE_PAGES=1

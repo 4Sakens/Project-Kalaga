@@ -47,6 +47,8 @@ class PinBundleTests(unittest.TestCase):
         subprocess.run(["git", "clone", "-q", "-b", "kalaga-pin-rdna", str(path), str(restored)], check=True, capture_output=True)
         self.assertEqual(git(restored, "rev-parse", "HEAD"), self.pin)
         self.assertEqual((restored / "a.txt").read_text(encoding="utf-8"), "one")
+        # The clone is left as it was: no branch of ours behind.
+        self.assertNotIn("kalaga-pin", git(self.clone, "branch", "--list"))
 
     def test_a_clone_without_the_pin_is_refused(self) -> None:
         (self.patches / "rdna" / "UPSTREAM.toml").write_text(

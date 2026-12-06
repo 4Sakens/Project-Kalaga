@@ -45,12 +45,18 @@ def bundle(runtime: str, clone: Path, out_dir: Path, root: Path = upstream.PATCH
         raise RuntimeError(f"{clone} does not hold {series.commit} (the {runtime} pin)")
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"{runtime}-{series.commit[:8]}.bundle"
-    ref = f"kalaga-pin-{runtime}"
-    # A named ref at the pin, so the bundle has a head to clone from.
-    made = git(clone, "update-ref", f"refs/heads/{ref}", series.commit)
+    ref = f"refs/heads/kalaga-pin-{runtime}"
+    # A named ref at the pin, so the bundle has a head to clone from; taken
+    # out of the clone again after, which is left as it was found.
+    existed = git(clone, "rev-parse", "--verify", "-q", ref).returncode == 0
+    made = git(clone, "update-ref", ref, series.commit)
     if made.returncode != 0:
         raise RuntimeError(made.stderr.strip())
-    done = git(clone, "bundle", "create", str(out), f"refs/heads/{ref}")
+    try:
+        done = git(clone, "bundle", "create", str(out), ref)
+    finally:
+        if not existed:
+            git(clone, "update-ref", "-d", ref)
     if done.returncode != 0:
         raise RuntimeError(done.stderr.strip())
     if not verify(out, series.commit):

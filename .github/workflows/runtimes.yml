@@ -1,6 +1,7 @@
-# Build and test VIctory-RDNA and Belobug with Kalaga's picked upstream PRs
-# (patches/rdna, patches/belobug) on a Windows machine, so a patch that
-# breaks the build or a test is found before anyone sits down to play.
+# Build and test VIctory-RDNA, Belobug and ReVIctory with Kalaga's picked
+# upstream PRs (patches/rdna, patches/belobug, patches/revictory) on a
+# Windows machine, so a patch that breaks the build or a test is found before
+# anyone sits down to play.
 #
 # Per runtime, three legs:
 #   patched  - the pinned base (patches/<runtime>/UPSTREAM.toml) + the series.
@@ -21,6 +22,7 @@ on:
     paths:
       - "patches/rdna/**"
       - "patches/belobug/**"
+      - "patches/revictory/**"
       - "patches/*/KNOWN-FAILING.txt"
       - "kalaga/upstream.py"
       - "kalaga/candidates.py"
@@ -78,7 +80,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runtime: [rdna, belobug]
+        runtime: [rdna, belobug, revictory]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -119,7 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runtime: [rdna, belobug]
+        runtime: [rdna, belobug, revictory]
         leg: [patched, bare, latest, gnu]
     steps:
       - uses: actions/checkout@v5
