@@ -520,14 +520,53 @@ Port Gellhorn's own route is the MSVC build (`setup.ps1`: VS Build Tools).
 
 The presets read Port Gellhorn's preset file, vendored as
 `patches/revictory/rx7600.txt`, the way its launcher does (thread counts
-scaled to this PC; the translating threads at 12 on the 5600X, as extreme
-measured on a 12-thread i5 with this card):
+scaled to this PC's share of its 28 threads: 8 translating threads on the
+5600X):
 
 | Preset | What |
 |---|---|
 | `rx7600-revictory` | Series S, FSR Quality, FSR 3.1 frame generation, 30 fps cap. Their numbers: ~27 drawn, 30-40 shown |
 | `rx7600-revictory-nofg` | The same without frame generation: what the runtime draws, for the bench |
+| `rx7600-revictory-extreme` | Port Gellhorn's set with extremista13/extreme's measured differences on this card and a 12-thread i5: 6 translating threads with `VICTORY_THIN_SPLIT=1`, `VICTORY_VRAM_TARGET_PERCENT=80`, `VICTORY_TEXTURE_ROOM_PERCENT=88` (its long sessions lost fps without), 2 GB of windows. The other bench arm |
 | `rx7600-revictory-x` | Series X (1440p drawn, 4K shown): the sharper picture at 10-11 fps (theirs) |
+
+#### The series after Port Gellhorn (2026-12-06)
+
+Taken from the commits extreme credits for its V1 (27.9 fps in the heavy city
+against 24.2-25.8 for its build before them), cherry-picked onto the patch with
+authorship kept; all four apply in order and give the tree that was read:
+
+| Patch | Source | What |
+|---|---|---|
+| 0002 | ReVIctory PR #41 `2d0ed64` (staticman256) | Root views read over a 4 MiB line: vehicles' black bodywork and missing panels. Picture |
+| 0003 | ReVIctory PR #77 `6261a70` (SovietBearz0r) | Page budgets scaled with the card's memory: an 8 GB card holds 1 GiB of title-memory pages for ray tracing instead of 3, 256 spare instead of 1,024 (`VICTORY_RT_MEMORY_MB` overrides) |
+| 0004 | ReVIctory `ef81a86` (zeex64) | The two leading multi-MB refreshes spread across all threads (3-4 ms of one thread otherwise), one thread at a time in texture handback, the AMD pipeline-worker cap lifted once the library is loaded, `VICTORY_GUARD_HOT=200` by default. Opt-outs as in extreme |
+
+Read and **not** taken, each for a reason:
+- ReVIctory #51 `VICTORY_THIN_SPLIT`: already in 0.5.0; it is a switch, on in
+  the `-extreme` preset.
+- ReVIctory #69 `VICTORY_TEXTURE_MIP_DROP`, #195 (LUT pipelines never
+  budget-dropped), #205 (AMD heap indices): built on ReVIctory code after 0.5.0
+  (`castable_r9g9b9e5`, `residency`, the split `lower/`); a port is a rewrite,
+  left to someone who can build.
+- `676f08c`/`b7eb289` (two more render functions recompiled): in the `render`
+  group, which Port Gellhorn measured as moving work to the translating threads
+  for little and left out of its preset; extreme gates them off. Inert here.
+- ReVIctory #214 (auto-warm in `play.ps1`): Kalaga's `prepare` already runs
+  `victory warm`.
+- extreme's own `VICTORY_CARD_WINDOWS_IDLE` and `VICTORY_HIDE_CURSOR`: its code,
+  with no upstream commit to take.
+
+#### Resizable BAR: probably off on this PC
+
+`docs/amd-settings.md` asks for Smart Access Memory / Resizable BAR, but every
+run log here says `card memory the CPU maps supported=false`
+(`docs/performance.md`): Windows 11 offers that heap when the BAR is resized,
+so it is most likely off in the firmware. Port Gellhorn's numbers are with it
+on (since 2026-12-05; `VICTORY_VIEW_HEAP=small` was its workaround before).
+In the BIOS: Above 4G Decoding **and** Re-Size BAR Support on (CSM off), then
+Adrenalin → Performance → Tuning shows Smart Access Memory enabled. Check the
+next log for `supported=true`. It costs nothing to try and helps both runtimes.
 
 Saves: these presets use their own folder,
 `%LOCALAPPDATA%\victory\data-revictory`, because ReVIctory migrates the saves it
@@ -547,7 +586,9 @@ The first launch translates every shader and warms the pipelines (Port
 Gellhorn holds input until its counter reaches 100 %): measure from the second.
 Compare with play3 in the same window of `scripts\bench.py`, at matched
 profiles: `rx7600-revictory-nofg` against `rx7600-rdna` (Series S), and
-`rx7600-revictory-x` against `rx7600-rdna-retail`.
+`rx7600-revictory-x` against `rx7600-rdna-retail`; then `rx7600-revictory`
+against `rx7600-revictory-extreme` to pick the thread and memory settings
+(`python -m kalaga session --checkout revictory` runs the three in turn).
 
 ### Bug review of rdna 0174-0180 (2026-12-06, read, not run)
 
